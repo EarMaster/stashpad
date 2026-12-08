@@ -19,14 +19,18 @@ which:
    agree; refuses if the tag or a release for it already exists; gates on the changelog;
    composes the release notes once.
 2. `test` — the full suite from `test.yml`, as a reusable workflow.
-3. `draft` — creates a **draft release**. No git tag exists at this point.
-4. `build` — six platforms, uploading into that draft by its numeric id.
+3. `draft` — creates a **draft release**, or reuses the one a failed run left for this commit.
+   No git tag exists at this point.
+4. `build` — six platforms, uploading into that draft by its numeric id. Each leg first checks
+   the draft still exists.
 5. `publish` — verifies the assets, then publishes. **Publishing is what creates the tag.**
 
-A build that fails leaves no tag. `cleanup` deletes the draft and the version stays
-re-releasable. This is the whole reason the workflow is shaped this way: v1.6.9 was tagged
-before it was built, two of four platforms then failed, and recovery needed a remote tag
-deleted by hand.
+A build that fails leaves no tag, and the version stays re-releasable. This is the whole reason
+the workflow is shaped this way: v1.6.9 was tagged before it was built, two of four platforms
+then failed, and recovery needed a remote tag deleted by hand.
+
+The draft of a failed run is **kept**, renamed `Stashpad vX.Y.Z (incomplete, do not publish)`,
+with the platforms that did build. See [When a build leg fails](#when-a-build-leg-fails).
 
 ## Verifying update signatures
 
@@ -59,6 +63,27 @@ this repo private and every installed copy's updater starts getting a 404 - sile
 the updater has no way to report it and the release itself would still look perfectly fine.
 The `publish` job's endpoint check would catch it on the next release; nothing would catch it
 in between.
+
+## When a build leg fails
+
+`cleanup` ("Keep the unfinished draft") marks the draft incomplete and lists the missing
+platforms in the run summary. Nothing is tagged, nothing is published. What to do depends on
+why the leg failed:
+
+- **Not the code** — the job never got a runner, a download timed out, GitHub had a bad
+  moment: use **Re-run failed jobs**. Only the missing legs build, into the same draft, and
+  `publish` runs once all six are there. This is what v1.12.3 needed on 2026-12-08, when two
+  macOS jobs sat without a runner and were cancelled after 15 minutes.
+- **The code** — fix it on `develop` and merge again. The new commit's run finds the old draft,
+  sees it was built from another commit, and deletes it before creating its own.
+
+If a leg stops at once with *"Draft … no longer exists"*, the draft was deleted after the run
+started. "Re-run failed jobs" cannot recover from that, because it does not run `draft` again.
+Open **Create draft release** in the run and use **Re-run this job**: that runs `draft`, every
+build and `publish` again, and reuses the earlier test results.
+
+Never publish a draft named *incomplete* by hand. `publish` verifies `latest.json` and every
+`.sig` before it publishes; the button on the releases page does not.
 
 ## When the changelog gate fails
 

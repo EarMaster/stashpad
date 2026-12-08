@@ -107,17 +107,23 @@ jobs:
           fi
 
           # Idempotency. Every merge to main starts this workflow; only a merge that brought a
-          # version bump has anything to release. Both a git tag and a release count as
-          # "already done" - a leftover draft carrying this tag_name must not be joined by a
-          # second one, because two releases sharing a tag_name are indistinguishable to `gh`.
+          # version bump has anything to release. A git tag or a published release counts as
+          # "already done".
+          #
+          # A draft does not. A failed run keeps its draft on purpose (see `cleanup`), and
+          # `draft` decides what happens to it: reused when it was built from this commit,
+          # deleted and replaced when it was not. Refusing here would make every draft a
+          # failed run left behind block the next attempt, which is the opposite of the point.
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "Tag $TAG already exists - nothing to release."
             exit 0
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -Fxq "$TAG"; then
+          PUBLISHED=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\" and (.draft | not)) | .id")
+          if [ -n "$PUBLISHED" ]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "::error::A release already exists for $TAG - probably a draft left by a failed run. Delete it, then re-run."
+            echo "::error::A published release already exists for $TAG without its tag. Check the release by hand before re-running."
             exit 1
           fi
           echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -201,6 +207,37 @@ jobs:
           # /releases/tag/untagged-<hash>, and `gh` resolves it only by listing releases, which
           # picks the wrong one when a draft and a published release share a tag_name. Every
           # later step addresses this release by id.
+          #
+          # Look before creating. A failed run keeps its draft (see `cleanup`), so one may
+          # already exist for this tag:
+          #   - built from this commit: reuse it. Its assets are what the legs that succeeded
+          #     produced, and a re-run only rebuilds the legs that did not. tauri-action
+          #     replaces an asset of the same name, and `publish` repairs latest.json.
+          #   - built from another commit: stale. Delete it; its assets describe code that is
+          #     not this release.
+          # More than one draft from this commit keeps the newest and deletes the rest, so two
+          # releases never share a tag_name (`gh` cannot tell them apart).
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"${{ needs.prepare.outputs.tag }}\") | [.id, .target_commitish, .created_at] | @tsv" \
+            | sort -t "$(printf '\t')" -k3,3r > drafts.tsv
+          RELEASE_ID=""
+          while IFS="$(printf '\t')" read -r ID COMMIT CREATED; do
+            if [ -z "$RELEASE_ID" ] && [ "$COMMIT" = "$GITHUB_SHA" ]; then
+              RELEASE_ID=$ID
+              echo "Reusing draft $ID from $CREATED, built from this commit."
+            else
+              gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --method DELETE
+              echo "Deleted draft $ID (target $COMMIT, created $CREATED)."
+            fi
+          done < drafts.tsv
+          if [ -n "$RELEASE_ID" ]; then
+            # Back to the real name, in case `cleanup` marked it incomplete.
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --method PATCH \
+              -f name="Stashpad v${{ needs.prepare.outputs.version }}" --silent
+            echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           RELEASE_ID=$(jq -n \
             --arg tag "${{ needs.prepare.outputs.tag }}" \
             --arg name "Stashpad v${{ needs.prepare.outputs.version }}" \
@@ -234,8 +271,9 @@ jobs:
       # needs `--target`, because both its architectures build on the same runner.
       #
       # Adding them makes six release blockers out of four: `publish` runs only when every leg
-      # succeeds and `cleanup` deletes the draft otherwise, so two more legs are two more ways
-      # for a release to fail wholesale. That is the intended trade - a release that ships half
+      # succeeds, so two more legs are two more ways for a release to stop short. A leg that
+      # failed for reasons outside the code is re-run on its own into the kept draft (see
+      # `cleanup`). That is the intended trade - a release that ships half
       # the platforms it announces is worse than one that does not ship.
       #
       # `cache_key` names each leg's Rust cache. rust-cache keys on the job name, the runner's
@@ -270,6 +308,32 @@ jobs:
     # for a cold dependency cache.
     timeout-minutes: 60
     steps:
+      # "Re-run failed jobs" does not run `draft` again when it succeeded the first time, so
+      # this leg receives the release id from the original attempt. If that draft has since
+      # been deleted - by hand, or by a later run's `draft` replacing it - building would take
+      # twenty minutes and then end in a 404 on upload. Find out before building.
+      #
+      # Nothing to check on a dry run, which has no draft.
+      - name: The draft this leg uploads into still exists
+        if: needs.draft.outputs.release_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+        run: |
+          set -eu
+          # Kept in a variable, not a file: checkout runs next and owns the workspace, and on the
+          # Windows legs $RUNNER_TEMP is a backslashed path.
+          if ! IS_DRAFT=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft' 2>&1); then
+            echo "$IS_DRAFT"
+            echo "::error::Draft $RELEASE_ID no longer exists. Re-run from 'Create draft release' (Re-run this job), not 'Re-run failed jobs'."
+            exit 1
+          fi
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release $RELEASE_ID is no longer a draft - it was published. Nothing left to build."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -535,8 +599,8 @@ jobs:
 
           args: ${{ matrix.args }}
 
-      # One retry, for the network rather than the code. A leg that fails here costs the whole
-      # release - `cleanup` deletes the draft - and the failures seen so far were GitHub
+      # One retry, for the network rather than the code. A leg that fails here stops the
+      # release until it is re-run, and the failures seen so far were GitHub
       # answering 504 to a download in the middle of bundling, after a clean compile. The
       # second attempt reuses the compiled target directory, so it only re-bundles: about a
       # minute, against twenty for a re-run of the release. A real build error fails both
@@ -703,7 +767,8 @@ jobs:
 
           # Same two-call replacement the rewrite step below uses, and the same reasoning:
           # GitHub has no update-in-place for an asset. If this dies between the calls the
-          # manifest is missing, the verification refuses to publish, and the draft is deleted.
+          # manifest is missing and the verification refuses to publish. The draft is kept; re-running
+          # from `Create draft release` rebuilds every leg, and with them the manifest.
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" --method DELETE
           curl -sSf -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -750,7 +815,7 @@ jobs:
 
           # A url that is neither an asset url nor already tag-shaped means the action changed
           # in a way this step has not been told about. Guessing at it would be worse than
-          # stopping: the draft is deleted and nothing is published.
+          # stopping: nothing is published and the draft is kept for a re-run.
           BAD=$(jq -r --arg tag "$TAG" '.platforms | to_entries[]
                   | select((.value.url | test("/releases/assets/[0-9]+$")) or
                            (.value.url | contains("/releases/download/" + $tag + "/")) | not)
@@ -783,7 +848,8 @@ jobs:
           # GitHub has no update-in-place for a release asset, so the old one goes first. Both
           # calls address the draft by id, which is the only way to reach its assets. If this
           # step dies between the two, the manifest is missing and the verification below
-          # refuses to publish - the draft is then deleted and nothing needs cleaning up.
+          # refuses to publish - nothing is published, and re-running from `Create draft release`
+          # rebuilds every leg, and with them the manifest.
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$LATEST_ID" --method DELETE
           # curl rather than `gh api` for the upload: this is uploads.github.com, not the API
           # host, and it wants the file as a raw body with an explicit content type.
@@ -867,7 +933,12 @@ jobs:
           # updater's configured endpoint (src-tauri/tauri.conf.json, plugins.updater.endpoints)
           # - this flag is what actually ships the update. A prerelease cannot be latest, which
           # is exactly what makes a scratch-tag rehearsal harmless.
+          #
+          # The name is set here too: after "Re-run failed jobs", `draft` did not run again, so
+          # this is the first job to see a draft `cleanup` marked incomplete in the earlier
+          # attempt.
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --method PATCH \
+            -f name="Stashpad v$VERSION" \
             -F draft=false \
             -f make_latest=${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
 
@@ -907,29 +978,85 @@ jobs:
             echo "  linux-aarch64, windows-x86_64 and windows-aarch64"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Runs when a draft exists and was not published. It used to delete the draft; it now keeps
+  # it, because the usual cause of a failed leg is not the code. On 2026-12-08 two macOS jobs
+  # never got a runner, the draft was deleted, and the next "Re-run failed jobs" uploaded into
+  # a release that no longer existed - three attempts for a release whose code was fine.
+  #
+  # Keeping it is what makes re-running only the failed legs work: the legs that succeeded
+  # have their assets on it already. A stale draft is removed by `draft` the next time a run
+  # for this tag comes from another commit, which is the only point where it is in the way.
+  #
+  # There is still no tag to clean up. One is only created when a draft is published, so a
+  # failed run never needs a remote tag deletion - the step an agent is not permitted to take,
+  # and which turned a failed v1.6.9 build into a manual incident.
   cleanup:
-    name: Delete the draft
+    name: Keep the unfinished draft
     needs: [prepare, draft, build, publish]
     if: always() && needs.draft.result == 'success' && needs.publish.result != 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Mark the draft incomplete and say what is missing
         run: |
           set -eu
-          # There is no tag to clean up. One is only created when a draft is published, so
-          # deleting the draft is the entire recovery - no remote tag deletion, which is the step
-          # an agent is not permitted to take and which turned a failed v1.6.9 build into a
-          # manual incident.
-          #
-          # The assets that did build go with it. Twenty minutes of rebuild is cheaper than a
-          # draft holding two platforms out of six, sitting there looking publishable.
-          gh api "repos/$GITHUB_REPOSITORY/releases/${{ needs.draft.outputs.release_id }}" --method DELETE
+          # The draft may be gone already - deleted by hand, or replaced by a newer run.
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+               --jq '.[].name' > assets.txt; then
+            {
+              echo "### Not released"
+              echo
+              echo "Draft $RELEASE_ID for \`$TAG\` no longer exists, and **no tag was created**."
+              echo "Re-run from **Create draft release** (Re-run this job), or merge again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # A draft holding some of the six platforms must not look publishable to someone
+          # browsing the releases page. `draft` restores the name when it reuses this draft, and
+          # `publish` sets it again in the same call that publishes, for the re-run that
+          # skips `draft`.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --method PATCH \
+            -f name="Stashpad v$VERSION (incomplete, do not publish)" --silent
+
+          # The updater bundle each platform produces, the same list `publish` repairs from.
+          # Matched as a literal suffix so the version in the name does not have to be spelled out.
+          MISSING=""
+          for PAIR in \
+              "darwin-aarch64:_aarch64.app.tar.gz" \
+              "darwin-x86_64:_x64.app.tar.gz" \
+              "linux-x86_64:_amd64.AppImage" \
+              "linux-aarch64:_aarch64.AppImage" \
+              "windows-x86_64:_x64_en-US.msi" \
+              "windows-aarch64:_arm64_en-US.msi"; do
+            KEY=${PAIR%%:*}
+            SUFFIX=${PAIR#*:}
+            awk -v s="$SUFFIX" -v n="$SUFFIX.sig" '
+              (length($0) > length(s) && substr($0, length($0) - length(s) + 1) == s) { b = 1 }
+              (length($0) > length(n) && substr($0, length($0) - length(n) + 1) == n) { g = 1 }
+              END { exit !(b && g) }
+            ' assets.txt || MISSING="$MISSING $KEY"
+          done
+
           {
             echo "### Not released"
             echo
-            echo "The draft for \`${{ needs.prepare.outputs.tag }}\` was deleted and **no tag was created**."
-            echo "Fix the failing platform and merge again, or re-run this workflow. Nothing needs cleaning up by hand."
+            echo "Draft $RELEASE_ID for \`$TAG\` is **kept** with the platforms that built, and **no tag was created**."
+            echo
+            if [ -n "$MISSING" ]; then
+              echo "Missing:$(printf ' `%s`' $MISSING)"
+            else
+              echo "Every platform is attached; \`publish\` failed after the builds. See its log."
+            fi
+            echo
+            echo "- A leg that failed for reasons outside the code (no runner, a network error):"
+            echo "  **Re-run failed jobs**. Only the missing legs build, then \`publish\` runs."
+            echo "- A real build error: fix it on \`develop\` and merge again. The new commit's run"
+            echo "  replaces this draft."
           } >> "$GITHUB_STEP_SUMMARY"
