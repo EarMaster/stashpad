@@ -11,6 +11,8 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-08
+
 ### Security
 
 - **The sanitiser that strips scripts from rendered markdown, and the cookie library inside the
