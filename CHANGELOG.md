@@ -11,6 +11,16 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-08
+
+### Security
+
+- **The sanitiser that strips scripts from rendered markdown, and the cookie library inside the
+  app framework, are brought up to date with their security fixes.** Neither fixed problem could
+  be reached through anything Stashpad does today: the sanitiser bypass needs a template mode
+  Stashpad never turns on, and the cookie flaw is in encrypted cookies the app does not use. This
+  closes them before a future change could make one reachable
+
 ## [1.12.2] - 2026-11-10
 
 ### Security
