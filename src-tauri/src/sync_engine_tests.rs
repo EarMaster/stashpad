@@ -1144,7 +1144,12 @@ async fn two_devices_end_up_with_the_same_stash() {
         "nothing bounces back"
     );
 
-    b.backend.db.lock().unwrap().delete_stash(NOTE).unwrap();
+    b.backend
+        .db
+        .lock()
+        .unwrap()
+        .delete_stashes(&[NOTE.to_string()])
+        .unwrap();
     // The deletion has to be newer than the edit, and both happened just now.
     let later = "UPDATE stashes SET updated_at = updated_at + 5 WHERE id = ?1";
     b.backend

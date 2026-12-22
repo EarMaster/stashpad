@@ -14,18 +14,36 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { LogLevel } from '../utils/log';
 import type { SyncStatusUpdate } from './cloud-sync';
-import type { IStorageService, StashItem, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview, DownloadUpdate } from '../types';
+import type { IStorageService, StashItem, NewStash, StashChange, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview, DownloadUpdate } from '../types';
 
 import { log } from '$lib/utils/log';
 export class DesktopStorageAdapter implements IStorageService {
-    async saveStash(stash: StashItem, options?: { invertPosition?: boolean }): Promise<void> {
-        const invertPosition = options?.invertPosition ?? false;
-        // Wrap in 'options' object to match Rust SaveOptions struct
-        await invoke('save_stash', { options: { stash, invertPosition } });
+    async createStash(stash: NewStash, invertPosition = false): Promise<StashItem> {
+        return await invoke<StashItem>('create_stash', { stash, invertPosition });
     }
 
-    async saveStashes(stashesList: StashItem[]): Promise<void> {
-        await invoke('save_stashes', { stashesList });
+    async updateStash(id: string, change: StashChange): Promise<void> {
+        await invoke('update_stash', { id, change });
+    }
+
+    async setStashCompleted(id: string, completed: boolean): Promise<void> {
+        await invoke('set_stash_completed', { id, completed });
+    }
+
+    async moveStash(id: string, contextId: string): Promise<void> {
+        await invoke('move_stash', { id, contextId });
+    }
+
+    async duplicateStash(id: string, contextId: string): Promise<StashItem> {
+        return await invoke<StashItem>('duplicate_stash', { id, contextId });
+    }
+
+    async saveStashOrder(ids: string[]): Promise<void> {
+        await invoke('save_stash_order', { ids });
+    }
+
+    async attachFile(stashId: string, path: string): Promise<Attachment> {
+        return await invoke<Attachment>('attach_file', { stashId, path });
     }
 
     async loadStashes(): Promise<StashItem[]> {
@@ -86,13 +104,13 @@ export class DesktopStorageAdapter implements IStorageService {
      * image freeze the window. Metadata rides along in one URI-encoded header, because
      * a filename is arbitrary Unicode and header values are not.
      */
-    async saveAsset(file: File, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment> {
+    async saveAsset(file: File, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment> {
         const buffer = await file.arrayBuffer();
         const meta = encodeURIComponent(
             JSON.stringify({
                 name: file.name,
                 contextId: contextId ?? null,
-                stashId: stashId ?? null,
+                stashId,
                 syntax: syntax ?? null,
             })
         );
@@ -136,13 +154,11 @@ export class DesktopStorageAdapter implements IStorageService {
      * Import an asset from an external file path into the cache directory.
      * Files are organized hierarchically: cache/<contextId>/<stashId>/<filename>
      */
-    async saveAssetFromPath(path: string, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment> {
+    async saveAssetFromPath(path: string, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment> {
         const attachment: Attachment = await invoke('save_asset_from_path', {
             path,
-            context_id: contextId ?? null,
             contextId: contextId ?? null,
-            stash_id: stashId ?? null,
-            stashId: stashId ?? null,
+            stashId,
             syntax: syntax ?? null
         });
         return attachment;
@@ -206,12 +222,16 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('get_contexts');
     }
 
-    async saveContexts(contexts: Context[]): Promise<void> {
-        await invoke('save_contexts', { contexts });
+    async createContext(name: string): Promise<Context> {
+        return await invoke<Context>('create_context', { name });
     }
 
-    async saveContext(context: Context): Promise<void> {
-        await invoke('save_context', { context });
+    async updateContext({ id, name, description, rules }: Context): Promise<void> {
+        await invoke('update_context', { id, change: { name, description, rules } });
+    }
+
+    async markContextUsed(id: string): Promise<string> {
+        return await invoke<string>('mark_context_used', { id });
     }
 
     async deleteContext(id: string): Promise<void> {

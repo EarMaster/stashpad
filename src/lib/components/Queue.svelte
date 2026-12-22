@@ -20,7 +20,7 @@
    import { flip } from "svelte/animate";
    import { fade, fly } from "svelte/transition";
    import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-   import type { StashItem, Context, Attachment, AIConfig } from "$lib/types";
+   import type { StashItem, StashChange, Context, AIConfig } from "$lib/types";
    import { queueCache } from "$lib/stores/queue-cache";
    import { _ } from "$lib/i18n";
    import { extractTagsAndColors } from "$lib/utils/tags";
@@ -78,7 +78,7 @@
       snippets,
       type SearchHits,
    } from "$lib/utils/stash-search";
-   import { reportError } from "$lib/utils/error-reporting";
+   import { showError } from "$lib/utils/show-error";
    import { log } from "$lib/utils/log";
    import { onStashLink } from "$lib/utils/deep-link";
 
@@ -595,6 +595,25 @@
 
    const adapter = new DesktopStorageAdapter();
 
+   /** Do something to the stashes, say so if it failed, and show what is stored either way. */
+   async function change(action: Promise<unknown>) {
+      try {
+         await action;
+      } catch (e) {
+         showError($_("stashCard.saveFailed"), e);
+      }
+      await load();
+   }
+
+   async function saveOrder() {
+      try {
+         await adapter.saveStashOrder(stashes.map((s) => s.id));
+      } catch (e) {
+         showError($_("stashCard.saveFailed"), e);
+         await load();
+      }
+   }
+
    function sortStashes(direction: "asc" | "desc") {
       activeSort = direction;
       if (!backupOrder) {
@@ -614,7 +633,7 @@
          (s) => !activeStashes.some((active) => active.id === s.id),
       );
       stashes = [...activeStashes, ...otherStashes];
-      adapter.saveStashes(stashes);
+      saveOrder();
       showMenu = false;
    }
 
@@ -735,7 +754,7 @@
             (s) => !activeStashes.some((active) => active.id === s.id),
          );
          stashes = [...activeStashes, ...otherStashes];
-         adapter.saveStashes(stashes);
+         saveOrder();
          backupOrder = null;
          activeSort = null;
       }
@@ -743,9 +762,7 @@
    }
 
    async function completeAllActive() {
-      // A command of its own: `saveStashes`, which this used to call, only stores the order.
-      await adapter.completeOpenStashes(currentContextId || "default");
-      load(); // Reload to refresh view
+      await change(adapter.completeOpenStashes(currentContextId || "default"));
       showCompleteAllConfirm = false;
       showMenu = false;
    }
@@ -904,35 +921,21 @@
    }
 
    async function toggleComplete(item: StashItem) {
-      const updated = { ...item, completed: !item.completed };
-      await adapter.saveStash(updated);
-      load();
+      await change(adapter.setStashCompleted(item.id, !item.completed));
    }
 
    async function deleteStash(id: string, skipConfirm = false) {
       if (skipConfirm) {
-         await adapter.deleteStash(id);
-         load();
+         await change(adapter.deleteStash(id));
       } else {
          stashToDelete = id;
       }
    }
 
-   async function updateContent(
-      item: StashItem,
-      content: string,
-      attachments: Attachment[],
-      enhancedContent?: string,
-   ) {
-      const updated = {
-         ...item,
-         content,
-         attachments,
-         // Only update enhancedContent if explicitly provided
-         ...(enhancedContent !== undefined && { enhancedContent }),
-      };
-      await adapter.saveStash(updated);
-      load();
+   /** Fails if it could not be saved, for the card to deal with. */
+   async function updateStash(id: string, update: StashChange) {
+      await adapter.updateStash(id, update);
+      await load();
    }
 
    /**
@@ -958,7 +961,7 @@
             (s.contextId || "default") !== (currentContextId || "default"),
       );
       stashes = [...activeStashes, ...otherStashes];
-      await adapter.saveStashes(stashes);
+      await saveOrder();
    }
 
    /**
@@ -984,12 +987,11 @@
             (s.contextId || "default") !== (currentContextId || "default"),
       );
       stashes = [...activeStashes, ...otherStashes];
-      await adapter.saveStashes(stashes);
+      await saveOrder();
    }
 
    async function clearCompleted() {
-      await adapter.deleteCompletedStashes(currentContextId);
-      load();
+      await change(adapter.deleteCompletedStashes(currentContextId));
    }
 
    function handleDndConsider(e: CustomEvent) {
@@ -1030,7 +1032,7 @@
       stashes = [...cleanItems, ...otherStashes];
 
       // Save asynchronously after state updates complete
-      adapter.saveStashes(stashes);
+      saveOrder();
    }
 
    function handleScroll() {
@@ -1111,29 +1113,18 @@
                   try {
                      paths = [await adapter.readDroppedImage()];
                   } catch (err) {
-                     reportError("attachment", err, "Failed to read browser drop");
+                     await showError($_("stashCard.saveFailed"), err);
                      return;
                   }
                }
-               let newAttachments = [...stash.attachments];
                for (const path of paths) {
                   try {
-                     const attachment = await adapter.saveAssetFromPath(
-                        path,
-                        stash.contextId,
-                        stash.id,
-                     );
-                     attachment.stashId = stash.id;
-                     newAttachments.push(attachment);
+                     await adapter.attachFile(stash.id, path);
                   } catch (err) {
-                     reportError("attachment", err, "Failed to save dropped asset");
+                     await showError($_("stashCard.saveFailed"), err);
                   }
                }
-               if (newAttachments.length > stash.attachments.length) {
-                  const updated = { ...stash, attachments: newAttachments };
-                  await adapter.saveStash(updated);
-                  load();
-               }
+               await load();
             }
          }
          // Note: Editor handles its own drops via separate listeners
@@ -1541,17 +1532,8 @@
                         onMoveToBottom={() => moveToBottom(item)}
                         onToggleComplete={() => toggleComplete(item)}
                         onDelete={(skip) => deleteStash(item.id, skip)}
-                        onUpdateContent={(
-                           content,
-                           attachments,
-                           enhancedContent,
-                        ) =>
-                           updateContent(
-                              item,
-                              content,
-                              attachments,
-                              enhancedContent,
-                           )}
+                        onUpdate={(update) => updateStash(item.id, update)}
+                        onFilesAdded={load}
                         availableTags={allTags}
                         {aiConfig}
                         {currentContext}
@@ -1651,17 +1633,8 @@
                               onMoveToBottom={() => {}}
                               onToggleComplete={() => toggleComplete(item)}
                               onDelete={() => deleteStash(item.id)}
-                              onUpdateContent={(
-                                 content,
-                                 files,
-                                 enhancedContent,
-                              ) =>
-                                 updateContent(
-                                    item,
-                                    content,
-                                    files,
-                                    enhancedContent,
-                                 )}
+                              onUpdate={(update) => updateStash(item.id, update)}
+                              onFilesAdded={load}
                               {currentContext}
                               resolveRef={resolveStashRef}
                               {contextName}
@@ -1707,7 +1680,7 @@
          variant="destructive"
          onConfirm={() => {
             if (stashToDelete) {
-               adapter.deleteStash(stashToDelete).then(() => load());
+               change(adapter.deleteStash(stashToDelete));
             }
             stashToDelete = null;
          }}

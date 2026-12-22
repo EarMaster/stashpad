@@ -162,10 +162,9 @@ impl SyncBackend for Host {
     }
 
     fn import_contexts(&self, contexts: Vec<Context>) -> Result<(), UiError> {
-        let mut db_manager = self.db.lock_db();
         // A context deleted on another device takes its stashes with it here too.
-        let deleted = db(db_manager.import_contexts(&contexts))?;
-        crate::stashes::purge_deleted_stash_files(&db_manager, &deleted);
+        let deleted = db(self.db.lock_db().import_contexts(&contexts))?;
+        crate::stash_ops::remove_files(&crate::stashes::cache_dir(), &deleted);
         Ok(())
     }
 
@@ -288,5 +287,10 @@ pub async fn attachment_downloads() -> Result<Vec<DownloadUpdate>, UiError> {
 /// it is, at once if it is already here.
 #[tauri::command]
 pub async fn request_attachment(id: String) -> Result<String, UiError> {
+    fetch_attachment(id).await
+}
+
+/// Download an attachment ahead of all others. Returns where it is.
+pub async fn fetch_attachment(id: String) -> Result<String, UiError> {
     downloads()?.request(id).await
 }

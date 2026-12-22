@@ -374,7 +374,7 @@
         try {
             // The conflict dialog may have edited the context in memory.
             if (importedMetadata) {
-                await adapter.saveContext(context);
+                await adapter.updateContext(context);
             }
 
             await adapter.commitImport(context.id, selectedStashes, importToken);

@@ -322,6 +322,8 @@
     "activeCount": "有 {count} 个安装可以读取你的暂存项。"
   },
   "contexts": {
+    "saveFailed": "无法保存该上下文",
+    "deleteFailed": "无法删除该上下文",
     "title": "上下文",
     "defaultContext": "默认",
     "back": "返回",
@@ -435,6 +437,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "无法复制该暂存项",
+    "moveFailed": "无法移动该暂存项",
     "searchPlaceholder": "搜索上下文…",
     "selectContext": "选择上下文",
     "switchContext": "切换上下文",
@@ -500,6 +504,7 @@
     }
   },
   "stashCard": {
+    "saveFailed": "无法保存更改",
     "showMore": "显示更多",
     "showLess": "收起",
     "emptyStash": "-- 空 --",
@@ -545,6 +550,7 @@
     "clearReferenced": "其中一些仍被其他暂存项引用。"
   },
   "editor": {
+    "saveFailed": "无法保存该暂存项",
     "referenceStash": "引用暂存项",
     "placeholder": "在此输入暂存内容…（Cmd+Enter 保存）",
     "addStash": "暂存",
@@ -620,6 +626,10 @@
     "updateExternally": "此 Stashpad 副本由应用外部管理。请按照你的安装方式进行更新。"
   },
   "errors": {
+    "stash": {
+      "gone": "该暂存项已不存在，可能已在其他设备上删除。",
+      "context_gone": "该上下文已不存在，可能已在其他设备上删除。"
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad 在这台电脑上找不到安全的地方来保存加密密钥。请在“设置”中设置设备密码短语，或使用带有系统钥匙串的电脑。",
       "device_key_unopenable": "无法在这台电脑上打开此安装的密钥。",

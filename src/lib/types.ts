@@ -42,6 +42,18 @@ export interface StashItem {
     deleted?: boolean;
 }
 
+/** A stash as the editor hands it over. The id is the one its files were saved under. */
+export type NewStash = Pick<StashItem, 'id' | 'contextId' | 'content' | 'attachments'>;
+
+/** What an edit changes. What is absent stays as it is. */
+export interface StashChange {
+    content?: string;
+    /** Empty removes the AI's version. */
+    enhancedContent?: string;
+    /** Ids of attachments to take off the stash. */
+    removedAttachments?: string[];
+}
+
 export interface AppContext {
     windowTitle: string;
     processName: string;
@@ -170,8 +182,21 @@ export interface DownloadUpdate {
 }
 
 export interface IStorageService {
-    saveStash(stash: StashItem, options?: { invertPosition?: boolean }): Promise<void>;
-    saveStashes(stashes: StashItem[]): Promise<void>;
+    /** `invertPosition` puts it at the end of the queue that the settings do not name. */
+    createStash(stash: NewStash, invertPosition?: boolean): Promise<StashItem>;
+    updateStash(id: string, change: StashChange): Promise<void>;
+    setStashCompleted(id: string, completed: boolean): Promise<void>;
+    /** File a stash under another context. */
+    moveStash(id: string, contextId: string): Promise<void>;
+    /**
+     * Copy a stash into a context, with files of its own. Waits for the ones that are still
+     * in the cloud.
+     */
+    duplicateStash(id: string, contextId: string): Promise<StashItem>;
+    /** Store the order of the queue: stash ids, first to last. */
+    saveStashOrder(ids: string[]): Promise<void>;
+    /** Add a dropped or picked file to a stash in the queue. */
+    attachFile(stashId: string, path: string): Promise<Attachment>;
     loadStashes(): Promise<StashItem[]>;
     /**
      * Save an asset file to the cache directory.
@@ -182,7 +207,7 @@ export interface IStorageService {
      * @param syntax - Optional detected syntax/language
      * @returns The saved attachment metadata
      */
-    saveAsset(file: File, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment>;
+    saveAsset(file: File, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment>;
     getPreviousAppInfo(): Promise<AppContext>;
     getSmartTransferTarget(): Promise<'GUI' | 'CLI'>;
     copyToClipboard(text: string): Promise<void>;
@@ -202,7 +227,7 @@ export interface IStorageService {
      * @param syntax - Optional detected syntax/language
      * @returns The saved attachment metadata
      */
-    saveAssetFromPath(path: string, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment>;
+    saveAssetFromPath(path: string, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment>;
     /**
      * Turn the image in a browser drop - one that arrived with no file paths - into a
      * scratch file, and return its path for the same handling as a dropped file.
@@ -269,8 +294,11 @@ export interface IStorageService {
 
     // Context management
     getContexts(): Promise<Context[]>;
-    saveContexts(contexts: Context[]): Promise<void>;
-    saveContext(context: Context): Promise<void>;
+    createContext(name: string): Promise<Context>;
+    /** Save a context's name, description and rules. */
+    updateContext(context: Context): Promise<void>;
+    /** Note that a context has just been switched to; resolves to when that was. */
+    markContextUsed(id: string): Promise<string>;
     deleteContext(id: string): Promise<void>;
     setAutostart(enabled: boolean): Promise<void>;
     getAutostartEnabled(): Promise<boolean>;

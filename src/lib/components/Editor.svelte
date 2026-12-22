@@ -15,7 +15,8 @@
 
 <script lang="ts">
   import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-  import { nowIso, nowMs } from "$lib/utils/time";
+  import { showError } from "$lib/utils/show-error";
+  import { nowMs } from "$lib/utils/time";
   import type { StashItem, FilePreviewData, Attachment } from "$lib/types";
   import { detectLanguage } from "$lib/utils/language-detection";
   import { _ } from "$lib/i18n";
@@ -109,7 +110,11 @@
     files?: Attachment[];
     /** Original attachments when editing - used for tracking adds/removes */
     initialFiles?: Attachment[];
-    onSave?: (content: string, files: Attachment[]) => Promise<void> | void;
+    /**
+     * Save an existing stash. `added` says that files were added, which are stored with it
+     * already. If this fails, the editor keeps what is in it.
+     */
+    onSave?: (content: string, removedAttachments: string[], added: boolean) => Promise<void>;
     onCancel?: () => void;
     saveLabel?: string;
     autoFocus?: boolean;
@@ -135,7 +140,10 @@
   // Generate or use existing stash ID for file storage organization
   // This ensures files are stored in the correct folder structure before the stash is saved
   // Using $state so we can regenerate the ID after saving a new stash
-  let stashId = $state(untrack(() => existingStashId) ?? crypto.randomUUID());
+  // A draft that is picked up again keeps the id its files were saved under.
+  let stashId = $state(
+    untrack(() => existingStashId ?? files[0]?.stashId) ?? crypto.randomUUID(),
+  );
 
   $effect(() => {
     if (existingStashId && existingStashId !== stashId) {
@@ -197,8 +205,11 @@
   // Tracked by id, not by path. Two attachments of one name used to share a path, so an
   // `indexOf(filePath)` lookup found whichever came first - which meant removing the
   // second one un-tracked the first, and the survivor's file was then deleted on save.
-  let addedAssets = $state<{ id: string; filePath: string }[]>([]);
-  let removedAssets = $state<{ id: string; filePath: string }[]>([]);
+  // Whatever a draft already holds when it is picked up again was added to it as well.
+  let addedAssets = $state<{ id: string; filePath: string }[]>(
+    untrack(() => (existingStashId ? [] : [...files])),
+  );
+  let removedAssets = $state<string[]>([]);
 
   // Attachments that could not be added, shown as a warning chip next to the file list.
   // Not a dialog: a failed drop must not block typing, and the chip waits until it is
@@ -757,46 +768,24 @@
   }
 
   async function save(e?: Event) {
-    if (!content.trim() && files.length === 0) return;
+    if (isSaving || (!content.trim() && files.length === 0)) return;
     const invertPosition = (e as KeyboardEvent | MouseEvent)?.shiftKey ?? false;
     isSaving = true;
     try {
-      // Delete files that were removed during the edit session
-      for (const asset of removedAssets) {
-        try {
-          await adapter.deleteAsset(asset.id, asset.filePath);
-        } catch (err) {
-          log.error("Failed to delete removed asset:", err);
-        }
-      }
-
       if (onSave) {
-        await onSave(content, files);
+        await onSave(content, removedAssets, addedAssets.length > 0);
       } else {
-        if (!currentContextId) {
-          log.error("Context ID required for new stash");
-          return;
-        }
-        const stash: StashItem = {
-          id: stashId, // Use pre-generated ID for consistency with file storage
-          content,
-          files: [], // Deprecated
-          attachments: files.map((f) => ({
-            ...f,
-            id: f.id || crypto.randomUUID(),
-            stashId: stashId,
-          })),
-          createdAt: nowIso(),
-          contextId: currentContextId,
-        };
-        await adapter.saveStash(stash, { invertPosition });
+        const created = await adapter.createStash(
+          { id: stashId, contextId: currentContextId ?? "default", content, attachments: files },
+          invertPosition,
+        );
         content = "";
         files = [];
         // Collapse expanded editor after stashing
         isExpanded = false;
-        // Generate a new ID for the next stash to avoid overwriting the one we just saved
+        // The next stash needs an id of its own
         stashId = crypto.randomUUID();
-        onStash?.(stash.id);
+        onStash?.(created.id);
       }
 
       // Clear tracking arrays after successful save
@@ -804,7 +793,8 @@
       removedAssets = [];
       attachmentErrors = [];
     } catch (e) {
-      log.error(e);
+      // What is in the editor stays there, so nothing is lost.
+      showError($_("editor.saveFailed"), e);
     } finally {
       isSaving = false;
     }
@@ -1050,7 +1040,7 @@
   /**
    * Remove a file from the list.
    * If the file was originally part of the stash, track it for deletion on save.
-   * If it was added during this session, remove it from the added list.
+   * If it was added during this session, delete it.
    */
   function removeFile(index: number) {
     const attachment = files[index];
@@ -1063,14 +1053,14 @@
       a.id && attachment.id ? a.id === attachment.id : a.filePath === attachment.filePath
     );
     if (addedIndex !== -1) {
-      // File was added during this session, just remove from tracking
+      // Added during this session and stored already, so it goes right away
       addedAssets = addedAssets.filter((_, i) => i !== addedIndex);
+      adapter.deleteAsset(attachment.id, attachment.filePath).catch((err) => {
+        log.error("Failed to delete a file that was taken out again:", err);
+      });
     } else {
-      // File was part of the original stash, track for deletion on save
-      removedAssets = [
-        ...removedAssets,
-        { id: attachment.id, filePath: attachment.filePath },
-      ];
+      // Part of the original stash: goes when the edit is saved
+      removedAssets = [...removedAssets, attachment.id];
     }
   }
 

@@ -5,7 +5,8 @@
 
 <script lang="ts">
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-    import { compareTimestamps, nowIso } from "$lib/utils/time";
+    import { showError } from "$lib/utils/show-error";
+    import { compareTimestamps } from "$lib/utils/time";
     import type { Settings, StashItem, Context } from "$lib/types";
     import { _ } from "$lib/i18n";
     import { tick } from "svelte";
@@ -127,36 +128,26 @@
         }
     }
 
-    async function saveContexts() {
-        try {
-            await adapter.saveContexts(contexts);
-        } catch (e) {
-            log.error("Failed to save contexts", e);
-        }
-    }
-
     $effect(() => {
         load();
     });
 
     async function saveContext(context: Context) {
         try {
-            await adapter.saveContext(context);
+            await adapter.updateContext(context);
         } catch (e) {
-            log.error("Failed to save context", e);
+            showError($_("contexts.saveFailed"), e);
         }
     }
 
     async function addContext() {
-        const newContext = {
-            id: crypto.randomUUID(),
-            name: $_("contexts.newContext"),
-            rules: [],
-            lastUsed: nowIso(),
-        };
-        contexts = [...contexts, newContext];
-        newlyCreatedContextId = newContext.id;
-        await saveContext(newContext);
+        try {
+            const created = await adapter.createContext($_("contexts.newContext"));
+            contexts = [...contexts, created];
+            newlyCreatedContextId = created.id;
+        } catch (e) {
+            showError($_("contexts.saveFailed"), e);
+        }
     }
 
     /** What the confirmation says goes with the context - its stashes, done ones included. */
@@ -178,7 +169,7 @@
             delete stashTotals[id];
             delete contextSizes[id];
         } catch (e) {
-            log.error("Failed to delete context:", e);
+            showError($_("contexts.deleteFailed"), e);
         }
     }
 

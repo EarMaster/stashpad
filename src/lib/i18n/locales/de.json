@@ -322,6 +322,8 @@
     "activeCount": "{count} Installation(en) können deine Stashes lesen."
   },
   "contexts": {
+    "saveFailed": "Der Kontext konnte nicht gespeichert werden",
+    "deleteFailed": "Der Kontext konnte nicht gelöscht werden",
     "title": "Kontexte",
     "defaultContext": "Standard",
     "back": "Zurück",
@@ -435,6 +437,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "Der Stash konnte nicht kopiert werden",
+    "moveFailed": "Der Stash konnte nicht verschoben werden",
     "searchPlaceholder": "Kontexte suchen…",
     "selectContext": "Kontext auswählen",
     "switchContext": "Kontext wechseln",
@@ -500,6 +504,7 @@
     "stashAdded": "Stash hinzugefügt"
   },
   "stashCard": {
+    "saveFailed": "Die Änderung konnte nicht gespeichert werden",
     "showMore": "Mehr anzeigen",
     "showLess": "Weniger anzeigen",
     "emptyStash": "-- leer --",
@@ -545,6 +550,7 @@
     "clearReferenced": "Auf einige davon verweisen noch andere Stashes."
   },
   "editor": {
+    "saveFailed": "Der Stash konnte nicht gespeichert werden",
     "referenceStash": "Auf einen Stash verweisen",
     "placeholder": "Stash hier eingeben… (Cmd+Enter zum Speichern)",
     "addStash": "Stashen",
@@ -620,6 +626,10 @@
     "updateExternally": "Diese Stashpad-Installation wird außerhalb der App verwaltet. Aktualisiere sie so, wie du sie installiert hast."
   },
   "errors": {
+    "stash": {
+      "gone": "Diesen Stash gibt es nicht mehr. Vielleicht wurde er auf einem anderen Gerät gelöscht.",
+      "context_gone": "Diesen Kontext gibt es nicht mehr. Vielleicht wurde er auf einem anderen Gerät gelöscht."
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad hat auf diesem Rechner keinen sicheren Ort für einen Verschlüsselungsschlüssel. Lege in den Einstellungen eine Passphrase für dieses Gerät fest oder nutze einen Rechner mit Systemschlüsselbund.",
       "device_key_unopenable": "Der Schlüssel dieser Installation lässt sich auf diesem Rechner nicht öffnen.",

@@ -322,6 +322,8 @@
     "activeCount": "{count} installation(s) can read your stashes."
   },
   "contexts": {
+    "saveFailed": "The context could not be saved",
+    "deleteFailed": "The context could not be deleted",
     "title": "Contexts",
     "defaultContext": "Default",
     "back": "Back",
@@ -435,6 +437,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "The stash could not be copied",
+    "moveFailed": "The stash could not be moved",
     "searchPlaceholder": "Search contexts…",
     "selectContext": "Select Context",
     "switchContext": "Switch Context",
@@ -500,6 +504,7 @@
     }
   },
   "stashCard": {
+    "saveFailed": "The change could not be saved",
     "showMore": "Show more",
     "showLess": "Show less",
     "emptyStash": "-- empty --",
@@ -545,6 +550,7 @@
     "clearReferenced": "Some of them are still referenced by other stashes."
   },
   "editor": {
+    "saveFailed": "The stash could not be saved",
     "referenceStash": "Reference a stash",
     "placeholder": "Type your stash here… (Cmd+Enter to save)",
     "addStash": "Stash",
@@ -620,6 +626,10 @@
     "updateExternally": "This copy of Stashpad is managed outside the app. Update it the way you installed it."
   },
   "errors": {
+    "stash": {
+      "gone": "This stash no longer exists. It may have been deleted on another device.",
+      "context_gone": "This context no longer exists. It may have been deleted on another device."
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad has nowhere safe on this machine to keep an encryption key. Set a device passphrase under Settings, or use a machine with a system keychain.",
       "device_key_unopenable": "This installation's key could not be opened on this machine.",

@@ -32,39 +32,32 @@ describe('DesktopStorageAdapter', () => {
         mockInvoke.mockClear();
     });
 
-    describe('saveStash', () => {
-        it('should call save_stash command with correct parameters', async () => {
-            const stash: StashItem = {
+    describe('changing stashes', () => {
+        const stash = { id: 'test-id', contextId: 'default', content: 'test content', attachments: [] };
+
+        it('hands a new stash over with where to put it', async () => {
+            mockInvoke.mockResolvedValue({ ...stash, createdAt: '2026-01-08T00:00:00Z' });
+            const created = await adapter.createStash(stash, true);
+
+            expect(mockInvoke).toHaveBeenCalledWith('create_stash', { stash, invertPosition: true });
+            expect(created.createdAt).toBe('2026-01-08T00:00:00Z');
+        });
+
+        it('sends only what an edit changes', async () => {
+            await adapter.updateStash('test-id', { enhancedContent: 'better' });
+
+            expect(mockInvoke).toHaveBeenCalledWith('update_stash', {
                 id: 'test-id',
-                content: 'test content',
-                attachments: [],
-                createdAt: '2026-01-08T00:00:00Z',
-                contextId: 'default',
-            };
-
-            mockInvoke.mockResolvedValue(undefined);
-            await adapter.saveStash(stash);
-
-            expect(mockInvoke).toHaveBeenCalledWith('save_stash', {
-                options: { stash, invertPosition: false },
+                change: { enhancedContent: 'better' },
             });
         });
 
-        it('should pass invertPosition option when provided', async () => {
-            const stash: StashItem = {
-                id: 'test-id',
-                content: 'test content',
-                attachments: [],
-                createdAt: '2026-01-08T00:00:00Z',
-                contextId: 'default',
-            };
+        it('names the stash and the context for a move and a copy', async () => {
+            await adapter.moveStash('test-id', 'work');
+            await adapter.duplicateStash('test-id', 'work');
 
-            mockInvoke.mockResolvedValue(undefined);
-            await adapter.saveStash(stash, { invertPosition: true });
-
-            expect(mockInvoke).toHaveBeenCalledWith('save_stash', {
-                options: { stash, invertPosition: true },
-            });
+            expect(mockInvoke).toHaveBeenCalledWith('move_stash', { id: 'test-id', contextId: 'work' });
+            expect(mockInvoke).toHaveBeenCalledWith('duplicate_stash', { id: 'test-id', contextId: 'work' });
         });
     });
 
@@ -153,7 +146,7 @@ describe('DesktopStorageAdapter', () => {
 
             mockInvoke.mockResolvedValue({} as Attachment);
 
-            await adapter.saveAsset(mockFile);
+            await adapter.saveAsset(mockFile, undefined, 'stash-1');
 
             const [, , options] = mockInvoke.mock.calls[0];
             expect(
@@ -167,7 +160,7 @@ describe('DesktopStorageAdapter', () => {
             ).toEqual({
                 name: 'test.txt',
                 contextId: null,
-                stashId: null,
+                stashId: 'stash-1',
                 syntax: null,
             });
         });
@@ -274,18 +267,15 @@ describe('DesktopStorageAdapter', () => {
         });
     });
 
-    describe('saveContext', () => {
-        it('should call save_context with context object', async () => {
-            const context: Context = {
-                id: 'new-context',
-                name: 'New Context',
-                rules: [{ ruleType: 'title', value: 'test', matchType: 'contains' }],
-            };
+    describe('updateContext', () => {
+        it('sends only what can be edited', async () => {
+            const rules: Context['rules'] = [{ ruleType: 'title', value: 'test', matchType: 'contains' }];
+            await adapter.updateContext({ id: 'work', name: 'Work', rules, lastUsed: 'earlier', updatedAt: 1 });
 
-            mockInvoke.mockResolvedValue(undefined);
-            await adapter.saveContext(context);
-
-            expect(mockInvoke).toHaveBeenCalledWith('save_context', { context });
+            expect(mockInvoke).toHaveBeenCalledWith('update_context', {
+                id: 'work',
+                change: { name: 'Work', description: undefined, rules },
+            });
         });
     });
 

@@ -88,14 +88,6 @@ pub struct StashItem {
     pub deleted: bool,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveOptions {
-    pub stash: StashItem,
-    #[serde(default)]
-    pub invert_position: bool,
-}
-
 #[derive(serde::Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AppContext {
@@ -104,7 +96,7 @@ pub struct AppContext {
     pub detected_context_id: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextRule {
     pub rule_type: String, // "process" or "title"

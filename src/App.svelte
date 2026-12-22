@@ -43,7 +43,8 @@
    import { APP_VERSION } from "$lib/utils/version";
    import UpdateNotice from "$lib/components/UpdateNotice.svelte";
    import { errorText } from "$lib/errors";
-   import { nowIso, nowMs } from "$lib/utils/time";
+   import { showError } from "$lib/utils/show-error";
+   import { nowMs } from "$lib/utils/time";
 
    import { log } from "$lib/utils/log";
    /**
@@ -330,7 +331,6 @@
    // Context Switching Logic
    let contextSelectorOpen = $state(false);
    let isCycling = $state(false); // Track if user is cycling through contexts
-   let lastUsedContexts = $state<string[]>([]); // Future use
    let stashCounts = $state<Record<string, number>>({});
 
    // Load stash counts when context switcher opens
@@ -476,17 +476,21 @@
          settings.activeContextId = ctxId;
          currentContextId = ctxId;
 
-         // Update lastUsed timestamp for selected context
-         const ctx = contexts.find((c) => c.id === ctxId);
-         if (ctx) {
-            ctx.lastUsed = nowIso();
-            // Save context update
-            adapter.saveContext(ctx);
-         }
-
+         noteContextUse(ctxId);
          adapter.saveSettings(settings);
       }
       contextSelectorOpen = false;
+   }
+
+   /** So that the switcher can list the contexts by when they were last used. */
+   async function noteContextUse(id: string) {
+      try {
+         const lastUsed = await adapter.markContextUsed(id);
+         const context = contexts.find((c) => c.id === id);
+         if (context) context.lastUsed = lastUsed;
+      } catch (e) {
+         log.error("Could not note that a context was used", e);
+      }
    }
 
    async function handleMoveStash(
@@ -495,33 +499,15 @@
       keepCopy: boolean,
    ) {
       try {
-         if (keepCopy) {
-            const copy: StashItem = {
-               ...item,
-               id: crypto.randomUUID(),
-               contextId: targetId,
-               createdAt: nowIso(),
-            };
-            await adapter.saveStash(copy);
-         } else {
-            const updated: StashItem = {
-               ...item,
-               contextId: targetId,
-               createdAt: item.createdAt, // Ensure created_at is preserved? Or update? Types say it is string.
-               content: item.content,
-               files: item.files || [],
-               completed: item.completed,
-               // ...item might override something if I am not careful.
-            };
-            // Ideally just ...item and overwrite contextId
-            // But let's stick to safe spread
-            const safeUpdated = { ...item, contextId: targetId };
-            await adapter.saveStash(safeUpdated);
-         }
-         refreshTrigger++;
+         if (keepCopy) await adapter.duplicateStash(item.id, targetId);
+         else await adapter.moveStash(item.id, targetId);
       } catch (e) {
-         log.error("Failed to move/copy stash", e);
+         showError(
+            $_(keepCopy ? "contextSwitcher.copyFailed" : "contextSwitcher.moveFailed"),
+            e,
+         );
       }
+      refreshTrigger++;
    }
 
    function getAvailableContexts() {
@@ -705,18 +691,15 @@
             {stashCounts}
             autoContextDetection={settings.autoContextDetection}
             mode={movingStash ? "move" : "switch"}
-            title={movingStash ? "Move Stash to…" : "Switch Context"}
             onSelect={(ctx, shift) => selectContext(ctx.id, shift)}
             onCreate={async (name) => {
-               const newContext = {
-                  id: crypto.randomUUID(),
-                  name,
-                  rules: [],
-                  lastUsed: nowIso(),
-               };
-               await adapter.saveContext(newContext);
-               contexts = [...contexts, newContext];
-               selectContext(newContext.id);
+               try {
+                  const created = await adapter.createContext(name);
+                  contexts = [...contexts, created];
+                  selectContext(created.id);
+               } catch (e) {
+                  showError($_("contexts.saveFailed"), e);
+               }
             }}
             onAutoContextToggle={(enabled) => {
                settings.autoContextDetection = enabled;
@@ -741,6 +724,7 @@
                contextSelectorOpen = false;
                view = "Settings";
             }}
+            onContextDetected={noteContextUse}
             {settings}
             {contexts}
             bind:currentContextId

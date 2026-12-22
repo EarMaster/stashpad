@@ -47,6 +47,7 @@ mod project_digest;
 mod project_folders;
 mod settings;
 mod shortcuts;
+mod stash_ops;
 mod stashes;
 mod state;
 mod sync;
@@ -520,8 +521,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             utils::get_previous_app_info,
             utils::get_smart_transfer_target,
-            stashes::save_stash,
-            stashes::save_stashes,
+            stashes::create_stash,
+            stashes::update_stash,
+            stashes::set_stash_completed,
+            stashes::move_stash,
+            stashes::duplicate_stash,
+            stashes::save_stash_order,
             transfer::export_context_archive,
             transfer::read_import_archive,
             transfer::commit_import,
@@ -534,6 +539,7 @@ pub fn run() {
             stashes::trigger_auto_cleanup,
             stashes::save_asset,
             stashes::save_asset_from_path,
+            stashes::attach_file,
             ai::ai_enhance,
             ai::ai_test_connection,
             stashes::delete_asset,
@@ -571,8 +577,9 @@ pub fn run() {
             handover::file_size,
             utils::is_windows_10,
             contexts::get_contexts,
-            contexts::save_contexts,
-            contexts::save_context,
+            contexts::create_context,
+            contexts::update_context,
+            contexts::mark_context_used,
             contexts::delete_context,
             project_folders::get_context_folders,
             project_folders::pick_context_folder,

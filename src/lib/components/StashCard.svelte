@@ -15,6 +15,7 @@
 
 <script lang="ts">
   import type {
+    StashChange,
     StashItem,
     FilePreviewData,
     Attachment,
@@ -85,6 +86,8 @@
   import { externalLinks } from "$lib/actions/externalLinks";
 
   import { log } from "$lib/utils/log";
+  import { showError } from "$lib/utils/show-error";
+  import { errorText } from "$lib/errors";
   let {
     item,
     mode,
@@ -96,7 +99,8 @@
     onMoveToBottom,
     onToggleComplete,
     onDelete,
-    onUpdateContent,
+    onUpdate,
+    onFilesAdded,
     availableTags = [],
     aiConfig,
     currentContext,
@@ -117,11 +121,10 @@
     onMoveToBottom: () => void;
     onToggleComplete: () => void;
     onDelete: (skipConfirm?: boolean) => void;
-    onUpdateContent: (
-      content: string,
-      attachments: Attachment[],
-      enhancedContent?: string,
-    ) => void;
+    /** Save a change to the stash. Rejects if that failed. */
+    onUpdate: (change: StashChange) => Promise<void>;
+    /** Files were added, which are stored already. */
+    onFilesAdded: () => void;
     availableTags?: string[];
     aiConfig?: AIConfig;
     /** Current context object for AI enhancement */
@@ -382,12 +385,10 @@
     if (files.length > 0) await adapter.startDrag("", files);
   }
 
-  function saveEdit(content: string, attachments: Attachment[]) {
-    if (
-      content.trim() !== item.content ||
-      JSON.stringify(attachments) !== JSON.stringify(item.attachments)
-    ) {
-      onUpdateContent(content, attachments);
+  /** Fails if it could not be saved, and the editor then stays open with what is in it. */
+  async function saveEdit(content: string, removedAttachments: string[], added: boolean) {
+    if (content.trim() !== item.content || removedAttachments.length > 0 || added) {
+      await onUpdate({ content, removedAttachments });
     }
     isEditing = false;
   }
@@ -420,12 +421,11 @@
         enhanceContext,
       );
       // Store enhanced version separately, keep original intact
-      onUpdateEnhancedContent(enhanced);
+      await onUpdate({ enhancedContent: enhanced });
       showEnhanced = true;
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
       await message(
-        $_("stashCard.enhanceError", { values: { error: errorMsg } }),
+        $_("stashCard.enhanceError", { values: { error: errorText(err) } }),
         { title: $_("stashCard.enhanceWithAI"), kind: "error" },
       );
     } finally {
@@ -441,22 +441,15 @@
   }
 
   /**
-   * Update the enhanced content.
-   */
-  function onUpdateEnhancedContent(enhanced: string) {
-    // Create updated item with new enhancedContent
-    const updatedItem = { ...item, enhancedContent: enhanced };
-    // Use the existing update mechanism - parent will handle persistence
-    onUpdateContent(item.content, item.attachments, enhanced);
-  }
-
-  /**
    * Remove the enhanced version, keeping only the original.
    */
-  function removeEnhancedVersion() {
+  async function removeEnhancedVersion() {
     showEnhanced = false;
-    // Pass empty string to clear the enhanced content
-    onUpdateContent(item.content, item.attachments, "");
+    try {
+      await onUpdate({ enhancedContent: "" });
+    } catch (err) {
+      showError($_("stashCard.saveFailed"), err);
+    }
   }
 
   /**
@@ -467,8 +460,6 @@
       // The backend opens the dialog, so it knows these files were picked - see handover.rs.
       const paths = await adapter.pickFiles($_("editor.selectFilesTitle"), true);
       if (paths.length > 0) {
-        let newAttachments = [...item.attachments];
-
         const currentTotal = calculateTotalAttachmentSize(item.attachments);
         let plannedAddition = 0;
 
@@ -514,20 +505,12 @@
             // If check passes, track the size
             plannedAddition += size;
 
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              item.contextId,
-              item.id,
-            );
-            // Ensure IDs are consistent
-            attachment.stashId = item.id;
-            newAttachments.push(attachment);
+            await adapter.attachFile(item.id, path);
           } catch (err) {
-            log.error("Failed to save asset from path", err);
+            await showError($_("stashCard.saveFailed"), err);
           }
         }
-        // Update the stash with the new files
-        onUpdateContent(item.content, newAttachments);
+        onFilesAdded();
       }
     } catch (err) {
       log.error("Failed to open file picker", err);

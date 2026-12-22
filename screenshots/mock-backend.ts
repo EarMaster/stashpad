@@ -34,10 +34,11 @@ import { toCanonical } from '../src/lib/utils/time';
 /** Commands whose answer is "nothing happened, carry on". */
 const NO_OP = new Set([
     'save_settings',
-    'save_stash',
-    'save_stashes',
-    'save_context',
-    'save_contexts',
+    'update_stash',
+    'set_stash_completed',
+    'move_stash',
+    'save_stash_order',
+    'update_context',
     'delete_stash',
     'delete_context',
     'delete_asset',
@@ -123,6 +124,26 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return state.contexts;
             case 'load_stashes':
                 return state.stashes;
+            case 'create_stash': {
+                const created: StashItem = {
+                    ...(payload?.stash as StashItem),
+                    createdAt: toCanonical(fixtures.NOW),
+                };
+                state.stashes = [created, ...state.stashes];
+                return created;
+            }
+            case 'create_context': {
+                const created: Context = {
+                    id: `context-${state.contexts.length}`,
+                    name: String(payload?.name),
+                    rules: [],
+                    lastUsed: toCanonical(fixtures.NOW),
+                };
+                state.contexts = [...state.contexts, created];
+                return created;
+            }
+            case 'mark_context_used':
+                return toCanonical(fixtures.NOW);
             case 'get_previous_app_info':
                 return fixtures.previousApp;
             case 'get_smart_transfer_target':
@@ -154,6 +175,7 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return previewFor(String(payload?.path ?? ''));
             case 'save_asset':
             case 'save_asset_from_path':
+            case 'attach_file':
                 return newAttachment(payload);
             // A sync that succeeded and brought nothing back. The header shows a red cloud for
             // a failed one, so a sloppy answer here is visible in every screenshot.

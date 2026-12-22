@@ -15,16 +15,25 @@ popover, not for the person who wrote the commit.
 
 - **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
   decided in the part of the app that draws the interface, so a window that hung or was reloaded
-  took syncing down with it. It now runs in the background part, and so do downloading attachments
-  and putting together what a copy holds. Nothing changes in how you use it
+  took syncing down with it. It now runs in the background part, and so do downloading attachments,
+  putting together what a copy holds, and creating, changing and moving stashes. Nothing changes in
+  how you use it
 
 ### Fixed
 
+- **A stash that could not be saved stays in the editor.** If writing it down failed, Stashpad
+  emptied the editor as if all was well, and the text was gone. It now stays where it is and you are
+  told why. Completing, moving, sorting and deleting also say so when they did not work
 - **What you type while a sync is running is no longer lost.** If another device had changed the
   same stash, its version could arrive a moment after you had started editing and replace what you
   had just written, and the lost text was never sent anywhere. The same went for a context. The
   newer version is now kept, and an attachment added on another device arrives without bringing an
   older text along with it
+- **Completing or moving a stash changes nothing else about it.** Both also wrote back the text as
+  the window last knew it, which could undo an edit that had just arrived from another device
+- **A copy in another context has its attachments.** Holding Shift while moving a stash copied the
+  text and silently left the files behind. The copy now gets files of its own, and waits for those
+  that are still being downloaded. Copies you made earlier stay without them
 - **Changes made during a sync are sent right afterwards.** They could wait up to 15 minutes, as did
   an account export you had just read back in and an account you had just switched to encryption
 - **"Complete all" completes your stashes again.** It asked for confirmation and then changed
@@ -42,6 +51,12 @@ popover, not for the person who wrote the commit.
   empty path for them. A copy now says which files are not on this device yet
 - **Files of a deleted stash are no longer downloaded again.** The next sync fetched the attachments
   you had just got rid of, and they stayed on the disk
+- **An attachment you add and take out again before saving is really gone.** It came back on a stash
+  you were editing, and its file stayed on the disk
+- Deleting a stash that was moved from another context now also deletes its files from the disk
+- With new stashes set to go to the bottom, a stash you complete or open again goes there too,
+  instead of keeping its old place
+- The window for moving a stash has its title in your language
 - A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
   instead of failing with the same error every few minutes
 - The first sync on a new device no longer sends everything twice

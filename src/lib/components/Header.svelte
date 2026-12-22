@@ -15,7 +15,6 @@
 
 <script lang="ts">
   import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-  import { nowIso } from "$lib/utils/time";
   import type { AppContext, Settings, Context } from "$lib/types";
   import type { SyncStatus, SyncStatusDetail } from "$lib/services/cloud-sync";
   import { _ } from "$lib/i18n";
@@ -47,6 +46,7 @@
   let {
     transferMode = $bindable("Drag"),
     onOpenSettings,
+    onContextDetected,
     settings,
     contexts,
     currentContextId = $bindable(),
@@ -61,6 +61,8 @@
   } = $props<{
     transferMode: string;
     onOpenSettings: () => void;
+    /** The window in front belongs to another context, and that one is now in use. */
+    onContextDetected?: (id: string) => void;
     settings: Settings;
     contexts: Context[];
     currentContextId: string;
@@ -129,12 +131,7 @@
           settings.activeContextId = detectedId;
           adapter.saveSettings(settings);
 
-          // Update lastUsed timestamp for the detected context
-          const ctx = contexts.find((c) => c.id === detectedId);
-          if (ctx) {
-            ctx.lastUsed = nowIso();
-            adapter.saveContext(ctx);
-          }
+          onContextDetected?.(detectedId);
         }
       } else {
         // No match detected: keep the current context (don't switch)
