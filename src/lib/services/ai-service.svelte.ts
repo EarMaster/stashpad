@@ -12,6 +12,7 @@
 // See the GNU Affero General Public License for more details.
 
 import type { AIConfig } from '$lib/types';
+import { extractTagsAndColors } from '$lib/utils/tags';
 import { DesktopStorageAdapter } from '$lib/services/desktop-adapter';
 import { isAppleIntelligencePreset } from '$lib/utils/ai-presets';
 import { listen } from '@tauri-apps/api/event';
@@ -185,8 +186,7 @@ Use this context to make the prompt more specific and relevant to the project.
         );
 
         // Post-process to ensure no hallucinated tag headers if original had none
-        const originalTags = content.match(/#[\w-]+/g);
-        if (!originalTags) {
+        if (extractTagsAndColors(content).tags.length === 0) {
             // Remove common variations of the tag header if it appears at the end
             enhancedContent = enhancedContent.replace(/\n*^(TAGS:|#Tags:|Tags:).*$/im, "");
         }

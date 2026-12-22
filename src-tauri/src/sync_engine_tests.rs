@@ -755,6 +755,22 @@ async fn only_files_that_are_not_here_are_fetched() {
     assert_eq!(setup.at().missing, [["not-here"]]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn files_of_a_deleted_stash_are_left_alone() {
+    // Its rows outlive the files, and blank paths looked like files still to be fetched: the
+    // next sync brought back everything that had just been removed.
+    let setup = Setup::started(|w| {
+        let mut mine = with_files(stash("s1", "", AT), vec![attachment("a1", "")]);
+        mine.deleted = true;
+        w.stashes = Ok(vec![mine]);
+        let mut theirs = remote("s2", "", &iso(AT), remote_file("a2"));
+        theirs["deletedAt"] = json!(iso(AT));
+        w.stash_reply = Ok(reply(json!([theirs])));
+    })
+    .await;
+    assert!(setup.at().missing.is_empty());
+}
+
 fn many_files(count: usize) -> Vec<StashItem> {
     let files = (0..count).map(|i| attachment(&format!("a{}", i), "/cache/x.png"));
     vec![with_files(stash("s1", "", AT), files.collect())]
@@ -792,18 +808,6 @@ async fn an_upload_is_followed_by_a_sync_that_tells_the_others() {
     assert_eq!(setup.syncs(), 2);
     sleep(DEBOUNCE_DELAY * 3).await;
     assert_eq!(setup.syncs(), 2, "and that is the end of it");
-}
-
-#[tokio::test(start_paused = true)]
-async fn files_of_a_deleted_stash_are_left_alone() {
-    let setup = Setup::started(|w| {
-        let mut gone = with_files(stash("gone", "", AT), vec![attachment("skip", "/tmp/b")]);
-        gone.deleted = true;
-        let kept = with_files(stash("kept", "", AT), vec![attachment("send", "/tmp/a")]);
-        w.stashes = Ok(vec![kept, gone]);
-    })
-    .await;
-    assert_eq!(setup.at().uploads, ["send"]);
 }
 
 #[tokio::test(start_paused = true)]

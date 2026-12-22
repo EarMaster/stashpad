@@ -16,9 +16,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
+use crate::downloads::{DownloadUpdate, Downloads, Fetcher};
 use crate::models::{CloudConfig, Context, StashItem, StashPosition};
 use crate::settings::persist_settings_off_thread;
 use crate::state::{DbState, SettingsState, WsState};
@@ -29,6 +31,9 @@ use crate::uierror::UiError;
 /// and threading it through a dozen unrelated commands would make it easy to forget one.
 static ENGINE: OnceLock<Arc<SyncEngine<Host>>> = OnceLock::new();
 
+/// Brings in the files of attachments that synced without them.
+static DOWNLOADS: OnceLock<Arc<Downloads<Files>>> = OnceLock::new();
+
 /// Set once the app is up. Nothing syncs before the interface has asked for it.
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -38,9 +43,19 @@ pub struct Host {
     ws: Arc<WsState>,
 }
 
+struct Files {
+    db: Arc<DbState>,
+    settings: Arc<SettingsState>,
+}
+
 /// Create the engine. It stays idle until the interface calls [`cloud_sync_start`].
 pub fn install(db: Arc<DbState>, settings: Arc<SettingsState>, ws: Arc<WsState>) {
     let runtime = tauri::async_runtime::handle().inner().clone();
+    let files = Files {
+        db: db.clone(),
+        settings: settings.clone(),
+    };
+    let _ = DOWNLOADS.set(Downloads::new(files, runtime.clone()));
     let _ = ENGINE.set(SyncEngine::new(Host { db, settings, ws }, runtime));
 }
 
@@ -192,14 +207,31 @@ impl SyncBackend for Host {
     }
 
     fn emit(&self, event: SyncEvent) {
-        let Some(app) = APP.get() else { return };
-        let sent = match event {
-            SyncEvent::Status(update) => app.emit("cloud:sync-status", update),
-            SyncEvent::AttachmentsMissing(ids) => app.emit("cloud:attachments-missing", ids),
-        };
-        if let Err(e) = sent {
-            log::warn!("[CloudSync] Could not reach the interface: {}", e);
+        match event {
+            SyncEvent::Status(update) => send("cloud:sync-status", update),
+            SyncEvent::AttachmentsMissing(ids) => {
+                if let Some(downloads) = DOWNLOADS.get() {
+                    downloads.enqueue(ids);
+                }
+            }
         }
+    }
+}
+
+impl Fetcher for Files {
+    async fn fetch(&self, id: String) -> Result<String, UiError> {
+        crate::sync::download_attachment_from_cloud(&self.db, &self.settings, id).await
+    }
+
+    fn report(&self, update: DownloadUpdate) {
+        send("attachment:download", update);
+    }
+}
+
+fn send(event: &str, payload: impl Serialize + Clone) {
+    let Some(app) = APP.get() else { return };
+    if let Err(e) = app.emit(event, payload) {
+        log::warn!("Could not send {} to the interface: {}", event, e);
     }
 }
 
@@ -238,4 +270,23 @@ pub async fn cloud_sync_now() -> Result<bool, UiError> {
 pub async fn cloud_sync_authenticated() -> Result<(), UiError> {
     engine()?.authenticated().await;
     Ok(())
+}
+
+fn downloads() -> Result<&'static Arc<Downloads<Files>>, UiError> {
+    DOWNLOADS
+        .get()
+        .ok_or_else(|| "Attachment downloads are not set up".into())
+}
+
+/// The downloads that are waiting, running or failed, for an interface that has just opened.
+#[tauri::command]
+pub async fn attachment_downloads() -> Result<Vec<DownloadUpdate>, UiError> {
+    Ok(downloads()?.snapshot())
+}
+
+/// Fetch an attachment ahead of all others, because the user is waiting for it. Returns where
+/// it is, at once if it is already here.
+#[tauri::command]
+pub async fn request_attachment(id: String) -> Result<String, UiError> {
+    downloads()?.request(id).await
 }

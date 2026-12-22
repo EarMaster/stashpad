@@ -15,14 +15,11 @@ import { describe, it, expect } from 'vitest';
 import type { StashItem } from '$lib/types';
 import {
     findRefTrigger,
-    formatCopyRefs,
     makeRefLink,
     parseRefIds,
-    planCopyRefs,
     rankRefCandidates,
     refLabel,
     resolveRef,
-    REF_COPY_LIMITS,
 } from '../stash-refs';
 import { safeParse } from '../markdown';
 
@@ -130,70 +127,6 @@ describe('rankRefCandidates', () => {
 
     it('leaves out the stash being edited', () => {
         expect(rankRefCandidates('', stashes, B).map((s) => s.id)).toEqual([C, A]);
-    });
-});
-
-describe('planCopyRefs / formatCopyRefs', () => {
-    const resolveIn = (stashes: StashItem[]) => (id: string) => resolveRef(id, stashes, 'work');
-
-    it('numbers the links and inlines their targets one level deep', () => {
-        const stashes = [
-            stash(B, `Target text linking [c](stash:${C})`),
-            stash(C, 'never inlined'),
-        ];
-        const { body, refs } = planCopyRefs(`Do it, see [label](stash:${B}).`, resolveIn(stashes));
-        expect(body).toBe('Do it, see [label] (ref 1).');
-        expect(refs).toHaveLength(1);
-        expect(refs[0].inline).toBe('Target text linking [c]');
-
-        const section = formatCopyRefs(refs, new Map());
-        expect(section).toContain('# REFERENCED STASHES');
-        expect(section).toContain('## Ref 1: Target text linking c');
-        expect(section).not.toContain('never inlined');
-    });
-
-    it('does not follow a cycle', () => {
-        const stashes = [stash(A, `a [b](stash:${B})`), stash(B, `b [a](stash:${A})`)];
-        const { refs } = planCopyRefs(`[b](stash:${B})`, resolveIn(stashes));
-        expect(refs.map((r) => r.id)).toEqual([B]);
-    });
-
-    it('notes gone and moved targets without their content', () => {
-        const stashes = [stash(C, 'Title\nsecret elsewhere', { contextId: 'home' })];
-        const { refs } = planCopyRefs(`[old](stash:${A}) [moved](stash:${C})`, resolveIn(stashes));
-        const section = formatCopyRefs(refs, new Map());
-        expect(section).toContain('## Ref 1: old\n(This stash was deleted');
-        expect(section).toContain('moved to another context');
-        expect(section).not.toContain('secret elsewhere');
-    });
-
-    it('truncates a long target and points at its file', () => {
-        const long = 'y'.repeat(REF_COPY_LIMITS.each + 1);
-        const { refs } = planCopyRefs(`[t](stash:${B})`, resolveIn([stash(B, long)]));
-        expect(refs[0].inline).toHaveLength(REF_COPY_LIMITS.preview);
-        expect(refs[0].full).toBe(long);
-        const section = formatCopyRefs(refs, new Map([[B, '/cache/refs/b.md']]));
-        expect(section).toContain('[Truncated. Full text: /cache/refs/b.md]');
-    });
-
-    it('caps the total inlined across all references', () => {
-        const each = 'z'.repeat(REF_COPY_LIMITS.each);
-        const ids = [A, B, C, 'dddddddd-0000-4000-8000-000000000004', 'eeeeeeee-0000-4000-8000-000000000005'];
-        const stashes = ids.map((id) => stash(id, each));
-        const content = ids.map((id) => `[x](stash:${id})`).join(' ');
-        const { refs } = planCopyRefs(content, resolveIn(stashes));
-        const inlined = refs.reduce((n, r) => n + (r.inline?.length ?? 0), 0);
-        expect(refs.filter((r) => r.full)).toHaveLength(1);
-        expect(inlined).toBeLessThanOrEqual(REF_COPY_LIMITS.total + REF_COPY_LIMITS.preview);
-    });
-
-    it('applies the tag stripping to referenced text too', () => {
-        const { refs } = planCopyRefs(
-            `[t](stash:${B})`,
-            resolveIn([stash(B, 'fix it #urgent')]),
-            (t) => t.replace(/#[\w-]+/g, '').trim(),
-        );
-        expect(refs[0].inline).toBe('fix it');
     });
 });
 

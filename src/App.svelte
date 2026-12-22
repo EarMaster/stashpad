@@ -18,7 +18,6 @@
       DesktopStorageAdapter,
    } from "$lib/services/desktop-adapter";
    import { CloudSyncService, type SyncStatus, type SyncStatusDetail } from "$lib/services/cloud-sync";
-   import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
    import { _ } from "$lib/i18n";
    import type { Settings, StashItem, Context, Attachment, LocalKeyStatus } from "$lib/types";
    import Header from "$lib/components/Header.svelte";
@@ -89,9 +88,6 @@
    const adapter = new DesktopStorageAdapter();
    let localKeyStatus = $state<LocalKeyStatus>("notNeeded");
    const cloudSync = new CloudSyncService(adapter);
-
-   // The attachment download queue needs an adapter to fetch bytes with.
-   attachmentSync.setAdapter(adapter);
 
    updateChecker.configure({
       check: (options) => check(options),
@@ -810,7 +806,6 @@
                bind:allTags
                bind:refCandidates
                onSwitchContext={(id) => selectContext(id)}
-               stripTagsOnCopy={settings.stripTagsOnCopy ?? true}
                aiConfig={settings.aiConfig}
                {autoDetectedWindowTitle}
             />

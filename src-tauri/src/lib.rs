@@ -28,8 +28,11 @@ use tauri::Manager;
 mod account_export;
 mod ai;
 mod browser_drop;
+mod content;
 mod contexts;
+mod copy;
 pub mod db;
+mod downloads;
 mod e2ee;
 mod e2ee_enrol;
 mod e2ee_session;
@@ -527,7 +530,7 @@ pub fn run() {
             stashes::delete_stash,
             stashes::complete_open_stashes,
             stashes::delete_completed_stashes,
-            stashes::write_reference_file,
+            copy::copy_stash,
             stashes::trigger_auto_cleanup,
             stashes::save_asset,
             stashes::save_asset_from_path,
@@ -597,7 +600,8 @@ pub fn run() {
             sync_host::cloud_sync_status,
             sync_host::cloud_sync_now,
             sync_host::cloud_sync_authenticated,
-            sync::download_attachment_from_cloud,
+            sync_host::attachment_downloads,
+            sync_host::request_attachment,
             utils::get_installation_source,
             logging::log_frontend,
             browser_drop::read_dropped_image,

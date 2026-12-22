@@ -16,6 +16,7 @@ import hljs from "highlight.js";
 import DOMPurify from "dompurify";
 import type { RefState } from "./stash-refs";
 import { readFileRef, type FileRefResolver } from "./file-refs";
+import { findInText, isHexColor, tagAtStart } from "./tags";
 
 /**
  * How a `stash:` link should look, supplied by the component rendering it.
@@ -149,15 +150,11 @@ const markedInstance = new Marked(
                 name: 'color',
                 level: 'inline',
                 start(src) {
-                    const match = src.match(/(?:^|[^a-zA-Z0-9_])#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![a-zA-Z0-9_-])/);
-                    if (match && match.index !== undefined) {
-                        return match.index + (match[0].startsWith('#') ? 0 : 1);
-                    }
-                    return undefined;
+                    return findInText(src).find((t) => t.isColor)?.start;
                 },
                 tokenizer(src, tokens) {
-                    const match = isHexColor(src);
-                    if (match) {
+                    const match = tagAtStart(src);
+                    if (match && isHexColor(match)) {
                         return {
                             type: 'color',
                             raw: match,
@@ -174,24 +171,15 @@ const markedInstance = new Marked(
                 name: 'tag',
                 level: 'inline',
                 start(src) {
-                    const match = src.match(/(?:^|[^a-zA-Z0-9_])#[\w-]+/);
-                    if (match && match.index !== undefined) {
-                        return match.index + (match[0].startsWith('#') ? 0 : 1);
-                    }
-                    return undefined;
+                    return findInText(src).find((t) => !t.isColor)?.start;
                 },
                 tokenizer(src, tokens) {
-                    const rule = /^#[\w-]+/;
-                    const match = rule.exec(src);
-                    if (match) {
-                        // Check if it's a hex color (Option 1: Strict exclusion)
-                        if (isHexColor(match[0])) {
-                            return; // Let the color extension handle it or just treat as plain text
-                        }
+                    const match = tagAtStart(src);
+                    if (match && !isHexColor(match)) {
                         return {
                             type: 'tag',
-                            raw: match[0],
-                            text: match[0]
+                            raw: match,
+                            text: match
                         };
                     }
                 },
@@ -224,40 +212,6 @@ export function getTagHue(text: string): number {
     return Math.abs(hash % 360);
 }
 
-/**
- * Check if a string is a hex color (#HHH, #HHHHHH, #HHHHHHHH).
- * Returns the matched hex string or null.
- */
-export function isHexColor(text: string): string | null {
-    const hexRule = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![a-zA-Z0-9_-])/;
-    const match = hexRule.exec(text);
-    return match ? match[0] : null;
-}
-
-/**
- * Extract all unique tags and hex colors from content, 
- * respecting word boundaries to avoid URL anchors.
- */
-export function extractTagsAndColors(content: string): { tags: string[], colors: string[] } {
-    const regex = /(?:^|[^a-zA-Z0-9_])(#[\w-]+)/g;
-    const tags = new Set<string>();
-    const colors = new Set<string>();
-
-    const matches = content.matchAll(regex);
-    for (const match of matches) {
-        const fullTag = match[1]; // The first capture group is #[\w-]+
-        if (isHexColor(fullTag)) {
-            colors.add(fullTag);
-        } else {
-            tags.add(fullTag);
-        }
-    }
-
-    return {
-        tags: Array.from(tags).sort(),
-        colors: Array.from(colors).sort()
-    };
-}
 
 /**
  * Sanitize HTML output using DOMPurify to prevent XSS attacks.
@@ -301,11 +255,9 @@ export function sanitizeHtml(html: string): string {
     });
 }
 
-const TAG_PATTERN = /(^|[^a-zA-Z0-9_])(#[\w-]+)/g;
-
 /**
- * The badge markup for one `#tag` or `#hex`. `fullTag` only ever matches `#[\w-]+`, so it
- * cannot carry markup of its own; the rest is constant.
+ * The badge markup for one `#tag` or `#hex`. `fullTag` holds only letters,
+ * digits, `_` and `-`, so it cannot carry markup of its own; the rest is constant.
  */
 function badgeHtml(fullTag: string): string {
     if (isHexColor(fullTag)) {
@@ -356,20 +308,17 @@ function injectBadges(html: string): string {
 
     for (const node of textNodes) {
         const text = node.data;
-        TAG_PATTERN.lastIndex = 0;
-        if (!TAG_PATTERN.test(text)) continue;
-        TAG_PATTERN.lastIndex = 0;
+        const tags = findInText(text);
+        if (tags.length === 0) continue;
 
         const fragment = document.createDocumentFragment();
         let last = 0;
-        for (const match of text.matchAll(TAG_PATTERN)) {
-            const [, prefix, fullTag] = match;
-            const tagStart = (match.index ?? 0) + prefix.length;
-            fragment.append(text.slice(last, tagStart));
+        for (const tag of tags) {
+            fragment.append(text.slice(last, tag.start));
             const badge = document.createElement('template');
-            badge.innerHTML = badgeHtml(fullTag);
+            badge.innerHTML = badgeHtml(tag.text);
             fragment.append(badge.content);
-            last = tagStart + fullTag.length;
+            last = tag.start + tag.text.length;
         }
         fragment.append(text.slice(last));
         node.replaceWith(fragment);

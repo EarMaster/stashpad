@@ -945,16 +945,22 @@ impl DbManager {
     }
 
     pub fn get_stashes_for_sync(&mut self) -> Result<Vec<StashItem>> {
-        self.load_stashes_for_sync_where("")
+        self.load_stashes_where("", &[])
     }
 
-    /// Shared loader for the sync payload. `filter` is a trusted, hard-coded SQL
-    /// fragment - never caller input.
-    fn load_stashes_for_sync_where(&mut self, filter: &str) -> Result<Vec<StashItem>> {
-        let sql = format!("SELECT id, context_id, content, files, created_at, completed, completed_at, position, updated_at, enhanced_content, deleted FROM stashes {}", filter);
+    /// One stash, deleted or not. Ids are compared without case, as links to them are.
+    pub fn get_stash(&self, id: &str) -> Result<Option<StashItem>> {
+        let found = self.load_stashes_where("WHERE s.id = ?1 COLLATE NOCASE", &[id])?;
+        Ok(found.into_iter().next())
+    }
+
+    /// Loads whole stashes, deleted ones included. `filter` is a trusted, hard-coded SQL
+    /// fragment over `stashes s` - never caller input, which goes in `params`.
+    fn load_stashes_where(&self, filter: &str, params: &[&str]) -> Result<Vec<StashItem>> {
+        let sql = format!("SELECT id, context_id, content, files, created_at, completed, completed_at, position, updated_at, enhanced_content, deleted FROM stashes s {}", filter);
         let mut stmt = self.conn.prepare(&sql)?;
 
-        let stash_rows = stmt.query_map([], |row| {
+        let stash_rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
             let files_str: String = row.get(3)?;
             let deleted_int: i32 = row.get(10)?;
 
@@ -991,7 +997,7 @@ impl DbManager {
         );
         let mut att_stmt = self.conn.prepare(&att_sql)?;
 
-        let att_rows = att_stmt.query_map([], |row| {
+        let att_rows = att_stmt.query_map(rusqlite::params_from_iter(params), |row| {
             Ok(Attachment {
                 id: row.get(0)?,
                 stash_id: row.get(1)?,
@@ -1129,7 +1135,7 @@ impl DbManager {
         // is the bulk of a sync's local cost, and it runs on every keystroke-triggered
         // sync.
         self.claim_pending("stashes")?;
-        self.load_stashes_for_sync_where("WHERE pending_sync = 2")
+        self.load_stashes_where("WHERE pending_sync = 2", &[])
     }
 
     /// Contexts with local changes the server has not acknowledged, marked in flight.
@@ -3381,6 +3387,35 @@ mod tests {
             1,
             "the tombstone must be queued so other devices learn about the deletion"
         );
+    }
+
+    #[test]
+    fn one_stash_is_read_with_its_own_attachments_only() {
+        let mut db = create_test_db();
+        for id in ["s-one", "s-two"] {
+            let mut stash = stash_with_updated_at(id, id, None);
+            stash.attachments = vec![Attachment {
+                id: format!("att-{}", id),
+                stash_id: id.to_string(),
+                file_path: String::new(),
+                file_name: "a.png".to_string(),
+                file_size: 1,
+                mime_type: None,
+                syntax: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            }];
+            db.save_stash(&stash, None, WriteOrigin::LocalEdit)
+                .expect("save should succeed");
+        }
+
+        let found = db
+            .get_stash("S-ONE")
+            .unwrap()
+            .expect("found, whatever its case");
+        assert_eq!(found.content, "s-one");
+        assert_eq!(found.attachments.len(), 1);
+        assert_eq!(found.attachments[0].id, "att-s-one");
+        assert!(db.get_stash("s-three").unwrap().is_none());
     }
 
     #[test]

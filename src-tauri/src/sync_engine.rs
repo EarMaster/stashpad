@@ -847,12 +847,18 @@ impl<B: SyncBackend> SyncEngine<B> {
         // sync, a visible stall once there are a few hundred of them.
         let mut seen = HashSet::new();
         let mut missing = Vec::new();
-        for attachment in local.iter().flat_map(|s| &s.attachments) {
-            if seen.insert(attachment.id.as_str()) && attachment.file_path.trim().is_empty() {
-                missing.push(attachment.id.clone());
+        // A deleted stash keeps its attachments' rows without their files, and nobody is ever
+        // going to open those.
+        for stash in local.iter() {
+            for attachment in &stash.attachments {
+                let is_blank = attachment.file_path.trim().is_empty();
+                if seen.insert(attachment.id.as_str()) && is_blank && !stash.deleted {
+                    missing.push(attachment.id.clone());
+                }
             }
         }
-        for id in server.iter().flat_map(attachment_ids) {
+        let live = server.iter().filter(|record| !is_deleted(record));
+        for id in live.flat_map(attachment_ids) {
             if seen.insert(id) {
                 missing.push(id.to_string());
             }

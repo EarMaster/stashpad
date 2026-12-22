@@ -15,7 +15,8 @@ popover, not for the person who wrote the commit.
 
 - **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
   decided in the part of the app that draws the interface, so a window that hung or was reloaded
-  took syncing down with it. It now runs in the background part. Nothing changes in how you use it
+  took syncing down with it. It now runs in the background part, and so do downloading attachments
+  and putting together what a copy holds. Nothing changes in how you use it
 
 ### Fixed
 
@@ -31,6 +32,16 @@ popover, not for the person who wrote the commit.
 - **Linking a different account sends it all of your stashes.** When a session had expired and you
   linked another account without signing out first, that account only ever received what you changed
   from then on
+- **Copying without tags takes out the tags and nothing else.** A tag with an umlaut or in another
+  script lost only its first letters, so `#größe` left `öße` behind, while `#fff`, `#include` in a
+  code block and the end of a web address were removed although they are no tags. A stash that
+  mentioned `TAGS:` anywhere was cut off right there. Such tags now also get a proper badge, and are
+  found by the filter and the suggestions while you type
+- **Attachments that are still downloading are treated as attachments.** They could not be removed
+  from a stash, the attachment filter did not count them, and dragging or copying a stash passed on an
+  empty path for them. A copy now says which files are not on this device yet
+- **Files of a deleted stash are no longer downloaded again.** The next sync fetched the attachments
+  you had just got rid of, and they stayed on the disk
 - A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
   instead of failing with the same error every few minutes
 - The first sync on a new device no longer sends everything twice

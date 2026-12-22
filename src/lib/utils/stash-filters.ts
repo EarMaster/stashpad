@@ -10,8 +10,9 @@
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
-import type { Attachment, StashItem } from "$lib/types";
+import type { StashItem } from "$lib/types";
 import { getAttachmentKind, type AttachmentKind } from "./files";
+import { extractTagsAndColors } from "./tags";
 
 /**
  * A single chip in the queue's attachment filter.
@@ -31,21 +32,10 @@ export const ATTACHMENT_FILTERS: AttachmentFilter[] = [
     "other",
 ];
 
-/**
- * Attachments whose bytes still exist.
- *
- * Removing a file keeps its row so the deletion can sync, but blanks the path
- * (see `stashes.rs`). Those tombstones must not make a stash look like it still
- * has attachments.
- */
-export function liveAttachments(item: StashItem): Attachment[] {
-    return (item.attachments ?? []).filter((a) => a.filePath?.trim() !== "");
-}
-
-/** The distinct kinds of live attachment on a stash. */
+/** The distinct kinds of attachment on a stash, whether or not the files are here yet. */
 export function attachmentKinds(item: StashItem): Set<AttachmentKind> {
     const kinds = new Set<AttachmentKind>();
-    for (const attachment of liveAttachments(item)) {
+    for (const attachment of item.attachments ?? []) {
         kinds.add(getAttachmentKind(attachment.fileName));
     }
     return kinds;
@@ -81,7 +71,8 @@ export function matchesAttachmentFilters(
  */
 export function matchesTagFilters(item: StashItem, tags: string[]): boolean {
     if (tags.length === 0) return true;
-    return tags.some((tag) => new RegExp(`${tag}(?![\\w-])`).test(item.content));
+    const own = extractTagsAndColors(item.content).tags;
+    return tags.some((tag) => own.includes(tag));
 }
 
 /**

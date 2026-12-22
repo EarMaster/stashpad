@@ -437,31 +437,6 @@ pub fn perform_startup_cleanup(db: &mut DbManager, settings: &Settings) -> usize
     }
 }
 
-/// Write the full text of a referenced stash that was too long to copy inline, and
-/// return where it went.
-///
-/// The file lives in the referring stash's own cache folder, under `refs/`, so it is
-/// removed with that stash like any attachment. It is rewritten on every copy, so it
-/// always holds the target as it was when the copy was made.
-#[tauri::command]
-pub async fn write_reference_file(
-    context_id: String,
-    stash_id: String,
-    target_id: String,
-    content: String,
-) -> Result<String, UiError> {
-    let dir = get_stash_cache_path(&stash_id, Some(&context_id)).join("refs");
-    let path = dir.join(format!("{}.md", safe_component(&target_id)));
-    tauri::async_runtime::spawn_blocking(move || {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::write(&path, content).map_err(|e| e.to_string())?;
-        Ok::<_, String>(path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(UiError::from)
-}
-
 #[tauri::command]
 pub async fn save_stashes(
     state: State<'_, Arc<DbState>>,
@@ -821,6 +796,18 @@ pub async fn save_asset_from_path(
     })
 }
 
+/// Where an attachment's file is on this device. Empty if it is not here.
+fn attachment_path(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<String> {
+    let path = conn
+        .query_row(
+            "SELECT file_path FROM attachments WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(path.unwrap_or_default())
+}
+
 /// Deletes an asset file from the cache directory, and the row that referenced it.
 ///
 /// Only deletes files that are within the cache directory structure
@@ -838,6 +825,24 @@ pub async fn delete_asset(
     path: String,
 ) -> Result<(), UiError> {
     let _sync = crate::sync_host::SyncAfter;
+
+    // The interface knows no path for an attachment whose file is still in the cloud, or has
+    // come in since it loaded the stash. The database does; if it has none either, there is
+    // only the row to remove.
+    let path = match id.as_deref() {
+        Some(id) if path.trim().is_empty() => {
+            let db = state.lock_db();
+            let stored = attachment_path(&db.conn, id).map_err(|e| e.to_string())?;
+            if stored.trim().is_empty() {
+                db.conn
+                    .execute("DELETE FROM attachments WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            stored
+        }
+        _ => path,
+    };
     log::info!("Deleting asset: {}", path);
 
     let file_path = std::path::Path::new(&path);

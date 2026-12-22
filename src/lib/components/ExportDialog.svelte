@@ -9,7 +9,6 @@
     import { portal } from "$lib/actions/portal";
     import { trapFocus } from "$lib/actions/trapFocus";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-    import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
     import { errorCode, errorText } from "$lib/errors";
     import type { Context, StashItem } from "$lib/types";
     import { getRelativeTime } from "$lib/utils/date";
@@ -222,7 +221,7 @@
                 const ids = missingAttachmentIds(e);
                 if (ids.length === 0) throw e;
                 isDownloading = true;
-                await Promise.all(ids.map((id) => attachmentSync.request(id, "")));
+                await Promise.all(ids.map((id) => adapter.requestAttachment(id)));
                 isDownloading = false;
                 await run();
             }

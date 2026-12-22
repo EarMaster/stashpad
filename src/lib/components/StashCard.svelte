@@ -62,16 +62,14 @@
   import { getRelativeTime } from "$lib/utils/date";
   import {
     safeParse,
-    isHexColor,
-    extractTagsAndColors,
     type RefDisplay,
   } from "$lib/utils/markdown";
   import {
-    formatCopyRefs,
-    planCopyRefs,
     refLabel,
     type ResolvedRef,
   } from "$lib/utils/stash-refs";
+  import { extractTagsAndColors } from "$lib/utils/tags";
+  import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
   import StashRefPreview from "./StashRefPreview.svelte";
   import FileRefPreview from "./FileRefPreview.svelte";
   import ActionButton from "./ActionButton.svelte";
@@ -91,7 +89,6 @@
     item,
     mode,
     showReorderHandle = true,
-    stripTagsOnCopy = true,
     isFirst = false,
     isLast = false,
     onMoveRequest,
@@ -113,7 +110,6 @@
     item: StashItem;
     mode: "Drag" | "Copy";
     showReorderHandle?: boolean;
-    stripTagsOnCopy?: boolean;
     isFirst?: boolean;
     isLast?: boolean;
     onMoveRequest: () => void;
@@ -366,54 +362,24 @@
     }
   });
 
+  /** Copy what the card shows. `invert` flips the setting about keeping tags. */
   async function handleCopy(invert = false) {
-    // Use the currently displayed content (original or enhanced based on toggle)
-    let content = displayContent;
-
-    // Strip tags if setting is enabled (and not inverted) or disabled (and inverted)
-    const shouldStrip = stripTagsOnCopy ? !invert : invert;
-    const stripTags = (text: string) =>
-      text
-        .replace(/TAGS:[\s\S]*$/, "")
-        .replace(/#[\w-]+/g, "")
-        .trim();
-
-    if (shouldStrip) {
-      content = stripTags(content);
+    try {
+      await adapter.copyStash(item.id, showEnhanced, invert);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch (err) {
+      log.error("Failed to copy a stash", err);
     }
+  }
 
-    // Referenced stashes travel with the copy, one level deep and size-capped. One
-    // too long to inline is written to a file beside this stash's attachments, so
-    // the AI tool can read it when it needs to without it flooding the clipboard.
-    const { body, refs } = resolveRef
-      ? planCopyRefs(content, resolveRef, shouldStrip ? stripTags : undefined)
-      : { body: content, refs: [] };
-    const refFiles = new Map<string, string>();
-    for (const ref of refs) {
-      if (!ref.full) continue;
-      try {
-        refFiles.set(
-          ref.id,
-          await adapter.writeReferenceFile(item.contextId, item.id, ref.id, ref.full),
-        );
-      } catch (err) {
-        log.error("Failed to write referenced stash to a file", err);
-      }
-    }
-
-    let text = body;
-    const refSection = formatCopyRefs(refs, refFiles);
-    if (refSection) text += `\n\n---\n${refSection}`;
-    const localFiles = [
-      ...item.attachments.map((a) => a.filePath),
-      ...refFiles.values(),
-    ];
-    if (localFiles.length > 0) {
-      text += `\n\n---\n# SYSTEM CONTEXT - LOCAL FILES\n${localFiles.join("\n")}`;
-    }
-    await adapter.copyToClipboard(text);
-    copied = true;
-    setTimeout(() => (copied = false), 2000);
+  /** Drag every attachment whose file is on this device. */
+  async function dragAttachments(e: DragEvent) {
+    e.preventDefault();
+    const files = item.attachments
+      .map((a) => attachmentSync.pathFor(a.id, a.filePath))
+      .filter((path) => path !== "");
+    if (files.length > 0) await adapter.startDrag("", files);
   }
 
   function saveEdit(content: string, attachments: Attachment[]) {
@@ -844,13 +810,7 @@
             <button
               class="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/50 px-2 py-0.5 text-[10px] text-muted-foreground hover:bg-secondary hover:text-foreground hover:border-primary/50 transition-all cursor-grab active:cursor-grabbing"
               draggable="true"
-              ondragstart={async (e) => {
-                e.preventDefault();
-                await adapter.startDrag(
-                  "",
-                  item.attachments.map((a) => a.filePath),
-                );
-              }}
+              ondragstart={dragAttachments}
               use:tooltip
               title={`${$_("stashCard.dragAllAttachments")} (${formatBytes(totalAttachmentSize, $locale || "en")})`}
             >

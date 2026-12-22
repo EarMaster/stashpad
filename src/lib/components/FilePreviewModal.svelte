@@ -271,7 +271,7 @@
      */
     async function handleCopyPath() {
         try {
-            await invoke("copy_to_clipboard", { text: filePath });
+            await adapter.copyToClipboard(filePath);
             copied = true;
             setTimeout(() => {
                 copied = false;

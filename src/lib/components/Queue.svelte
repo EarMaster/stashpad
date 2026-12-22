@@ -23,7 +23,7 @@
    import type { StashItem, Context, Attachment, AIConfig } from "$lib/types";
    import { queueCache } from "$lib/stores/queue-cache";
    import { _ } from "$lib/i18n";
-   import { isHexColor, extractTagsAndColors } from "$lib/utils/markdown";
+   import { extractTagsAndColors } from "$lib/utils/tags";
    import StashCard from "./StashCard.svelte";
    import TagBadge from "./TagBadge.svelte";
    import ConfirmationDialog from "./ConfirmationDialog.svelte";
@@ -78,7 +78,6 @@
       snippets,
       type SearchHits,
    } from "$lib/utils/stash-search";
-   import { liveAttachments } from "$lib/utils/stash-filters";
    import { reportError } from "$lib/utils/error-reporting";
    import { log } from "$lib/utils/log";
    import { onStashLink } from "$lib/utils/deep-link";
@@ -94,7 +93,6 @@
       allTags = $bindable([]),
       refCandidates = $bindable([]),
       onSwitchContext,
-      stripTagsOnCopy = true,
       aiConfig,
       autoDetectedWindowTitle,
    } = $props<{
@@ -110,7 +108,6 @@
       refCandidates?: StashItem[];
       /** Switch the queue to another context, to follow a reference there */
       onSwitchContext?: (contextId: string) => void;
-      stripTagsOnCopy?: boolean;
       aiConfig?: AIConfig;
       /** Window title from auto-detection (only set when auto-detection matched) */
       autoDetectedWindowTitle?: string;
@@ -303,7 +300,7 @@
       const sources = [
          item.content,
          item.enhancedContent ?? "",
-         liveAttachments(item)
+         item.attachments
             .map((a) => a.fileName)
             .join(", "),
       ];
@@ -706,7 +703,6 @@
    $effect(() => {
       const tags = new Set<string>();
       const counts = new Map<string, number>();
-      const regex = /#[\w-]+/g;
 
       // Filter stashes by current context
       const contextStashes = stashes.filter(
@@ -1535,7 +1531,6 @@
                         {item}
                         mode={effectiveMode}
                         showReorderHandle={!isFiltering}
-                        {stripTagsOnCopy}
                         isFirst={index === 0}
                         isLast={index ===
                            filteredStashes.filter((s) => !s.isDndShadowItem)
@@ -1651,7 +1646,6 @@
                               {item}
                               mode={effectiveMode}
                               showReorderHandle={false}
-                              {stripTagsOnCopy}
                               onMoveRequest={() => onMoveRequest(item)}
                               onMoveToTop={() => {}}
                               onMoveToBottom={() => {}}

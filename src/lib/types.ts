@@ -161,6 +161,14 @@ export interface FileFilter {
     extensions: string[];
 }
 
+/** Where an attachment's download is at, as `DownloadUpdate` in `downloads.rs`. */
+export interface DownloadUpdate {
+    id: string;
+    state: 'queued' | 'downloading' | 'error' | 'ready';
+    /** Where the file is, once it is `ready`. */
+    path: string | null;
+}
+
 export interface IStorageService {
     saveStash(stash: StashItem, options?: { invertPosition?: boolean }): Promise<void>;
     saveStashes(stashes: StashItem[]): Promise<void>;
@@ -179,10 +187,11 @@ export interface IStorageService {
     getSmartTransferTarget(): Promise<'GUI' | 'CLI'>;
     copyToClipboard(text: string): Promise<void>;
     /**
-     * Write the full text of a referenced stash that was too long to copy inline, into
-     * the referring stash's cache folder, and return the file's path.
+     * Copy a stash for pasting into an AI tool, with what it links to and where its files
+     * are. `enhanced` takes the AI's version, if there is one; `invert` does the opposite of
+     * what the settings say about keeping tags.
      */
-    writeReferenceFile(contextId: string, stashId: string, targetId: string, content: string): Promise<string>;
+    copyStash(id: string, enhanced: boolean, invert: boolean): Promise<void>;
     startDrag(text: string, files: string[]): Promise<void>;
     /**
      * Import an asset from an external file path into the cache directory.
@@ -282,8 +291,10 @@ export interface IStorageService {
     cloudSyncNow(): Promise<boolean>;
     /** The account was linked or unlinked. */
     cloudSyncAuthenticated(): Promise<void>;
-    /** Fetch an attachment's bytes into the local cache; resolves to the file path. */
-    downloadAttachmentFromCloud(attachmentId: string): Promise<string>;
+    /** The attachment downloads that are waiting, running or failed. */
+    attachmentDownloads(): Promise<DownloadUpdate[]>;
+    /** Fetch an attachment ahead of all others; resolves to the file's path. */
+    requestAttachment(id: string): Promise<string>;
     /** Sign out of the cloud and erase the stored JWT from the OS keychain. */
     cloudLogout(): Promise<void>;
 

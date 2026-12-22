@@ -44,6 +44,7 @@
     rankRefCandidates,
     refLabel,
   } from "$lib/utils/stash-refs";
+  import { isHexColor, tagBeingTyped } from "$lib/utils/tags";
   import {
     findFileTrigger,
     formatFileRef,
@@ -496,16 +497,13 @@
 
     const cursorParams = getCursorParams();
     const textBeforeCursor = content.slice(0, cursorParams.end);
-    const wordMatch = textBeforeCursor.match(/#[\w-]*$/); // Match #word at end
+    const typed = tagBeingTyped(textBeforeCursor);
 
-    if (wordMatch) {
-      const query = wordMatch[0].slice(1).toLowerCase(); // remove #
-      const matchIndex = wordMatch[0].startsWith("#") ? wordMatch.index! : wordMatch.index! + 1;
-      const tagCandidate = wordMatch[0];
+    if (typed) {
+      const query = typed.text.slice(1).toLowerCase(); // remove #
 
-      // Option 1: Strict exclusion of hex colors from triggering autocomplete
-      const hexRule = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-      if (hexRule.test(tagCandidate)) {
+      // A color is not a tag, so it gets no suggestions.
+      if (isHexColor(typed.text)) {
         showSuggestions = false;
         return;
       }
@@ -517,7 +515,7 @@
       if (filteredTags.length > 0) {
         showSuggestions = true;
         focusedTagIndex = 0;
-        triggerStart = matchIndex;
+        triggerStart = typed.start;
 
         updateSuggestionPosition(cursorParams.end);
       } else {

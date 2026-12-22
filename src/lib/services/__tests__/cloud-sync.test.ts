@@ -48,6 +48,7 @@ describe('CloudSyncService', () => {
         });
         adapter = {
             cloudSyncStatus: vi.fn().mockResolvedValue(idle),
+            attachmentDownloads: vi.fn().mockResolvedValue([]),
             startCloudSync: vi.fn().mockImplementation(async () => {
                 order.push('start');
             }),
@@ -78,11 +79,19 @@ describe('CloudSyncService', () => {
         expect(seen).toEqual([idle, update]);
     });
 
-    it('queues the attachments whose bytes are not here', async () => {
-        const enqueue = vi.spyOn(attachmentSync, 'enqueue').mockImplementation(() => {});
+    it('shows where attachment downloads are at, from before it listened and after', async () => {
+        vi.mocked(adapter.attachmentDownloads).mockResolvedValue([
+            { id: 'a1', state: 'error', path: null },
+        ]);
         await new CloudSyncService(adapter).start();
-        handlers.get('cloud:attachments-missing')?.({ payload: ['a1'] });
-        expect(enqueue).toHaveBeenCalledWith(['a1']);
+        expect(attachmentSync.state('a1')).toBe('error');
+        expect(attachmentSync.pathFor('a1', '')).toBe('');
+
+        const update = { id: 'a1', state: 'ready', path: '/cache/a.png' };
+        handlers.get('attachment:download')?.({ payload: update });
+        expect(attachmentSync.state('a1')).toBe('ready');
+        expect(attachmentSync.pathFor('a1', '')).toBe('/cache/a.png');
+        expect(attachmentSync.pathFor('a2', '/cache/b.png')).toBe('/cache/b.png');
     });
 
     it('does not start for an app that has gone in the meantime', async () => {

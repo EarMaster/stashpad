@@ -18,7 +18,7 @@
  * `src-tauri/src/sync_engine.rs`. This only passes on what it reports.
  */
 
-import type { CloudConfig, IStorageService } from '../types';
+import type { CloudConfig, DownloadUpdate, IStorageService } from '../types';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { attachmentSync } from '../stores/attachment-sync.svelte';
 import { errorText } from "$lib/errors";
@@ -117,14 +117,15 @@ export class CloudSyncService {
         await this.subscribe<SyncStatusUpdate>('cloud:sync-status', (update) =>
             this.report(update),
         );
-        await this.subscribe<string[]>('cloud:attachments-missing', (ids) =>
-            attachmentSync.enqueue(ids),
+        await this.subscribe<DownloadUpdate>('attachment:download', (update) =>
+            attachmentSync.apply(update),
         );
         if (this.disposed) return;
 
         try {
             // A webview that was reloaded starts out blank, whatever the backend is at.
             this.report(await this.adapter.cloudSyncStatus());
+            (await this.adapter.attachmentDownloads()).forEach((d) => attachmentSync.apply(d));
             await this.adapter.startCloudSync(
                 localStorage.getItem(LEGACY_DEVICE_ID_KEY) ?? undefined,
             );

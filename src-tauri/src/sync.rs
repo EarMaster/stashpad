@@ -790,10 +790,9 @@ pub async fn upload_attachment_to_cloud(
 /// Sync previously only ever uploaded. A device receiving a stash got attachment
 /// metadata with an empty `file_path`, so the UI showed a file that could never be
 /// opened - and then tried to re-upload it, failing on `fs::read("")` every cycle.
-#[tauri::command]
 pub async fn download_attachment_from_cloud(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings_state: &Arc<SettingsState>,
     attachment_id: String,
 ) -> Result<String, UiError> {
     let (endpoint, token) = {

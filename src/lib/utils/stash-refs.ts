@@ -11,6 +11,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
 import type { StashItem } from "$lib/types";
+import { withoutCode, withoutTags } from "./tags";
 
 /**
  * References between stashes.
@@ -22,9 +23,10 @@ import type { StashItem } from "$lib/types";
  * a snapshot taken when the link was inserted; the app shows the target's live
  * first line instead, and falls back to the label once the target is gone.
  *
- * The cloud's MCP server parses the same syntax (`cloud/src/mcp/refs.rs`), and
- * the desktop auto-clear matches `stash:<id>` in SQL (`stashes.rs`), so the
- * format is a contract between three places. Change it in all of them or none.
+ * The backend reads the same syntax to copy a stash (`content.rs`), as does the
+ * cloud's MCP server (`cloud/src/mcp/refs.rs`), and the desktop auto-clear matches
+ * `stash:<id>` in SQL (`stashes.rs`), so the format is a contract between four
+ * places. Change it in all of them or none.
  */
 
 /** A `stash:` link. Group 1 is the stored label, group 2 the target id. */
@@ -49,13 +51,6 @@ export interface ResolvedRef {
     stash?: StashItem;
 }
 
-/** Blank out fenced and inline code, where a link is only text. */
-function withoutCode(content: string): string {
-    return content
-        .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
-        .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
-}
-
 /** Every stash id referenced by the content, first occurrence first. */
 export function parseRefIds(content: string): string[] {
     const ids: string[] = [];
@@ -77,17 +72,17 @@ export function refLabel(content: string): string {
         content
             .split("\n")
             .map((l) =>
-                l
-                    .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/, "")
-                    .replace(/(^|\s)#[\w-]+/g, "$1")
+                withoutTags(l.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/, ""))
                     .replace(STASH_REF_PATTERN, "$1")
                     .replace(/[[\]]/g, "")
                     .replace(/\s+/g, " ")
                     .trim(),
             )
             .find((l) => l.length > 0 && !l.startsWith("```")) ?? "";
-    return line.length > LABEL_MAX
-        ? line.slice(0, LABEL_MAX - 1).trimEnd() + "…"
+    // By character, so an emoji at the end is not cut in half.
+    const chars = [...line];
+    return chars.length > LABEL_MAX
+        ? chars.slice(0, LABEL_MAX - 1).join("").trimEnd() + "…"
         : line;
 }
 
@@ -164,118 +159,4 @@ export function rankRefCandidates(
         )
         .slice(0, limit)
         .map(({ s }) => s);
-}
-
-/** Per-reference and overall limits on what copy-to-AI inlines. */
-export const REF_COPY_LIMITS = {
-    /** A referenced stash up to this length is inlined whole. */
-    each: 2000,
-    /** Inlined reference text across one copy. */
-    total: 8000,
-    /** What is inlined of a stash that did not fit; the rest goes to a file. */
-    preview: 500,
-} as const;
-
-export interface CopyRef {
-    /** 1-based, in order of first appearance. */
-    n: number;
-    id: string;
-    label: string;
-    state: RefState;
-    /** What goes inline: the whole stash, or its opening when truncated. */
-    inline?: string;
-    /** The whole stash, set only when `inline` is not all of it. */
-    full?: string;
-}
-
-/**
- * Prepare a stash's references for copying to an AI tool.
- *
- * Returns the body with each link turned into `[label] (ref N)`, and one entry
- * per referenced stash. References go one level deep: links inside a referenced
- * stash are reduced to their label and not followed, so a cycle cannot recurse.
- */
-export function planCopyRefs(
-    content: string,
-    resolve: (id: string) => ResolvedRef,
-    transform: (text: string) => string = (t) => t,
-): { body: string; refs: CopyRef[] } {
-    const refs: CopyRef[] = [];
-    const numberOf = new Map<string, number>();
-    let used = 0;
-
-    for (const id of parseRefIds(content)) {
-        const resolved = resolve(id);
-        const n = refs.length + 1;
-        numberOf.set(id, n);
-
-        const ref: CopyRef = {
-            n,
-            id,
-            state: resolved.state,
-            label: resolved.stash ? refLabel(resolved.stash.content) : "",
-        };
-
-        if (resolved.stash && resolved.state !== "other_context") {
-            const text = transform(
-                resolved.stash.content.replace(STASH_REF_PATTERN, "[$1]"),
-            ).trim();
-            if (
-                text.length <= REF_COPY_LIMITS.each &&
-                used + text.length <= REF_COPY_LIMITS.total
-            ) {
-                ref.inline = text;
-            } else {
-                ref.inline = text.slice(0, REF_COPY_LIMITS.preview).trimEnd();
-                ref.full = text;
-            }
-            used += ref.inline.length;
-        }
-        refs.push(ref);
-    }
-
-    const body = content.replace(STASH_REF_PATTERN, (whole, label: string, id: string) => {
-        const n = numberOf.get(id.toLowerCase());
-        return n ? `[${label}] (ref ${n})` : whole;
-    });
-
-    // Labels were read from live targets where possible; fill the rest from the
-    // text of the link itself, which is all that is left of a deleted stash.
-    for (const match of content.matchAll(STASH_REF_PATTERN)) {
-        const ref = refs.find((r) => r.id === match[2].toLowerCase());
-        if (ref && !ref.label) ref.label = match[1];
-    }
-
-    return { body, refs };
-}
-
-/**
- * The `# REFERENCED STASHES` section appended to copied text.
- *
- * `files` maps the id of each truncated reference to the file holding its full
- * text. The section is written in English on purpose, like the attachment
- * section beside it: it is read by the AI tool, not by the user.
- */
-export function formatCopyRefs(refs: CopyRef[], files: Map<string, string>): string {
-    if (refs.length === 0) return "";
-    const parts = refs.map((ref) => {
-        const head = `## Ref ${ref.n}: ${ref.label || ref.id}`;
-        switch (ref.state) {
-            case "gone":
-                return `${head}\n(This stash was deleted or is no longer available.)`;
-            case "other_context":
-                return `${head}\n(This stash was moved to another context and is not included.)`;
-            default: {
-                const status = ref.state === "completed" ? "(completed)\n\n" : "";
-                const file = files.get(ref.id);
-                const tail = ref.full
-                    ? file
-                        ? `\n\n[Truncated. Full text: ${file}]`
-                        : "\n\n[Truncated.]"
-                    : "";
-                return `${head}\n${status}${ref.inline ?? ""}${tail}`;
-            }
-        }
-    });
-    return `# REFERENCED STASHES\n\n${parts.join("\n\n")}`;
 }

@@ -25,7 +25,7 @@ use tauri::State;
 /// task that blocks its worker - so any command doing filesystem, registry,
 /// credential-store or subprocess work has to hand it to the blocking pool, or it starves
 /// the pool every other command needs and the whole app stops answering `invoke`.
-async fn run_blocking<T, F>(work: F) -> Result<T, UiError>
+pub async fn run_blocking<T, F>(work: F) -> Result<T, UiError>
 where
     F: FnOnce() -> Result<T, UiError> + Send + 'static,
     T: Send + 'static,

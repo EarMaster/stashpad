@@ -14,7 +14,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { LogLevel } from '../utils/log';
 import type { SyncStatusUpdate } from './cloud-sync';
-import type { IStorageService, StashItem, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview } from '../types';
+import type { IStorageService, StashItem, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview, DownloadUpdate } from '../types';
 
 import { log } from '$lib/utils/log';
 export class DesktopStorageAdapter implements IStorageService {
@@ -116,8 +116,8 @@ export class DesktopStorageAdapter implements IStorageService {
         await invoke('copy_to_clipboard', { text });
     }
 
-    async writeReferenceFile(contextId: string, stashId: string, targetId: string, content: string): Promise<string> {
-        return await invoke('write_reference_file', { contextId, stashId, targetId, content });
+    async copyStash(id: string, enhanced: boolean, invert: boolean): Promise<void> {
+        await invoke('copy_stash', { id, enhanced, invert });
     }
 
     async startDrag(text: string, files: string[]): Promise<void> {
@@ -381,9 +381,12 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('get_device_id', { migrateFrom });
     }
 
-    /** Fetch an attachment's bytes into the local cache; returns the file path. */
-    async downloadAttachmentFromCloud(attachmentId: string): Promise<string> {
-        return await invoke('download_attachment_from_cloud', { attachmentId });
+    async attachmentDownloads(): Promise<DownloadUpdate[]> {
+        return await invoke('attachment_downloads');
+    }
+
+    async requestAttachment(id: string): Promise<string> {
+        return await invoke('request_attachment', { id });
     }
 
     /** Sign out of the cloud and erase the stored JWT from the OS keychain. */

@@ -44,6 +44,7 @@ const NO_OP = new Set([
     'complete_open_stashes',
     'delete_completed_stashes',
     'copy_to_clipboard',
+    'copy_stash',
     'start_drag',
     'show_in_folder',
     'set_autostart',
@@ -173,8 +174,7 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return true;
             case 'get_system_prompt':
                 return 'You are a precise engineering assistant. Rewrite the note as a task.';
-            case 'write_reference_file':
-                return `/home/dev/.stashpad/cache/${payload?.contextId}/${payload?.stashId}/refs/${payload?.targetId}.md`;
+            case 'attachment_downloads':
             case 'get_context_folders':
                 return [];
             case 'list_context_files':
