@@ -11,6 +11,30 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+### Changed
+
+- **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
+  decided in the part of the app that draws the interface, so a window that hung or was reloaded
+  took syncing down with it. It now runs in the background part. Nothing changes in how you use it
+
+### Fixed
+
+- **What you type while a sync is running is no longer lost.** If another device had changed the
+  same stash, its version could arrive a moment after you had started editing and replace what you
+  had just written, and the lost text was never sent anywhere. The same went for a context. The
+  newer version is now kept, and an attachment added on another device arrives without bringing an
+  older text along with it
+- **Changes made during a sync are sent right afterwards.** They could wait up to 15 minutes, as did
+  an account export you had just read back in and an account you had just switched to encryption
+- **"Complete all" completes your stashes again.** It asked for confirmation and then changed
+  nothing
+- **Linking a different account sends it all of your stashes.** When a session had expired and you
+  linked another account without signing out first, that account only ever received what you changed
+  from then on
+- A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
+  instead of failing with the same error every few minutes
+- The first sync on a new device no longer sends everything twice
+
 ## [1.12.3] - 2026-12-08
 
 ### Security

@@ -482,15 +482,7 @@
    */
   async function refreshSubscription() {
     try {
-      const config = await adapter.fetchCloudAccount();
-      // Carry the sync cursor across. The account endpoint has never heard of
-      // lastSyncAt, so assigning its response wholesale erased it - and a device with
-      // no cursor re-pushes its entire dataset on the next sync. CloudSyncService's
-      // own refreshEntitlement() already guards this the same way.
-      settings.cloudConfig = {
-        ...config,
-        lastSyncAt: settings.cloudConfig?.lastSyncAt,
-      };
+      settings.cloudConfig = await adapter.fetchCloudAccount();
       save();
     } catch (e) {
       log.error("Failed to fetch subscription", e);

@@ -12,7 +12,7 @@
 // See the GNU Affero General Public License for more details.
 
 use crate::db::{DbManager, WriteOrigin};
-use crate::models::{Attachment, Context, SaveOptions, Settings, StashItem};
+use crate::models::{Attachment, SaveOptions, Settings, StashItem};
 use crate::state::{DbState, SettingsState};
 use crate::uierror::UiError;
 use crate::utils::get_app_dir;
@@ -87,6 +87,7 @@ pub async fn save_stash(
     settings_state: State<'_, Arc<SettingsState>>,
     options: SaveOptions,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let stash = options.stash;
     let invert = options.invert_position;
 
@@ -152,32 +153,6 @@ pub async fn load_stashes(state: State<'_, Arc<DbState>>) -> Result<Vec<StashIte
     Ok(state.lock_db().get_stashes().unwrap_or_default())
 }
 
-#[tauri::command]
-pub async fn load_stashes_for_sync(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<StashItem>, UiError> {
-    Ok(state.lock_db().get_stashes_for_sync().unwrap_or_default())
-}
-
-#[tauri::command]
-pub async fn get_contexts_for_sync(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<Context>, UiError> {
-    Ok(state.lock_db().get_contexts_for_sync().unwrap_or_default())
-}
-
-#[tauri::command]
-pub async fn import_stashes(
-    state: State<'_, Arc<DbState>>,
-    stashes_list: Vec<StashItem>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .import_stashes(&stashes_list)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
 pub fn get_stash_cache_path(id: &str, context_id: Option<&str>) -> std::path::PathBuf {
     let cache_dir = get_app_dir().join("cache");
     let ctx_id = context_id.unwrap_or("default");
@@ -189,6 +164,7 @@ pub fn get_stash_cache_path(id: &str, context_id: Option<&str>) -> std::path::Pa
 
 #[tauri::command]
 pub async fn delete_stash(state: State<'_, Arc<DbState>>, id: String) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let mut db = state.lock_db();
 
     // File cleanup logic (requires querying stash first)
@@ -233,11 +209,26 @@ fn safe_component(value: &str) -> String {
     value.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '.'], "_")
 }
 
+/// Mark every open stash in a context as completed.
+#[tauri::command]
+pub async fn complete_open_stashes(
+    state: State<'_, Arc<DbState>>,
+    context_id: String,
+) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    state
+        .lock_db()
+        .complete_open_stashes(&context_id)
+        .map_err(|e| format!("Could not complete the stashes: {}", e))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn delete_completed_stashes(
     state: State<'_, Arc<DbState>>,
     context_id: Option<String>,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     // Collect under the lock, delete files with the lock released, then write back.
     //
     // This used to hold the global database mutex across a `remove_dir_all` per stash -
@@ -476,6 +467,7 @@ pub async fn save_stashes(
     state: State<'_, Arc<DbState>>,
     stashes_list: Vec<StashItem>,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     // This is used for REORDERING, which rewrites a row per visible stash.
     log::debug!("Saving stash order ({} items)", stashes_list.len());
     let mut db = state.lock_db();
@@ -495,8 +487,12 @@ pub async fn trigger_auto_cleanup(
     // command fires every five minutes from the frontend, so it was a standing
     // deadlock risk against `save_stash`, which takes settings then db.
     let settings = settings_state.lock_settings().clone();
-    let mut db = state.lock_db();
-    Ok(perform_startup_cleanup(&mut db, &settings) as u32)
+    let removed = perform_startup_cleanup(&mut state.lock_db(), &settings);
+    // Only when something went: this runs every five minutes and usually finds nothing.
+    if removed > 0 {
+        crate::sync_host::local_change();
+    }
+    Ok(removed as u32)
 }
 
 /// Saves an asset file to the cache directory.
@@ -536,6 +532,7 @@ pub async fn save_asset(
     state: State<'_, Arc<DbState>>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Attachment, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err("Asset upload must send a raw body".into());
     };
@@ -700,6 +697,7 @@ pub async fn save_asset_from_path(
     stash_id: Option<String>,
     syntax: Option<String>,
 ) -> Result<Attachment, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     log::info!(
         "Importing asset from path: {} context: {:?} stash: {:?}",
         path,
@@ -839,6 +837,7 @@ pub async fn delete_asset(
     id: Option<String>,
     path: String,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     log::info!("Deleting asset: {}", path);
 
     let file_path = std::path::Path::new(&path);
@@ -1064,74 +1063,6 @@ pub(crate) fn build_file_preview(
         mime_type: mime_type.into(),
         file_size,
     })
-}
-
-/// Stashes with local changes the server has not acknowledged yet.
-///
-/// Sync pushes only these instead of the whole table: with a few hundred stashes a full
-/// push means a database round-trip per record on the server, on every local edit.
-#[tauri::command]
-pub async fn claim_pending_stashes(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<StashItem>, UiError> {
-    Ok(state.lock_db().claim_pending_stashes().unwrap_or_default())
-}
-
-/// Clear the pending flag for stashes the server accepted.
-///
-/// `records` pairs each id with the `updated_at` that was sent, so a stash edited while
-/// the push was in flight keeps its flag and is retried.
-#[tauri::command]
-pub async fn mark_stashes_synced(
-    state: State<'_, Arc<DbState>>,
-    ids: Vec<String>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .mark_synced("stashes", &ids)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
-/// Orderings this device has changed and the server has not acknowledged.
-///
-/// Separate from `claim_pending_stashes` on purpose: a reorder must not drag the record's
-/// content along with it, or a cosmetic move can overwrite text written on another device.
-#[tauri::command]
-pub async fn claim_pending_positions(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<crate::models::StashPosition>, UiError> {
-    Ok(state
-        .lock_db()
-        .claim_pending_positions()
-        .unwrap_or_default())
-}
-
-/// Clear the pending flag for orderings the server accepted.
-#[tauri::command]
-pub async fn mark_positions_synced(
-    state: State<'_, Arc<DbState>>,
-    ids: Vec<String>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .mark_positions_synced(&ids)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
-/// Apply orderings received from other devices; resolves to how many rows moved.
-#[tauri::command]
-pub async fn import_positions(
-    state: State<'_, Arc<DbState>>,
-    positions: Vec<crate::models::StashPosition>,
-) -> Result<u32, UiError> {
-    state
-        .lock_db()
-        .import_positions(&positions)
-        .map(|n| n as u32)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
 }
 
 #[cfg(test)]

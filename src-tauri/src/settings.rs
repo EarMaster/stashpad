@@ -447,9 +447,11 @@ pub async fn save_settings(
     // filesystem before returning is what used to stall the whole runtime.
     {
         let mut state_settings = state.lock_settings();
+        keep_backend_fields(&mut settings, &state_settings);
         *state_settings = settings.clone();
     }
     persist_settings_off_thread(settings.clone()).await;
+    crate::sync_host::settings_changed();
 
     // Only when it changed: this command runs on every keystroke in the settings panel, and
     // re-registering an unchanged shortcut each time would be a needless round trip to the OS.
@@ -514,6 +516,28 @@ pub async fn save_settings(
     Ok(())
 }
 
+/// Keep what only the backend writes, whatever the webview sent.
+///
+/// The webview saves its whole copy of the settings, and that copy can be older than ours: a
+/// sync may have moved the cursor, or a refresh changed the subscription, since it last
+/// heard. Taking its values would move the cursor back - and an absent one makes the next
+/// sync push everything there is.
+///
+/// Only while the server is the same one. All of this describes an account there.
+fn keep_backend_fields(incoming: &mut Settings, current: &Settings) {
+    let (Some(new), Some(current)) = (&mut incoming.cloud_config, &current.cloud_config) else {
+        return;
+    };
+    if new.endpoint.trim_end_matches('/') != current.endpoint.trim_end_matches('/') {
+        return;
+    }
+    new.last_sync_at = current.last_sync_at.clone();
+    new.subscription_tier = current.subscription_tier.clone();
+    new.subscription_status = current.subscription_status.clone();
+    new.subscription_period_end = current.subscription_period_end.clone();
+    new.enterprise_owner_id = current.enterprise_owner_id.clone();
+}
+
 /// Sign out of the cloud and destroy the stored credential.
 ///
 /// `save_settings` deliberately restores a missing `access_token` so a frontend save
@@ -552,6 +576,7 @@ pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), Ui
     .await;
 
     persist_settings_off_thread(cleared).await;
+    crate::sync_host::settings_changed();
     Ok(())
 }
 
@@ -635,6 +660,39 @@ fn raw_file_secrets() -> Option<(Option<String>, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked(endpoint: &str, cursor: Option<&str>, tier: &str) -> Settings {
+        let config = serde_json::json!({
+            "enabled": true,
+            "endpoint": endpoint,
+            "lastSyncAt": cursor,
+            "subscriptionTier": tier,
+        });
+        Settings {
+            cloud_config: serde_json::from_value(config).unwrap(),
+            ..Settings::default()
+        }
+    }
+
+    /// The webview's copy is behind whenever a sync finished since it last heard, and it
+    /// saves the lot on every change of any setting.
+    #[test]
+    fn a_save_from_the_webview_does_not_move_the_sync_cursor_back() {
+        let current = linked("https://api.test", Some("2026-12-22T10:00:00Z"), "pro");
+        let mut incoming = linked("https://api.test/", None, "free");
+        keep_backend_fields(&mut incoming, &current);
+        let config = incoming.cloud_config.unwrap();
+        assert_eq!(config.last_sync_at.as_deref(), Some("2026-12-22T10:00:00Z"));
+        assert_eq!(config.subscription_tier.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn another_server_does_not_inherit_this_ones_cursor() {
+        let current = linked("https://api.test", Some("2026-12-22T10:00:00Z"), "pro");
+        let mut incoming = linked("https://other.test", None, "free");
+        keep_backend_fields(&mut incoming, &current);
+        assert_eq!(incoming.cloud_config.unwrap().last_sync_at, None);
+    }
 
     fn with_threshold(bytes: u32) -> Settings {
         Settings {

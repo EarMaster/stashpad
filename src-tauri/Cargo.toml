@@ -69,7 +69,7 @@ regex = "1.12.3"
 tokio-tungstenite = { version = "0.26.1", features = ["native-tls"] }
 futures-util = "0.3"
 urlencoding = "2.1.3"
-tokio = { version = "1.50.0", features = ["time", "macros"] }
+tokio = { version = "1.50.0", features = ["rt", "time", "macros"] }
 # Deflate only: the other backends (zstd, lzma, bzip2) pull in native toolchains we do
 # not need, and every archive we read or write uses deflate.
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -104,6 +104,8 @@ macos-apple-intelligence = ["fm-rs"]
 
 [dev-dependencies]
 tempfile = "3"
+# A clock the tests can move: the sync engine is mostly timers.
+tokio = { version = "1.50.0", features = ["test-util"] }
 
 # Dependencies are compiled without debug info; this crate keeps its own.
 #

@@ -91,6 +91,7 @@ pub async fn import_account_export(
     state: State<'_, Arc<DbState>>,
     path: String,
 ) -> Result<ImportPlan, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let (contexts, stashes, unreadable, deleted) = parse_export(&path).await?;
 
     let plan = ImportPlan {

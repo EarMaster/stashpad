@@ -51,6 +51,13 @@ pub fn now_ms() -> u64 {
     u64::try_from(now().epoch_milliseconds()).unwrap_or(0)
 }
 
+/// Unix seconds - the unit `updated_at` is stored in - in the canonical text format.
+pub fn from_ts(seconds: u64) -> String {
+    Instant::try_new(i128::from(seconds) * 1_000_000_000)
+        .map(|instant| to_canonical(&instant))
+        .unwrap_or_else(|_| EPOCH.to_string())
+}
+
 /// The current instant in the canonical text format.
 pub fn now_iso() -> String {
     to_canonical(&now())

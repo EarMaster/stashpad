@@ -47,6 +47,8 @@ mod shortcuts;
 mod stashes;
 mod state;
 mod sync;
+mod sync_engine;
+mod sync_host;
 mod time;
 mod transfer;
 mod uierror;
@@ -202,6 +204,9 @@ pub fn run() {
         task_handle: Mutex::new(None),
     });
 
+    // The sync engine. Idle until the interface is up and asks for it.
+    sync_host::install(db_state.clone(), settings_state.clone(), ws_state.clone());
+
     // Perform startup cleanup. Settings are copied out first so the two locks are never
     // held at once - the same ordering every command uses.
     {
@@ -311,6 +316,8 @@ pub fn run() {
                 .split(app.handle())?;
             logging::attach(logger, max_level);
             app.handle().plugin(log_plugin)?;
+
+            sync_host::attach(app.handle().clone());
 
             // Open this installation's copy of the content key, if there is one.
             //
@@ -458,8 +465,7 @@ pub fn run() {
         })
         .manage(tracker_state)
         .manage(db_state)
-        .manage(settings_state)
-        .manage(ws_state);
+        .manage(settings_state);
 
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -518,15 +524,8 @@ pub fn run() {
             transfer::commit_import,
             transfer::discard_import,
             stashes::load_stashes,
-            stashes::load_stashes_for_sync,
-            stashes::get_contexts_for_sync,
-            stashes::import_stashes,
-            stashes::claim_pending_stashes,
-            stashes::claim_pending_positions,
-            stashes::mark_positions_synced,
-            stashes::import_positions,
-            stashes::mark_stashes_synced,
             stashes::delete_stash,
+            stashes::complete_open_stashes,
             stashes::delete_completed_stashes,
             stashes::write_reference_file,
             stashes::trigger_auto_cleanup,
@@ -540,7 +539,6 @@ pub fn run() {
             utils::copy_to_clipboard,
             utils::read_clipboard_text,
             utils::start_drag,
-            utils::get_device_name,
             utils::get_device_id,
             settings::get_settings,
             settings::save_settings,
@@ -572,9 +570,6 @@ pub fn run() {
             contexts::get_contexts,
             contexts::save_contexts,
             contexts::save_context,
-            contexts::import_contexts,
-            contexts::claim_pending_contexts,
-            contexts::mark_contexts_synced,
             contexts::delete_context,
             project_folders::get_context_folders,
             project_folders::pick_context_folder,
@@ -598,13 +593,11 @@ pub fn run() {
             utils::create_system_prompt_file,
             utils::open_system_prompt_file,
             sync::exchange_link_code_api,
-            sync::sync_stashes_api,
-            sync::sync_contexts_api,
-            sync::upload_attachment_to_cloud,
-            sync::convert_attachments_to_encrypted,
+            sync_host::cloud_sync_start,
+            sync_host::cloud_sync_status,
+            sync_host::cloud_sync_now,
+            sync_host::cloud_sync_authenticated,
             sync::download_attachment_from_cloud,
-            sync::connect_websocket,
-            sync::disconnect_websocket,
             utils::get_installation_source,
             logging::log_frontend,
             browser_drop::read_dropped_image,

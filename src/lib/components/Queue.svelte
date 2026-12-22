@@ -747,18 +747,8 @@
    }
 
    async function completeAllActive() {
-      // Mark all active (in current context) as completed
-      const activeIds = new Set(activeStashes.map((s) => s.id));
-
-      const updatedStashes = stashes.map((s) => {
-         if (activeIds.has(s.id)) {
-            return { ...s, completed: true };
-         }
-         return s;
-      });
-
-      stashes = updatedStashes;
-      await adapter.saveStashes(stashes);
+      // A command of its own: `saveStashes`, which this used to call, only stores the order.
+      await adapter.completeOpenStashes(currentContextId || "default");
       load(); // Reload to refresh view
       showCompleteAllConfirm = false;
       showMenu = false;

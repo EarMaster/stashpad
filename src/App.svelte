@@ -16,7 +16,6 @@
 <script lang="ts">
    import {
       DesktopStorageAdapter,
-      setLocalMutationListener,
    } from "$lib/services/desktop-adapter";
    import { CloudSyncService, type SyncStatus, type SyncStatusDetail } from "$lib/services/cloud-sync";
    import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
@@ -90,10 +89,6 @@
    const adapter = new DesktopStorageAdapter();
    let localKeyStatus = $state<LocalKeyStatus>("notNeeded");
    const cloudSync = new CloudSyncService(adapter);
-
-   // Every local write schedules a debounced sync. Registered once here rather than at
-   // each call site so no future mutation can silently skip syncing.
-   setLocalMutationListener(() => cloudSync.triggerSync());
 
    // The attachment download queue needs an adapter to fetch bytes with.
    attachmentSync.setAdapter(adapter);
@@ -267,10 +262,15 @@
 
       // Listen to sync status changes
       const unsubscribeSync = cloudSync.addListener(
-         (status, message, appliedRemoteChanges, detail) => {
+         ({ status, message, appliedRemoteChanges, detail, account }) => {
             syncStatus = status;
             syncStatusMessage = message || "";
-            syncStatusDetail = detail ?? null;
+            syncStatusDetail = detail;
+            // The backend's to write and ours to show. Not saved from here: the backend
+            // has them already, and ignores ours.
+            if (account && settings.cloudConfig) {
+               Object.assign(settings.cloudConfig, account);
+            }
             // Only when the sync actually wrote server data locally. Refreshing on every
             // success reloaded the entire stash list - content and attachments, over IPC,
             // followed by a full re-render - after syncs that had pulled nothing at all,
@@ -301,7 +301,6 @@
             handleVisibilityChange,
          );
          unsubscribeSync();
-         setLocalMutationListener(null);
          cloudSync.dispose();
          updateChecker.dispose();
          window.removeEventListener(
@@ -558,8 +557,11 @@
          adapter.saveSettings(settings);
       }
 
-      // Initialize cloud sync with current settings
-      cloudSync.initialize(settings);
+      // The status it reports fills in `settings`, so not before they are here.
+      if (!cloudSyncStarted) {
+         cloudSyncStarted = true;
+         void cloudSync.start();
+      }
 
       // Only now is the persisted last-check timestamp readable. Starting the schedule
       // from onMount instead would see it as null on every launch and re-check each time.
@@ -572,6 +574,7 @@
 
    /** `applySettings` runs on both the preloaded and the fallback path; only schedule once. */
    let autoChecksStarted = false;
+   let cloudSyncStarted = false;
 
    async function loadContexts() {
       try {
@@ -630,16 +633,9 @@
       });
    });
 
-   // Update cloud sync when settings change
-   $effect(() => {
-      cloudSync.updateSettings(settings);
-   });
-
    function handleStash(id?: string) {
       if (id) newlyAddedStashId = id;
       refreshTrigger++;
-      // No triggerSync() here: the adapter's mutation hook above already schedules it
-      // for every local write, this one included.
    }
 
    $effect(() => {
@@ -836,7 +832,7 @@
             }}
             onCheckForUpdates={() => handleExplicitCheck()}
             onTriggerSync={() => cloudSync.sync()}
-            onAuthChanged={() => cloudSync.onAuthenticated(settings)}
+            onAuthChanged={() => cloudSync.authenticated()}
             {isCheckingForUpdates}
             updateInfo={updateChecker.available}
             updateVersion={updateChecker.indicatorVersion}

@@ -41,19 +41,16 @@ const NO_OP = new Set([
     'delete_stash',
     'delete_context',
     'delete_asset',
+    'complete_open_stashes',
     'delete_completed_stashes',
     'copy_to_clipboard',
     'start_drag',
     'show_in_folder',
     'set_autostart',
-    'connect_websocket',
-    'disconnect_websocket',
+    'cloud_sync_start',
+    'cloud_sync_now',
+    'cloud_sync_authenticated',
     'log_frontend_error',
-    'mark_stashes_synced',
-    'mark_contexts_synced',
-    'mark_positions_synced',
-    'import_stashes',
-    'import_contexts',
     'cloud_logout',
     'create_system_prompt_file',
     'open_system_prompt_file',
@@ -122,17 +119,13 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
             case 'get_settings':
                 return state.settings;
             case 'get_contexts':
-            case 'get_contexts_for_sync':
                 return state.contexts;
             case 'load_stashes':
-            case 'load_stashes_for_sync':
                 return state.stashes;
             case 'get_previous_app_info':
                 return fixtures.previousApp;
             case 'get_smart_transfer_target':
                 return 'GUI';
-            case 'get_device_name':
-                return 'workstation';
             case 'get_device_id':
                 return 'device-demo';
             case 'get_installation_source':
@@ -161,33 +154,17 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
             case 'save_asset':
             case 'save_asset_from_path':
                 return newAttachment(payload);
-            case 'claim_pending_stashes':
-            case 'claim_pending_positions':
-            case 'claim_pending_contexts':
-                return [];
-            case 'import_positions':
-                return 0;
-            // A sync that succeeds and brings nothing back. The shape matters: the
-            // header shows a red cloud for a failed sync, so a sloppy answer here is
-            // visible in every screenshot.
-            case 'sync_stashes_api':
+            // A sync that succeeded and brought nothing back. The header shows a red cloud for
+            // a failed one, so a sloppy answer here is visible in every screenshot.
+            case 'cloud_sync_status':
                 return {
-                    synced: [],
-                    serverTime: toCanonical(fixtures.NOW),
-                    rejected: [],
-                    partial: true,
-                    positions: [],
+                    status: 'success',
+                    message: null,
+                    code: '',
+                    appliedRemoteChanges: false,
+                    detail: null,
+                    account: null,
                 };
-            case 'sync_contexts_api':
-                return {
-                    synced: [],
-                    serverTime: toCanonical(fixtures.NOW),
-                    rejected: [],
-                };
-            case 'upload_attachment_to_cloud':
-                return false;
-            case 'convert_attachments_to_encrypted':
-                return { converted: 0, remaining: 0, unrecoverable: 0 };
             case 'check_screen_recording_permission':
                 return true;
             case 'check_apple_intelligence_available':

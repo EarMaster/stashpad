@@ -427,8 +427,8 @@ fn resolve_device_name() -> String {
     "Unknown Device".to_string()
 }
 
-#[tauri::command]
-pub async fn get_device_name() -> String {
+/// What this machine calls itself, as the account page lists it.
+pub fn device_name() -> String {
     DEVICE_NAME.get_or_init(resolve_device_name).clone()
 }
 

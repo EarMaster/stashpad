@@ -1033,6 +1033,7 @@ pub async fn commit_import(
     stashes: Vec<StashItem>,
     token: String,
 ) -> Result<u32, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     // The token names a directory that is removed recursively at the end, so it has to be
     // the UUID `read_import_archive` issued - `..\..` would have deleted the home folder.
     // `discard_import` already checked this; this command did not.

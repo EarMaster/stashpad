@@ -14,6 +14,7 @@
 use crate::models::{default_cloud_endpoint, Attachment, CloudConfig};
 use crate::settings::persist_settings_off_thread;
 use crate::state::{lock_or_recover, DbState, SettingsState, WsState};
+use crate::sync_engine::RemoteListener;
 use crate::uierror::UiError;
 use crate::utils::get_app_dir;
 use rusqlite::params;
@@ -26,7 +27,7 @@ use tauri::State;
 /// How long a JSON API call may take before it is abandoned.
 ///
 /// Every HTTP client here used to be a bare `reqwest::Client::new()`, which has no
-/// timeout at all. Combined with the `isSyncing` guard in cloud-sync.ts, a single
+/// timeout at all. Combined with the engine's guard against a second sync, a single
 /// stalled socket wedged *all* syncing - stashes and contexts included - until the OS
 /// gave up on the connection, which reads to the user as the app hanging.
 const API_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,15 +49,14 @@ const ERROR_SNIPPET_CHARS: usize = 100;
 /// boundary" whenever byte 100 lands inside a multi-byte character - an umlaut in a
 /// German proxy page, an emoji echoed back from stash content, a typographic
 /// apostrophe in an HTML 500. Tauri does not `catch_unwind` command bodies, so that
-/// panic dropped the IPC responder without answering and the webview's `await
-/// invoke(...)` never settled. `cloud-sync.ts` therefore never ran its
-/// `finally { isSyncing = false }`, and its own guard refused every later sync for
-/// the rest of the session: sync died silently and stayed dead until a restart.
+/// panic dropped the IPC responder without answering, and the webview went on waiting
+/// for good. Sync, which was driven from there, then refused every later attempt for the
+/// rest of the session: it died silently until a restart.
 /// A refusal the interface handles on its own rather than printing.
 ///
 /// The cloud answers `/sync/*` and `/attachments/*` with a coded 403 when the account has
 /// no cloud storage (`subscription_required`) or is out of it (`storage_full`). Passed on
-/// as a code, the frontend can switch to its upgrade state instead of showing a sync error
+/// as a code, the interface can switch to its upgrade state instead of showing a sync error
 /// it would then retry on every cycle.
 fn coded_refusal(status: reqwest::StatusCode, body: &str) -> Option<UiError> {
     if status != reqwest::StatusCode::FORBIDDEN {
@@ -145,10 +145,16 @@ async fn absorb_refreshed_token(settings_state: &Arc<SettingsState>, response: &
     persist_settings_off_thread(snapshot).await;
 }
 
-/// Fetch account info from cloud service and update local subscription status
 #[tauri::command]
 pub async fn fetch_cloud_account(
     settings_state: State<'_, Arc<SettingsState>>,
+) -> Result<CloudConfig, UiError> {
+    refresh_cloud_account(&settings_state).await
+}
+
+/// Fetch account info from cloud service and update local subscription status
+pub async fn refresh_cloud_account(
+    settings_state: &Arc<SettingsState>,
 ) -> Result<CloudConfig, UiError> {
     let (endpoint, token) = {
         let settings = settings_state.lock_settings();
@@ -176,7 +182,7 @@ pub async fn fetch_cloud_account(
         return Err(format!("Failed to fetch account: {}", response.status()).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &response).await;
 
     let account: serde_json::Value = response
         .json()
@@ -286,6 +292,19 @@ pub async fn exchange_link_code_api(
             last_sync_at: None,
         });
 
+        // Linking a different account without signing out of the last one first, which is
+        // what an expired session leads to. What is cached describes that other account: its
+        // sync cursor above all, with which this one would only ever be sent what changes
+        // from now on, and never the stashes already here.
+        if config.user_id != user_id_val {
+            config.email = None;
+            config.subscription_tier = None;
+            config.subscription_status = None;
+            config.subscription_period_end = None;
+            config.enterprise_owner_id = None;
+            config.last_sync_at = None;
+        }
+
         config.access_token = Some(access_token_val);
         config.user_id = user_id_val;
         config.enabled = true;
@@ -301,9 +320,10 @@ pub async fn exchange_link_code_api(
     Ok(return_config)
 }
 
-#[tauri::command]
-pub async fn sync_stashes_api(
-    settings_state: State<'_, Arc<SettingsState>>,
+/// Push local stashes and receive what other devices changed, sealing and opening them on the
+/// way so that everything above this handles plaintext.
+pub async fn push_stashes(
+    settings_state: &Arc<SettingsState>,
     mut payload: serde_json::Value,
 ) -> Result<serde_json::Value, UiError> {
     let (endpoint, token, user_id) = {
@@ -320,9 +340,6 @@ pub async fn sync_stashes_api(
         )
     };
 
-    // Encrypt here rather than in the webview, so everything above the adapter goes on
-    // handling plaintext and no key crosses the IPC boundary. A no-op when this account
-    // has no content key.
     // Last line of defence against syncing while locked.
     //
     // Startup opens the content key, and a reconnect retries it, but neither covers a
@@ -335,7 +352,7 @@ pub async fn sync_stashes_api(
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
     if !crate::e2ee_session::is_unlocked() {
-        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(&settings_state).await {
+        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
@@ -351,7 +368,7 @@ pub async fn sync_stashes_api(
         .await
         .map_err(|e| format!("Failed to sync stashes: {}", e))?;
 
-    // Match the wording sync_contexts_api uses so the frontend can detect an expired
+    // Match the wording push_contexts uses so the engine can detect an expired
     // session from either call and surface the "log in again" path.
     if response.status() == 401 {
         return Err("Authentication expired. Please log in again.".into());
@@ -367,7 +384,7 @@ pub async fn sync_stashes_api(
         return Err(format!("Stash sync failed ({}): {}", status, snippet).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &response).await;
 
     let mut body: serde_json::Value = response
         .json()
@@ -465,7 +482,6 @@ pub async fn e2ee_post(
         .map_err(UiError::from)
 }
 
-#[tauri::command]
 /// Push an attachment's bytes to the cloud.
 ///
 /// Returns `true` only when bytes were actually uploaded, so the caller can schedule a
@@ -473,8 +489,8 @@ pub async fn e2ee_post(
 /// WebSocket notification of its own, and other devices would otherwise not hear about
 /// it until the next fallback poll.
 pub async fn upload_attachment_to_cloud(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings_state: &Arc<SettingsState>,
     attachment_id: String,
 ) -> Result<bool, UiError> {
     let (endpoint, token) = {
@@ -992,9 +1008,10 @@ pub async fn download_attachment_from_cloud(
     Ok(path_str)
 }
 
-#[tauri::command]
-pub async fn sync_contexts_api(
-    settings_state: State<'_, Arc<SettingsState>>,
+/// Push local contexts and receive what other devices changed, sealing and opening them on the
+/// way so that everything above this handles plaintext.
+pub async fn push_contexts(
+    settings_state: &Arc<SettingsState>,
     mut payload: serde_json::Value,
 ) -> Result<serde_json::Value, UiError> {
     let (endpoint, token, user_id) = {
@@ -1023,7 +1040,7 @@ pub async fn sync_contexts_api(
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
     if !crate::e2ee_session::is_unlocked() {
-        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(&settings_state).await {
+        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
@@ -1053,7 +1070,7 @@ pub async fn sync_contexts_api(
         return Err(format!("Context sync failed ({}): {}", status, snippet).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &response).await;
 
     let mut body: serde_json::Value = response
         .json()
@@ -1072,16 +1089,18 @@ pub async fn sync_contexts_api(
     Ok(body)
 }
 
-// --- WebSocket Sync Commands ---
+// --- WebSocket ---
 
-#[tauri::command]
-pub async fn connect_websocket(
-    app: tauri::AppHandle,
-    settings_state: State<'_, Arc<SettingsState>>,
-    ws_state: State<'_, Arc<WsState>>,
+/// Listen for changes made on other devices, reconnecting for as long as it takes.
+///
+/// `on_remote_change` is called with the id of the device that caused each one.
+pub fn connect_websocket(
+    settings_state: &Arc<SettingsState>,
+    ws_state: &Arc<WsState>,
+    on_remote_change: RemoteListener,
 ) -> Result<(), UiError> {
     // End any existing connection
-    disconnect_websocket(ws_state.clone()).await?;
+    disconnect_websocket(ws_state);
 
     let (endpoint, token, enabled) = {
         let settings = settings_state.lock_settings();
@@ -1112,14 +1131,12 @@ pub async fn connect_websocket(
     let bearer = format!("Bearer {}", token);
 
     // Spawn a persistent task for the WebSocket connection with reconnect logic
-    let task_app = app.clone();
     // The socket coming up is the app's own definition of "the network is back", so it is
     // also the moment to retry anything that needed the network at startup and did not get
     // it - see the unlock below.
-    let task_settings: Arc<SettingsState> = (*settings_state).clone();
+    let task_settings = settings_state.clone();
     let handle = tauri::async_runtime::spawn(async move {
         use futures_util::{SinkExt, StreamExt};
-        use tauri::Emitter;
         use tokio_tungstenite::connect_async;
 
         // How often to ping the server. Idle WebSockets through a NAT or proxy are
@@ -1207,12 +1224,12 @@ pub async fn connect_websocket(
                                 };
                                 match msg {
                                     Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
-                                        // Parse the JSON and emit to the frontend
                                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
                                             if let Some(msg_type) = json.get("type").and_then(|v| v.as_str()) {
                                                 if msg_type == "sync_available" {
                                                     log::debug!("[WebSocket] Received sync notification: {:?}", json);
-                                                    let _ = task_app.emit("cloud:sync-notification", json);
+                                                    let source = json["source_device"].as_str();
+                                                    on_remote_change(source.map(str::to_string));
                                                 }
                                             }
                                         }
@@ -1260,13 +1277,11 @@ pub async fn connect_websocket(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn disconnect_websocket(ws_state: State<'_, Arc<WsState>>) -> Result<(), UiError> {
+pub fn disconnect_websocket(ws_state: &Arc<WsState>) {
     if let Some(handle) = lock_or_recover(&ws_state.task_handle).take() {
         log::info!("[WebSocket] Disconnecting client...");
         handle.abort();
     }
-    Ok(())
 }
 
 /// What this account is storing in the cloud.
@@ -1332,7 +1347,7 @@ mod tests {
     ///
     /// `&body[..100]` panics when byte 100 lands inside a multi-byte character. Because
     /// Tauri does not catch panics in commands, the IPC responder was dropped without
-    /// answering, so cloud-sync.ts never cleared `isSyncing` and refused every later
+    /// answering, so the sync service never cleared its guard and refused every later
     /// sync for the rest of the session.
     #[test]
     fn an_error_body_is_truncated_on_a_character_boundary() {
@@ -1465,10 +1480,9 @@ fn upload_content_type(sealed: bool, mime_type: Option<&str>) -> &str {
 /// Each file is proposed, uploaded to a staging key and confirmed, and the server swaps it
 /// in only on confirmation (`cloud/src/routes/attachments.rs`), so an interrupted pass costs
 /// nothing and the next one simply tries again.
-#[tauri::command]
 pub async fn convert_attachments_to_encrypted(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings: &Arc<SettingsState>,
 ) -> Result<AttachmentConversion, UiError> {
     use std::sync::atomic::Ordering;
 
@@ -1477,7 +1491,6 @@ pub async fn convert_attachments_to_encrypted(
         return Ok(report);
     }
 
-    let settings = settings_state.inner().clone();
     let user_id = {
         let settings = settings.lock_settings();
         settings
@@ -1492,7 +1505,7 @@ pub async fn convert_attachments_to_encrypted(
     let mut first_page = true;
     loop {
         let page = e2ee_get(
-            &settings,
+            settings,
             &format!("/attachments/unsealed?offset={}", offset),
         )
         .await?;
@@ -1509,7 +1522,7 @@ pub async fn convert_attachments_to_encrypted(
         if page["remaining"].as_i64().unwrap_or(0) == 0 {
             if !page["done"].as_bool().unwrap_or(false) {
                 // The server verifies this rather than taking it on trust.
-                e2ee_post(&settings, "/e2ee/attachments-done", serde_json::json!({})).await?;
+                e2ee_post(settings, "/e2ee/attachments-done", serde_json::json!({})).await?;
                 log::info!("[Attachment] Every attachment on this account is encrypted");
             }
             ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
@@ -1553,7 +1566,7 @@ pub async fn convert_attachments_to_encrypted(
                 continue;
             }
 
-            match reencrypt_attachment(&settings, &user_id, item, source).await {
+            match reencrypt_attachment(settings, &user_id, item, source).await {
                 Ok(true) => {
                     report.converted += 1;
                     log::info!("[Attachment] Re-encrypted {}", id);

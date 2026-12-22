@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Copyright (C) 2026 Nico Wiedemann
+//
+// This file is part of Stashpad.
+// Stashpad is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License, version 3,
+// as published by the Free Software Foundation.
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See the GNU Affero General Public License for more details.
+
+//! Plugs the sync engine into the app: its database, its settings, its network calls, and
+//! the webview it reports to. The decisions are all in [`crate::sync_engine`].
+
+use std::sync::{Arc, OnceLock};
+
+use serde_json::Value;
+use tauri::{AppHandle, Emitter};
+
+use crate::models::{CloudConfig, Context, StashItem, StashPosition};
+use crate::settings::persist_settings_off_thread;
+use crate::state::{DbState, SettingsState, WsState};
+use crate::sync_engine::{RemoteListener, StatusUpdate, SyncBackend, SyncEngine, SyncEvent};
+use crate::uierror::UiError;
+
+/// One engine per process. Global because everything that changes local data has to reach it,
+/// and threading it through a dozen unrelated commands would make it easy to forget one.
+static ENGINE: OnceLock<Arc<SyncEngine<Host>>> = OnceLock::new();
+
+/// Set once the app is up. Nothing syncs before the interface has asked for it.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+pub struct Host {
+    db: Arc<DbState>,
+    settings: Arc<SettingsState>,
+    ws: Arc<WsState>,
+}
+
+/// Create the engine. It stays idle until the interface calls [`cloud_sync_start`].
+pub fn install(db: Arc<DbState>, settings: Arc<SettingsState>, ws: Arc<WsState>) {
+    let runtime = tauri::async_runtime::handle().inner().clone();
+    let _ = ENGINE.set(SyncEngine::new(Host { db, settings, ws }, runtime));
+}
+
+/// Where to send events.
+pub fn attach(app: AppHandle) {
+    let _ = APP.set(app);
+}
+
+/// Start or stop syncing when the settings now say otherwise.
+pub fn settings_changed() {
+    if let Some(engine) = ENGINE.get() {
+        engine.settings_changed();
+    }
+}
+
+/// Schedule a sync for something this device changed.
+pub fn local_change() {
+    if let Some(engine) = ENGINE.get() {
+        engine.trigger();
+    }
+}
+
+/// Calls [`local_change`] when it goes out of scope.
+///
+/// Take it on the first line of a command that changes local data. Being declared first it
+/// is dropped last, after the database lock is released: scheduling reads the settings, and
+/// the two locks are never held together.
+#[must_use]
+pub struct SyncAfter;
+
+impl Drop for SyncAfter {
+    fn drop(&mut self) {
+        local_change();
+    }
+}
+
+impl SyncBackend for Host {
+    fn config(&self) -> Option<CloudConfig> {
+        self.settings.lock_settings().cloud_config.clone()
+    }
+
+    async fn save_cursor(&self, user_id: Option<String>, cursor: String) {
+        let snapshot = {
+            let mut settings = self.settings.lock_settings();
+            match settings.cloud_config {
+                Some(ref mut config) if config.user_id == user_id => {
+                    config.last_sync_at = Some(cursor);
+                }
+                _ => return,
+            }
+            settings.clone()
+        };
+        persist_settings_off_thread(snapshot).await;
+    }
+
+    async fn refresh_account(&self) -> Result<(), UiError> {
+        crate::sync::refresh_cloud_account(&self.settings)
+            .await
+            .map(|_| ())
+    }
+
+    async fn device_id(&self, migrate_from: Option<String>) -> Result<String, UiError> {
+        crate::utils::get_device_id(migrate_from).await
+    }
+
+    async fn device_name(&self) -> String {
+        crate::utils::device_name()
+    }
+
+    fn load_stashes(&self) -> Result<Vec<StashItem>, UiError> {
+        db(self.db.lock_db().get_stashes_for_sync())
+    }
+
+    fn load_contexts(&self) -> Result<Vec<Context>, UiError> {
+        db(self.db.lock_db().get_contexts_for_sync())
+    }
+
+    fn claim_stashes(&self) -> Result<Vec<StashItem>, UiError> {
+        db(self.db.lock_db().claim_pending_stashes())
+    }
+
+    fn claim_contexts(&self) -> Result<Vec<Context>, UiError> {
+        db(self.db.lock_db().claim_pending_contexts())
+    }
+
+    fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError> {
+        db(self.db.lock_db().claim_pending_positions())
+    }
+
+    fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError> {
+        db(self.db.lock_db().mark_synced("stashes", ids))
+    }
+
+    fn mark_contexts_synced(&self, ids: &[String]) -> Result<(), UiError> {
+        db(self.db.lock_db().mark_synced("contexts", ids))
+    }
+
+    fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError> {
+        db(self.db.lock_db().mark_positions_synced(ids))
+    }
+
+    fn import_stashes(&self, stashes: Vec<StashItem>) -> Result<(), UiError> {
+        db(self.db.lock_db().import_stashes(&stashes))
+    }
+
+    fn import_contexts(&self, contexts: Vec<Context>) -> Result<(), UiError> {
+        let mut db_manager = self.db.lock_db();
+        // A context deleted on another device takes its stashes with it here too.
+        let deleted = db(db_manager.import_contexts(&contexts))?;
+        crate::stashes::purge_deleted_stash_files(&db_manager, &deleted);
+        Ok(())
+    }
+
+    fn import_positions(&self, positions: Vec<StashPosition>) -> Result<usize, UiError> {
+        db(self.db.lock_db().import_positions(&positions))
+    }
+
+    async fn push_stashes(&self, payload: Value) -> Result<Value, UiError> {
+        crate::sync::push_stashes(&self.settings, payload).await
+    }
+
+    async fn push_contexts(&self, payload: Value) -> Result<Value, UiError> {
+        crate::sync::push_contexts(&self.settings, payload).await
+    }
+
+    async fn upload_attachment(&self, id: String) -> Result<bool, UiError> {
+        crate::sync::upload_attachment_to_cloud(&self.db, &self.settings, id).await
+    }
+
+    async fn convert_attachments(&self) -> Result<(), UiError> {
+        let report =
+            crate::sync::convert_attachments_to_encrypted(&self.db, &self.settings).await?;
+        if report.converted > 0 {
+            log::info!(
+                "[CloudSync] Re-encrypted {} of {} older attachment(s)",
+                report.converted,
+                report.remaining
+            );
+        }
+        Ok(())
+    }
+
+    fn connect(&self, on_remote_change: RemoteListener) -> Result<(), UiError> {
+        crate::sync::connect_websocket(&self.settings, &self.ws, on_remote_change)
+    }
+
+    fn disconnect(&self) {
+        crate::sync::disconnect_websocket(&self.ws);
+    }
+
+    fn emit(&self, event: SyncEvent) {
+        let Some(app) = APP.get() else { return };
+        let sent = match event {
+            SyncEvent::Status(update) => app.emit("cloud:sync-status", update),
+            SyncEvent::AttachmentsMissing(ids) => app.emit("cloud:attachments-missing", ids),
+        };
+        if let Err(e) = sent {
+            log::warn!("[CloudSync] Could not reach the interface: {}", e);
+        }
+    }
+}
+
+fn db<T>(result: rusqlite::Result<T>) -> Result<T, UiError> {
+    result.map_err(|e| UiError::plain(e.to_string()))
+}
+
+fn engine() -> Result<&'static Arc<SyncEngine<Host>>, UiError> {
+    ENGINE
+        .get()
+        .ok_or_else(|| "Cloud sync is not set up".into())
+}
+
+/// Begin syncing, if this account may. Called once the interface is listening, so it cannot
+/// miss being told to reload.
+#[tauri::command]
+pub async fn cloud_sync_start(legacy_device_id: Option<String>) -> Result<(), UiError> {
+    engine()?.start(legacy_device_id).await;
+    Ok(())
+}
+
+/// The last status reported, for an interface that has just opened.
+#[tauri::command]
+pub async fn cloud_sync_status() -> Result<StatusUpdate, UiError> {
+    Ok(engine()?.status())
+}
+
+/// Sync now, because the user asked for it.
+#[tauri::command]
+pub async fn cloud_sync_now() -> Result<bool, UiError> {
+    Ok(engine()?.sync().await)
+}
+
+/// The account was linked or unlinked.
+#[tauri::command]
+pub async fn cloud_sync_authenticated() -> Result<(), UiError> {
+    engine()?.authenticated().await;
+    Ok(())
+}

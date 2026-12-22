@@ -562,6 +562,7 @@ pub async fn e2ee_acknowledge_recovery(
 /// its marker and is not sent again.
 #[tauri::command]
 pub async fn e2ee_start_conversion(db_state: State<'_, Arc<DbState>>) -> Result<usize, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let db = db_state.lock_db();
     let marked = db
         .mark_everything_pending()

@@ -12,6 +12,7 @@
 // See the GNU Affero General Public License for more details.
 
 import type { LogLevel } from './utils/log';
+import type { SyncStatusUpdate } from './services/cloud-sync';
 
 export interface Attachment {
     id: string;
@@ -154,14 +155,6 @@ export interface Settings {
     autoUpdateChecks?: boolean;
 }
 
-/** What one pass of re-encrypting older attachments achieved. */
-export interface AttachmentConversion {
-    converted: number;
-    remaining: number;
-    /** Files whose key was lost and that this installation holds no copy of. */
-    unrecoverable: number;
-}
-
 /** A file type a dialog offers. */
 export interface FileFilter {
     name: string;
@@ -190,9 +183,6 @@ export interface IStorageService {
      * the referring stash's cache folder, and return the file's path.
      */
     writeReferenceFile(contextId: string, stashId: string, targetId: string, content: string): Promise<string>;
-    // WebSockets
-    connectWebSocket(): Promise<void>;
-    disconnectWebSocket(): Promise<void>;
     startDrag(text: string, files: string[]): Promise<void>;
     /**
      * Import an asset from an external file path into the cache directory.
@@ -224,6 +214,8 @@ export interface IStorageService {
     getSettings(): Promise<Settings>;
     saveSettings(settings: Settings): Promise<void>;
     deleteStash(id: string): Promise<void>;
+    /** Mark every open stash in a context as completed. */
+    completeOpenStashes(contextId: string): Promise<void>;
     deleteCompletedStashes(contextId?: string): Promise<void>;
     /** Runs the completed-stash cleanup; resolves to how many stashes were removed. */
     triggerAutoCleanup(): Promise<number>;
@@ -257,7 +249,6 @@ export interface IStorageService {
     /** The files in a context's linked folder; `refresh` walks the folder again. */
     listContextFiles(contextId: string, refresh: boolean): Promise<FileIndex>;
     isWindows10(): Promise<boolean>;
-    getDeviceName(): Promise<string>;
     /**
      * The stable identifier this installation is known by on the server.
      *
@@ -282,25 +273,15 @@ export interface IStorageService {
     /** What this account is storing in the cloud. */
     fetchCloudUsage(): Promise<CloudUsage>;
 
-    // Cloud sync proxy methods
-    syncStashesApi(payload: unknown): Promise<unknown>;
-    syncContextsApi(payload: unknown): Promise<unknown>;
-    loadStashesForSync(): Promise<StashItem[]>;
-    getContextsForSync(): Promise<Context[]>;
-    importStashes(stashes: StashItem[]): Promise<void>;
-    /** Apply cloud contexts while preserving their server timestamps. */
-    importContexts(contexts: Context[]): Promise<void>;
-    /** Records changed locally, marked in flight so a concurrent edit stays queued. */
-    claimPendingStashes(): Promise<StashItem[]>;
-    claimPendingContexts(): Promise<Context[]>;
-    /** Mark records the server accepted as synced. */
-    markStashesSynced(ids: string[]): Promise<void>;
-    markContextsSynced(ids: string[]): Promise<void>;
-    /** Orderings this device changed, marked in flight. */
-    claimPendingPositions(): Promise<StashPosition[]>;
-    markPositionsSynced(ids: string[]): Promise<void>;
-    /** Apply orderings from other devices; resolves to how many rows moved. */
-    importPositions(positions: StashPosition[]): Promise<number>;
+    // Cloud sync runs in the backend. It reports through events - see services/cloud-sync.ts.
+    /** Start syncing. `legacyDeviceId` is what the webview kept before the backend did. */
+    startCloudSync(legacyDeviceId?: string): Promise<void>;
+    /** The last status it reported. */
+    cloudSyncStatus(): Promise<SyncStatusUpdate>;
+    /** Sync now; false when there was nothing to do or one was already running. */
+    cloudSyncNow(): Promise<boolean>;
+    /** The account was linked or unlinked. */
+    cloudSyncAuthenticated(): Promise<void>;
     /** Fetch an attachment's bytes into the local cache; resolves to the file path. */
     downloadAttachmentFromCloud(attachmentId: string): Promise<string>;
     /** Sign out of the cloud and erase the stored JWT from the OS keychain. */
@@ -327,13 +308,6 @@ export interface IStorageService {
     checkSystemPromptExists(): Promise<boolean>;
     createSystemPromptFile(): Promise<void>;
     openSystemPromptFile(): Promise<void>;
-    /** Uploads the attachment's bytes. Resolves true only if bytes were actually sent. */
-    uploadAttachmentToCloud(attachmentId: string): Promise<boolean>;
-    /**
-     * Re-encrypts a few of the attachments an encrypted account still stores in plaintext -
-     * files uploaded before encryption was switched on. A no-op once none are left.
-     */
-    convertAttachmentsToEncrypted(): Promise<AttachmentConversion>;
 
     // Device passphrase - only ever anything but "notNeeded" on a machine with no OS
     // credential store, where a typed passphrase is the only real protection available.
@@ -484,20 +458,6 @@ export interface FileIndex {
 }
 
 /** What an account is storing in the cloud. Attachment bytes are the only capped part. */
-/**
- * One stash's place in the order.
- *
- * Travels apart from the record so a reorder never carries content with it: order and
- * content are merged independently, and a cosmetic move cannot overwrite an edit made
- * on another device.
- */
-export interface StashPosition {
-    id: string;
-    position: number;
-    /** Client clock, Unix seconds - the Last-Write-Wins discriminator for ordering. */
-    positionUpdatedAt: number;
-}
-
 export interface CloudUsage {
     stashes: number;
     contexts: number;

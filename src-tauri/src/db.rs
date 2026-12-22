@@ -826,6 +826,9 @@ impl DbManager {
             if ctx.id == "default" && ctx.deleted {
                 continue;
             }
+            if local_copy_wins(&tx, "contexts", &ctx.id, ctx.updated_at)? {
+                continue;
+            }
             // The default context keeps its name and rules on every device.
             let (name, rules_json) = if ctx.id == "default" {
                 ("Default".to_string(), "[]".to_string())
@@ -1303,27 +1306,34 @@ impl DbManager {
             // turned up at the bottom of every other one.
             let position_stamp = placement_stamp(origin, existing_pos, final_pos);
 
-            tx.execute(
-                STASH_UPSERT_SQL,
-                params![
-                    stash.id,
-                    stash.context_id,
-                    stash.content,
-                    stash.enhanced_content,
-                    files_json,
-                    canonical(&stash.created_at),
-                    stash.completed,
-                    canonical_opt(stash.completed_at.as_deref()),
-                    final_pos,
-                    // Server-supplied value preserved verbatim on a sync import; stamped
-                    // now for a local one.
-                    origin.stamp(stash.updated_at),
-                    if stash.deleted { 1 } else { 0 },
-                    pending,
-                    position_stamp,
-                    if position_stamp > 0 { 1 } else { 0 }
-                ],
-            )?;
+            // The row stays as it is when the user has the newer version of it - but its
+            // attachments below are still taken, since one arriving from another device does
+            // not make the text any newer.
+            let keep_local = origin == WriteOrigin::SyncImport
+                && local_copy_wins(&tx, "stashes", &stash.id, stash.updated_at)?;
+            if !keep_local {
+                tx.execute(
+                    STASH_UPSERT_SQL,
+                    params![
+                        stash.id,
+                        stash.context_id,
+                        stash.content,
+                        stash.enhanced_content,
+                        files_json,
+                        canonical(&stash.created_at),
+                        stash.completed,
+                        canonical_opt(stash.completed_at.as_deref()),
+                        final_pos,
+                        // Server-supplied value preserved verbatim on a sync import; stamped
+                        // now for a local one.
+                        origin.stamp(stash.updated_at),
+                        if stash.deleted { 1 } else { 0 },
+                        pending,
+                        position_stamp,
+                        if position_stamp > 0 { 1 } else { 0 }
+                    ],
+                )?;
+            }
 
             for att in &stash.attachments {
                 // An attachment hangs off this stash and nowhere else, and its id names the
@@ -1472,6 +1482,15 @@ impl DbManager {
         Ok(())
     }
 
+    /// Mark everything still open in a context as completed. Returns how many there were.
+    pub fn complete_open_stashes(&mut self, context_id: &str) -> Result<usize> {
+        self.conn.execute(
+            "UPDATE stashes SET completed = 1, completed_at = ?2, updated_at = ?3, pending_sync = 1 \
+             WHERE completed = 0 AND deleted = 0 AND context_id = ?1",
+            params![context_id, crate::time::now_iso(), now_ts()],
+        )
+    }
+
     pub fn delete_completed_stashes(&mut self, context_id: Option<String>) -> Result<()> {
         if let Some(ctx_id) = context_id {
             self.conn.execute(
@@ -1486,6 +1505,39 @@ impl DbManager {
         }
         Ok(())
     }
+}
+
+/// Whether the row already here must not be replaced by a version from the server.
+///
+/// The sync compares versions too, but against what it read before the request went out. The
+/// user can edit a record while that request is running, and the reply would then overwrite
+/// the edit and mark it as synced, so it was gone here and never sent anywhere. Only this
+/// check, inside the transaction that writes, sees the row as it is now.
+///
+/// Within one second the timestamps cannot tell the two apart, and then a row with changes
+/// still to push is the one that would be lost.
+fn local_copy_wins(
+    conn: &Connection,
+    table: &str,
+    id: &str,
+    incoming: Option<u64>,
+) -> Result<bool> {
+    let Some(incoming) = incoming else {
+        return Ok(false);
+    };
+    let local: Option<(u64, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT COALESCE(updated_at, 0), COALESCE(pending_sync, 0) FROM {} WHERE id = ?1",
+                table
+            ),
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(local.is_some_and(|(updated_at, pending)| {
+        updated_at > incoming || (updated_at == incoming && pending > 0)
+    }))
 }
 
 /// The ordering currently stored for a stash, or `None` when the row is new.
@@ -3151,6 +3203,104 @@ mod tests {
                 .any(|s| s.id == "s-race"),
             "and must actually be included next time"
         );
+    }
+
+    #[test]
+    fn completing_everything_stays_in_its_context_and_syncs() {
+        let mut db = create_test_db();
+        db.save_context(&plain_context("work", false), WriteOrigin::LocalEdit)
+            .unwrap();
+        for (id, context) in [("s-1", "work"), ("s-2", "work"), ("s-other", "default")] {
+            let mut stash = stash_with_updated_at(id, id, None);
+            stash.context_id = context.to_string();
+            db.save_stash(&stash, None, WriteOrigin::LocalEdit).unwrap();
+        }
+        let sent = ["s-1", "s-2", "s-other"].map(str::to_string);
+        db.claim_pending_stashes().unwrap();
+        db.mark_synced("stashes", &sent).unwrap();
+
+        assert_eq!(db.complete_open_stashes("work").unwrap(), 2);
+
+        let stashes = db.get_stashes().unwrap();
+        let completed = |id: &str| stashes.iter().find(|s| s.id == id).unwrap().completed;
+        assert!(completed("s-1") && completed("s-2"));
+        assert!(!completed("s-other"));
+        assert_eq!(pending_flag(&db, "stashes", "s-1"), 1);
+        assert_eq!(pending_flag(&db, "stashes", "s-other"), 0);
+        assert_eq!(db.complete_open_stashes("work").unwrap(), 0);
+    }
+
+    #[test]
+    fn an_edit_made_while_the_reply_was_on_its_way_is_not_overwritten() {
+        // Another device's version comes back from the request. It was newer than what this
+        // device had when the sync began, but the user has typed since.
+        let mut db = create_test_db();
+        let id = "00000000-0000-4000-8000-0000000000b1";
+        db.save_stash(
+            &stash_with_updated_at(id, "typed just now", None),
+            None,
+            WriteOrigin::LocalEdit,
+        )
+        .expect("save");
+
+        let from_server = stash_with_updated_at(id, "older, from elsewhere", Some(1_700_000_000));
+        db.import_stashes(&vec![from_server]).expect("import");
+
+        let kept = db.get_stashes_for_sync().unwrap();
+        let kept = kept.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(kept.content, "typed just now");
+        assert_eq!(
+            pending_flag(&db, "stashes", id),
+            1,
+            "and it still has to be sent"
+        );
+    }
+
+    #[test]
+    fn an_attachment_from_elsewhere_arrives_without_the_older_text() {
+        let mut db = create_test_db();
+        let id = "00000000-0000-4000-8000-0000000000b2";
+        db.save_stash(
+            &stash_with_updated_at(id, "newer text", None),
+            None,
+            WriteOrigin::LocalEdit,
+        )
+        .expect("save");
+
+        let mut from_server = stash_with_updated_at(id, "older text", Some(1_700_000_000));
+        from_server.attachments.push(Attachment {
+            id: "00000000-0000-4000-8000-0000000000b3".into(),
+            stash_id: id.into(),
+            file_path: String::new(),
+            file_name: "shot.png".into(),
+            file_size: 10,
+            mime_type: None,
+            syntax: None,
+            created_at: "2026-08-18T10:00:00Z".into(),
+        });
+        db.import_stashes(&vec![from_server]).expect("import");
+
+        let kept = db.get_stashes_for_sync().unwrap();
+        let kept = kept.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(kept.content, "newer text");
+        assert_eq!(kept.attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_context_edited_during_a_sync_is_not_overwritten() {
+        let mut db = create_test_db();
+        let id = "00000000-0000-4000-8000-0000000000b4";
+        let mut mine = plain_context(id, false);
+        mine.name = "Renamed here".into();
+        db.save_context(&mine, WriteOrigin::LocalEdit).unwrap();
+
+        let mut theirs = plain_context(id, false);
+        theirs.updated_at = Some(1_700_000_000);
+        db.import_contexts(&[theirs]).unwrap();
+
+        let contexts = db.get_contexts_for_sync().unwrap();
+        let kept = contexts.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(kept.name, "Renamed here");
     }
 
     #[test]

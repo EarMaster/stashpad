@@ -39,6 +39,7 @@ pub async fn save_contexts(
     state: State<'_, Arc<DbState>>,
     contexts: Vec<Context>,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     log::debug!("Saving {} contexts", contexts.len());
     let mut db = state.lock_db();
     let tx_result = db.conn.transaction().and_then(|tx| {
@@ -71,6 +72,7 @@ pub async fn save_contexts(
 
 #[tauri::command]
 pub async fn save_context(state: State<'_, Arc<DbState>>, context: Context) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     log::debug!("Saving context: {} ({})", context.name, context.id);
     if let Err(e) = state
         .lock_db()
@@ -81,27 +83,11 @@ pub async fn save_context(state: State<'_, Arc<DbState>>, context: Context) -> R
     Ok(())
 }
 
-/// Apply contexts pulled from the cloud.
-///
-/// Separate from `save_context` because the server's `updated_at` must survive intact:
-/// stamping it with the local clock here would make every pulled record look locally
-/// edited and push it straight back on the next sync.
-#[tauri::command]
-pub async fn import_contexts(
-    state: State<'_, Arc<DbState>>,
-    contexts: Vec<Context>,
-) -> Result<(), UiError> {
-    let mut db = state.lock_db();
-    // A context deleted on another device takes its stashes with it here too.
-    let deleted = db.import_contexts(&contexts).map_err(|e| e.to_string())?;
-    crate::stashes::purge_deleted_stash_files(&db, &deleted);
-    Ok(())
-}
-
 /// Delete a context and every stash filed under it - the same rule the cloud applies, so
 /// the result is the same whichever side the deletion starts on.
 #[tauri::command]
 pub async fn delete_context(state: State<'_, Arc<DbState>>, id: String) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     log::info!("Deleting context: {}", id);
     let mut db = state.lock_db();
     match db.delete_context(&id) {
@@ -109,25 +95,4 @@ pub async fn delete_context(state: State<'_, Arc<DbState>>, id: String) -> Resul
         Err(e) => log::error!("Failed to delete context: {}", e),
     }
     Ok(())
-}
-
-/// Contexts with local changes the server has not acknowledged yet.
-#[tauri::command]
-pub async fn claim_pending_contexts(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<Context>, UiError> {
-    Ok(state.lock_db().claim_pending_contexts().unwrap_or_default())
-}
-
-/// Clear the pending flag for contexts the server accepted.
-#[tauri::command]
-pub async fn mark_contexts_synced(
-    state: State<'_, Arc<DbState>>,
-    ids: Vec<String>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .mark_synced("contexts", &ids)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
 }
