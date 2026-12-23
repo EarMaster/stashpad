@@ -278,14 +278,14 @@
     <!-- Modal panel -->
     <div
         bind:this={panel}
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-sm translate-x-[-50%] translate-y-[-50%] outline-none px-4"
+        class="fixed dialog-below-header z-[100] w-full max-w-sm outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby="cloud-auth-title"
         tabindex="-1"
     >
         <div
-            class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-hidden"
+            class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-y-auto"
         >
                 <!-- Header -->
                 <div class="flex items-center justify-between px-5 pt-5 pb-3">

@@ -71,7 +71,6 @@
   import { onMount, onDestroy, untrack, tick } from "svelte";
 
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
-  import { buttonsOverHeader } from "$lib/stores/window-frame.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
   import {
     checkAttachmentSizeLimits,
@@ -1259,9 +1258,10 @@
 </script>
 
 {#if isExpanded}
-  <!-- Backdrop overlay — clicking it collapses the editor -->
+  <!-- Backdrop overlay — clicking it collapses the editor. Backdrop and editor stay below the
+       header and what it opens (z-50), which remain usable while the editor is expanded. -->
   <button
-    class="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm cursor-default"
+    class="fixed inset-0 z-30 bg-black/40 backdrop-blur-sm cursor-default"
     onclick={toggleExpand}
     tabindex="-1"
     aria-label={$_("editor.collapse")}
@@ -1273,7 +1273,7 @@
   bind:this={rootEl}
   data-editor-root
   class="{isExpanded
-    ? `fixed z-50 shadow-2xl ${buttonsOverHeader() ? 'inset-x-4 top-[60px] bottom-4' : 'inset-4'}`
+    ? 'fixed inset-x-4 top-[calc(var(--header-height)+0.5rem)] bottom-4 z-40 shadow-2xl'
     : 'relative'} flex flex-col rounded-xl border border-border bg-[var(--muted-editor)] text-card-foreground transition-all duration-200 overflow-hidden"
   style={isExpanded ? '' : `min-height: ${minHeightValue}; max-height: ${maxHeightValue};`}
   ondrop={handleDrop}

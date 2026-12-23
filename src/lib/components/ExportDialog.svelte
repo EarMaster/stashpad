@@ -302,7 +302,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[100] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

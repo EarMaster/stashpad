@@ -39,7 +39,6 @@
     import { locale } from "$lib/i18n";
     import { tooltip } from "$lib/actions/tooltip";
     import { externalLinks } from "$lib/actions/externalLinks";
-    import { buttonsOverHeader } from "$lib/stores/window-frame.svelte";
 
     import { log } from "$lib/utils/log";
     let {
@@ -306,9 +305,7 @@
         aria-modal="true"
     >
         <div
-            class="relative flex h-full w-full items-center justify-center {buttonsOverHeader()
-                ? 'px-4 pt-12 pb-4 md:px-8'
-                : 'p-4 md:p-8'}"
+            class="relative flex h-full w-full items-center justify-center px-4 pt-[calc(var(--header-height)+0.5rem)] pb-4 md:px-8"
             transition:fade={{ duration: 150 }}
         >
             <!-- Navigation Buttons -->
@@ -342,7 +339,7 @@
             <!-- Modal Content Container -->
             <div
                 bind:this={contentRef}
-                class="relative flex max-h-[90vh] max-w-[90vw] flex-col rounded-xl border border-border bg-card shadow-2xl overflow-hidden min-h-[300px] min-w-[300px]"
+                class="relative flex max-h-full max-w-[90vw] flex-col rounded-xl border border-border bg-card shadow-2xl overflow-hidden min-h-[300px] min-w-[300px]"
                 transition:scale={{ duration: 150, start: 0.95 }}
                 role="document"
             >

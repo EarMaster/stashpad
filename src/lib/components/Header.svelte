@@ -169,10 +169,12 @@
     return () => clearInterval(interval);
   });
 
-  // Same outer height either way: the system's buttons are placed for the middle of 52 px.
+  // The same outer height either way.
   let size = $derived.by(() => {
-    if (!systemWindowButtons) return "mt-1 h-12 px-4";
-    return buttonsOverHeader() ? "h-[52px] pl-[88px] pr-4" : "h-[52px] px-4";
+    if (!systemWindowButtons) return "mt-1 h-[calc(var(--header-height)-0.25rem)] px-4";
+    return buttonsOverHeader()
+      ? "h-(--header-height) pl-[88px] pr-4"
+      : "h-(--header-height) px-4";
   });
 
   function getContextName(id: string) {

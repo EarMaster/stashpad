@@ -15,6 +15,10 @@
   --electric-violet: #8b5cf6;
   --amber: #f59e0b;
 
+  /* What the header takes at the top of every view. On macOS the system's window buttons are
+     placed for the middle of it (src-tauri/tauri.macos.conf.json), so the two go together. */
+  --header-height: 52px;
+
   /* Light Mode Defaults */
   --background: #f9fafb;
   /* Zinc-50 */
@@ -86,6 +90,18 @@
   --font-sans: system-ui, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
     "Noto Sans SC", sans-serif;
   --color-background: var(--background);
+}
+
+/* A dialog centred in what the header leaves free, and never tall enough to reach it: the
+   header is the title bar, with the window's buttons in it. A column, so that the box inside
+   shrinks to fit and what scrolls in it can scroll. */
+@utility dialog-below-header {
+  display: flex;
+  flex-direction: column;
+  top: calc(50% + var(--header-height) / 2);
+  left: 50%;
+  max-height: calc(100vh - var(--header-height) - 2rem);
+  translate: -50% -50%;
 }
 
 /* Base Layer Styles */

@@ -465,7 +465,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[100] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -473,7 +473,7 @@
         tabindex="-1"
     >
             <div
-                class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg flex flex-col overflow-hidden"
+                class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg flex flex-col overflow-y-auto"
             >
                 <!-- Header -->
                 <div class="px-4 py-3 border-b border-border shrink-0">
@@ -803,7 +803,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[200] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[200] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={conflictTitleId}

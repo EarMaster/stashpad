@@ -16,10 +16,13 @@ popover, not for the person who wrote the commit.
 - **On a Mac, Stashpad has the window buttons every other app has.** Close, minimise and zoom are now
   the system's own, on the left inside the header, and replace the two that Stashpad drew on the
   right. The window gets the rounded corners that go with them and can fill the screen. On Windows
-  and Linux everything stays where it was
+  and Linux the buttons stay where they were
 - **Text is drawn in your system's own font.** Latin text came out in the font meant for Chinese,
   such as Microsoft YaHei on Windows, because it was named first. It is now Segoe UI on Windows, San
   Francisco on a Mac and whatever your desktop is set to on Linux. Chinese text looks as before
+- **The expanded editor and the dialogs leave the header free.** They used to cover it, so with the
+  editor expanded you could not move or close the window, nor switch the context. They now open
+  below it. The header of the settings and the contexts is as tall as the one of the main view
 - **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
   decided in the part of the app that draws the interface, so a window that hung or was reloaded
   took syncing down with it. It now runs in the background part, and so do downloading attachments,
@@ -47,6 +50,8 @@ popover, not for the person who wrote the commit.
   nothing
 - **The empty editor names the right keys for saving.** It said Cmd+Enter on every system, also on
   Windows and Linux, where it is Ctrl+Enter
+- **A dialog that is taller than the window can be scrolled.** On a Linux system without a key store,
+  the buttons for setting the passphrase lay below the edge of a window of the usual size
 - A tooltip no longer stays behind in the top left corner when you click a button right after
   reaching it, as with the gear that opens the settings
 - **Linking a different account sends it all of your stashes.** When a session had expired and you

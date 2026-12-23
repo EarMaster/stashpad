@@ -16,9 +16,9 @@
  *
  * On macOS the window keeps its system frame and the close, minimise and zoom buttons are
  * drawn over the left end of our header (src-tauri/tauri.macos.conf.json). They stay on top
- * of everything the webview draws, dialogs included, so whatever reaches the top left corner
- * has to leave it free. Everywhere else the window has no frame, and the header brings its
- * own buttons.
+ * of everything the webview draws, dialogs included, which is one reason why those stay
+ * below the header (`dialog-below-header` in app.css). Everywhere else the window has no
+ * frame, and the header brings its own buttons.
  */
 
 import { getCurrentWindow } from "@tauri-apps/api/window";

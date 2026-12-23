@@ -104,14 +104,14 @@ See the GNU Affero General Public License for more details.
 
 <div
     bind:this={panel}
-    class="fixed left-[50%] top-[50%] z-[100] w-full max-w-md translate-x-[-50%] translate-y-[-50%] outline-none px-4"
+    class="fixed dialog-below-header z-[100] w-full max-w-md outline-none px-4"
     role="dialog"
     aria-modal="true"
     aria-labelledby="device-key-title"
     tabindex="-1"
 >
     <div
-        class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-hidden"
+        class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-y-auto"
     >
         <div class="flex items-center gap-2 px-5 pt-5 pb-3">
             <KeyRound size={18} class="text-primary" aria-hidden="true" />
