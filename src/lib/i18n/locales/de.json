@@ -280,7 +280,12 @@
     "unlockAction": "Entsperren",
     "workLocally": "Ohne Passphrase lokal arbeiten",
     "rememberedNotice": "Passphrase auf diesem Rechner gemerkt — wiederherstellbar von jedem, der Zugriff auf dein Benutzerkonto hat.",
-    "forgetRemembered": "Beim Start wieder danach fragen"
+    "forgetRemembered": "Beim Start wieder danach fragen",
+    "lockedNotice": "Die Passphrase dieser Installation ist noch nicht eingegeben. Bis dahin fehlen Cloud-Sync und der Schlüssel deines KI-Anbieters.",
+    "forgotten": "Vergessen?",
+    "notNow": "Für jetzt ohne weiterarbeiten",
+    "forgetWarning": "Stashpad vergisst dann diese Passphrase und alles, was sie schützt: deine Cloud-Anmeldung, den Schlüssel deines KI-Anbieters und den Verschlüsselungsschlüssel dieser Installation. Deine Stashes bleiben, wo sie sind. Danach kannst du eine neue Passphrase festlegen und dich wieder anmelden. Ist dein Konto verschlüsselt, musst du diese Installation neu freigeben oder deinen Wiederherstellungscode nehmen.",
+    "forgetAction": "Ohne sie neu beginnen"
   },
   "encryption": {
     "title": "Verschlüsselung",
@@ -638,7 +643,7 @@
     "e2ee": {
       "nowhere_safe": "Stashpad hat auf diesem Rechner keinen sicheren Ort für einen Verschlüsselungsschlüssel. Lege in den Einstellungen eine Passphrase für dieses Gerät fest oder nutze einen Rechner mit Systemschlüsselbund.",
       "device_key_unopenable": "Der Schlüssel dieser Installation lässt sich auf diesem Rechner nicht öffnen.",
-      "device_key_damaged": "Der Schlüssel dieser Installation ist beschädigt. Gib diesen Rechner von einem aus frei, der deine Stashes schon lesen kann, oder nutze deinen Wiederherstellungscode.",
+      "key_changed": "Der Server hat einen anderen Schlüssel geschickt als den, den dein Konto hat. Stashpad nimmt ihn nicht und synchronisiert deshalb nicht. Wenn du den Grund nicht kennst, melde dich bitte bei uns. Mit deinem Wiederherstellungscode kommt diese Installation auch wieder hinein.",
       "device_key_wrong_size": "Diese Installation hat einen Schlüssel mit falscher Länge veröffentlicht und wurde nicht freigegeben.",
       "fingerprint_mismatch": "Die Codes stimmen nicht überein. Diese Installation zeigt {shown} – gib sie nicht frei.",
       "not_encrypted": "Dieses Konto ist nicht verschlüsselt.",

@@ -35,24 +35,19 @@
 //! is lost for good rather than temporarily. So an unopenable record is dropped from the
 //! merge and reported, never substituted.
 
-// Not yet called from the sync path or the interface: wiring this into `sync.rs` and the
-// enrolment ceremony is the rest of this piece of work. The tests below drive every
-// function, so it is uncalled rather than unverified, and the allow comes off with the
-// wiring.
-#![allow(dead_code)]
-
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::e2ee::{self, ContentKey, DeviceKeypair};
 use crate::envelope::{self, Binding, Field, Kind};
 use crate::state::lock_or_recover;
 use crate::uierror::UiError;
-use crate::utils::get_app_dir;
+use crate::utils::{get_app_dir, write_private};
 
 /// A content key, and what it is the key to.
 ///
@@ -96,7 +91,7 @@ fn key_to_seal<'a>(
     match held {
         Some(held) if held.user_id == user_id => Ok(Some(held)),
         Some(_) => Err("The key on this device belongs to another account".into()),
-        None if is_sealed(user_id) => Err(UiError::new(
+        None if is_sealed(user_id) || known_key(user_id).is_some() => Err(UiError::new(
             "e2ee.locked",
             "This installation cannot read this encrypted account yet",
         )),
@@ -117,35 +112,177 @@ fn device_key_path() -> PathBuf {
 /// the user declined a passphrase there is nowhere safe to keep it, so enrolment is refused
 /// rather than the key being written somewhere anyone could read.
 pub fn load_or_create_device_keypair() -> Result<DeviceKeypair, UiError> {
-    let path = device_key_path();
+    /// So that two callers at the same time do not each make one.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = lock_or_recover(&LOADING);
 
-    if let Ok(sealed) = fs::read_to_string(&path) {
-        let opened = open_local(sealed.trim()).ok_or_else(|| {
-            UiError::new(
+    load_or_create_keypair(
+        &device_key_path(),
+        crate::localkey::is_unlocked(),
+        seal_local,
+        open_local,
+    )
+}
+
+/// [`load_or_create_device_keypair`] for a file and a protection of its own.
+///
+/// `unlocked` is whether what protects local secrets is there at all. Without it a file that
+/// does not open says nothing; with it, the key the file was sealed with is gone - a
+/// passphrase was forgotten, a credential store emptied. That used to be the end: the file
+/// stayed, every start failed on it, and neither an approval nor the recovery code could let
+/// this installation back in. Now it gets a new pair, and has to be approved again. The old
+/// file is kept, in case its key turns up after all.
+fn load_or_create_keypair(
+    path: &Path,
+    unlocked: bool,
+    seal: impl Fn(&[u8]) -> Option<String>,
+    open: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<DeviceKeypair, UiError> {
+    let read = |path: &Path| -> std::io::Result<Option<DeviceKeypair>> {
+        let bytes: Option<[u8; 32]> =
+            open(fs::read_to_string(path)?.trim()).and_then(|bytes| bytes.try_into().ok());
+        Ok(bytes.map(DeviceKeypair::from_secret_bytes))
+    };
+    let cannot_save = |e: std::io::Error| format!("Could not save the key: {}", e);
+
+    match read(path) {
+        Ok(Some(keypair)) => return Ok(keypair),
+        Ok(None) if !unlocked => {
+            return Err(UiError::new(
                 "e2ee.device_key_unopenable",
                 "This installation's key could not be opened on this machine",
-            )
-        })?;
-        if opened.len() != 32 {
-            return Err(UiError::new(
-                "e2ee.device_key_damaged",
-                "This installation's key is damaged",
-            ));
+            ))
         }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&opened);
-        return Ok(DeviceKeypair::from_secret_bytes(bytes));
+        Ok(None) => {
+            let earlier = set_aside(path)
+                .into_iter()
+                .find_map(|file| Some((read(&file).ok()??, file)));
+            fs::rename(path, aside_path(path)).map_err(cannot_save)?;
+            if let Some((keypair, file)) = earlier {
+                log::info!("An earlier key of this installation opens again, using it");
+                fs::rename(file, path).map_err(cannot_save)?;
+                return Ok(keypair);
+            }
+            log::warn!("This installation's key does not open any more, making a new one");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not read this installation's key: {}", e).into()),
     }
 
     let keypair = DeviceKeypair::generate();
-    let sealed = seal_local(keypair.secret_bytes().as_slice()).ok_or_else(|| {
+    let sealed = seal(keypair.secret_bytes().as_slice()).ok_or_else(|| {
         UiError::new(
             "e2ee.nowhere_safe",
             "There is nowhere safe on this machine to keep an encryption key",
         )
     })?;
-    fs::write(&path, sealed).map_err(|e| format!("Could not save the key: {}", e))?;
+    write_private(path, sealed.as_bytes()).map_err(cannot_save)?;
     Ok(keypair)
+}
+
+/// Where a key file that does not open goes.
+fn aside_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".old-{}", crate::time::now_ms()));
+    PathBuf::from(name)
+}
+
+/// The key files that did not open once, see [`aside_path`].
+fn set_aside(path: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.old-", name.to_string_lossy());
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// What this installation remembers of an account's content key, so that no other can take
+/// its place.
+///
+/// A wrapped key does not say who wrapped it, and the check value beside it comes from the
+/// same server. One that was taken over could therefore hand out a key of its own at any
+/// start, and read everything written from then on. It cannot any more once this installation
+/// has held the real one. The first time, it still has to believe the server.
+///
+/// There is no way to change an account's key yet, so another epoch is refused as well: the
+/// epoch too is only what the server says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KnownKey {
+    epoch: u32,
+    /// SHA-256 of the key.
+    fingerprint: String,
+}
+
+impl KnownKey {
+    fn of(key: &ContentKey, epoch: u32) -> Self {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use sha2::{Digest, Sha256};
+        Self {
+            epoch,
+            fingerprint: STANDARD.encode(Sha256::digest(key.as_slice())),
+        }
+    }
+}
+
+/// The accounts' keys this installation knows, by user id. `None` until they are read.
+static KNOWN: Mutex<Option<HashMap<String, KnownKey>>> = Mutex::new(None);
+
+fn known_keys_path() -> PathBuf {
+    get_app_dir().join("account_keys.enc")
+}
+
+/// Run `body` on the known keys, reading them first if that has not happened.
+fn with_known<T>(body: impl FnOnce(&mut HashMap<String, KnownKey>) -> T) -> T {
+    let mut known = lock_or_recover(&KNOWN);
+    if known.is_none() {
+        let stored = if cfg!(test) { None } else { read_known_keys() };
+        // Not remembered as read while there is nothing to open them with yet.
+        if stored.is_none() && !cfg!(test) && !crate::localkey::is_unlocked() {
+            return body(&mut HashMap::new());
+        }
+        *known = Some(stored.unwrap_or_default());
+    }
+    body(known.get_or_insert_with(HashMap::new))
+}
+
+fn read_known_keys() -> Option<HashMap<String, KnownKey>> {
+    let sealed = fs::read_to_string(known_keys_path()).ok()?;
+    let opened = open_local(sealed.trim())?;
+    serde_json::from_slice(&opened).ok()
+}
+
+fn known_key(user_id: &str) -> Option<KnownKey> {
+    with_known(|known| known.get(user_id).cloned())
+}
+
+/// Remember an account's key, replacing what was known.
+fn remember_key(user_id: &str, key: &ContentKey, epoch: u32) {
+    let entry = KnownKey::of(key, epoch);
+    let text = with_known(|known| {
+        if known.get(user_id) == Some(&entry) {
+            return None;
+        }
+        known.insert(user_id.to_string(), entry);
+        serde_json::to_vec(known).ok()
+    });
+    let Some(text) = text else { return };
+    if cfg!(test) {
+        return;
+    }
+    let saved = seal_local(&text)
+        .ok_or_else(|| "nothing to seal it with".to_string())
+        .and_then(|sealed| {
+            write_private(&known_keys_path(), sealed.as_bytes()).map_err(|e| e.to_string())
+        });
+    if let Err(e) = saved {
+        log::warn!("Could not remember the account's key: {}", e);
+    }
 }
 
 /// Seal bytes with whatever protects local secrets on this machine.
@@ -163,7 +300,7 @@ fn open_local(sealed: &str) -> Option<Vec<u8>> {
 }
 
 /// Hold an account's content key for this session.
-pub fn set_content_key(key: ContentKey, epoch: u32, user_id: &str) {
+fn set_content_key(key: ContentKey, epoch: u32, user_id: &str) {
     *lock_or_recover(&HELD) = Some(HeldKey {
         key,
         epoch,
@@ -665,10 +802,22 @@ pub fn unlock_with_device(
     verifier: &str,
 ) -> Result<(), UiError> {
     let key = e2ee::unwrap_with_device(keypair, wrapped, user_id, epoch)?;
-    confirm_and_hold(key, epoch, user_id, verifier)
+    check_verifier(&key, verifier)?;
+    if known_key(user_id).is_some_and(|known| known != KnownKey::of(&key, epoch)) {
+        log::error!("The server sent another content key than the one this account has");
+        return Err(UiError::new(
+            "e2ee.key_changed",
+            "The server sent another key than the one this account has",
+        ));
+    }
+    hold(key, epoch, user_id);
+    Ok(())
 }
 
 /// Unwrap it with a recovery code the user typed.
+///
+/// The server never sees the code, so only somebody who holds the real key can have wrapped
+/// it with that. This one is therefore trusted over what is remembered.
 pub fn unlock_with_recovery(
     typed: &str,
     salt: &str,
@@ -678,27 +827,30 @@ pub fn unlock_with_recovery(
     verifier: &str,
 ) -> Result<(), UiError> {
     let key = e2ee::unwrap_with_recovery(typed, salt, wrapped, user_id, epoch)?;
-    confirm_and_hold(key, epoch, user_id, verifier)
+    check_verifier(&key, verifier)?;
+    hold(key, epoch, user_id);
+    Ok(())
 }
 
 /// Check a freshly unwrapped key against the verifier before trusting it.
 ///
 /// Without this, the wrong key surfaces later as a record that will not open, which reads
 /// as data loss rather than as "that was the wrong code".
-fn confirm_and_hold(
-    key: ContentKey,
-    epoch: u32,
-    user_id: &str,
-    verifier: &str,
-) -> Result<(), UiError> {
-    if !verifier.is_empty() && !e2ee::check_verifier(&key, verifier) {
+fn check_verifier(key: &ContentKey, verifier: &str) -> Result<(), UiError> {
+    // Every encrypted account has one, so a missing one is a failed check.
+    if verifier.is_empty() || !e2ee::check_verifier(key, verifier) {
         return Err(UiError::new(
             "e2ee.wrong_account_key",
             "That key does not belong to this account",
         ));
     }
-    set_content_key(key, epoch, user_id);
     Ok(())
+}
+
+/// Use an account's key from now on, and know it again after a restart.
+pub fn hold(key: ContentKey, epoch: u32, user_id: &str) {
+    remember_key(user_id, &key, epoch);
+    set_content_key(key, epoch, user_id);
 }
 
 /// A copy of this account's raw key bytes and their epoch, for a caller that has to wrap the
@@ -1024,15 +1176,92 @@ mod tests {
     #[test]
     fn the_wrong_key_is_refused_against_the_verifier() {
         let _guard = lock_or_recover(&TEST_LOCK);
+        clear_content_key();
         let key = e2ee::new_content_key();
         let verifier = e2ee::make_verifier(&key).expect("verifier");
+        let keypair = DeviceKeypair::generate();
+        let wrap = |key: &ContentKey| {
+            e2ee::wrap_to_device(&keypair.public_bytes(), key, USER, 1).expect("wrap")
+        };
 
-        assert!(confirm_and_hold(e2ee::new_content_key(), 1, USER, &verifier).is_err());
+        let other = wrap(&e2ee::new_content_key());
+        assert!(unlock_with_device(&keypair, &other, USER, 1, &verifier).is_err());
+        assert!(unlock_with_device(&keypair, &wrap(&key), USER, 1, "").is_err());
         assert!(!is_unlocked(USER), "a refused key must not be held");
 
-        assert!(confirm_and_hold(key, 1, USER, &verifier).is_ok());
+        assert!(unlock_with_device(&keypair, &wrap(&key), USER, 1, &verifier).is_ok());
         assert!(is_unlocked(USER));
+        forget_everything();
+    }
+
+    /// Everything the server sends here is genuine except who made the key.
+    #[test]
+    fn a_key_the_server_made_up_is_refused_once_the_real_one_is_known() {
+        let _guard = lock_or_recover(&TEST_LOCK);
+        let keypair = DeviceKeypair::generate();
+        let unlock = |key: &ContentKey, epoch| {
+            let wrapped =
+                e2ee::wrap_to_device(&keypair.public_bytes(), key, USER, epoch).expect("wrap");
+            let verifier = e2ee::make_verifier(key).expect("verifier");
+            unlock_with_device(&keypair, &wrapped, USER, epoch, &verifier)
+        };
+        let real = e2ee::new_content_key();
+        unlock(&real, 1).expect("the first one is believed");
         clear_content_key();
+
+        let made_up = e2ee::new_content_key();
+        assert_eq!(unlock(&made_up, 1).unwrap_err().code, "e2ee.key_changed");
+        assert_eq!(unlock(&made_up, 2).unwrap_err().code, "e2ee.key_changed");
+        assert!(!is_unlocked(USER));
+
+        // Nor does it get plaintext by calling the account unencrypted.
+        let refused = seal_stash_payload(&mut stash_payload(), USER).unwrap_err();
+        assert_eq!(refused.code, "e2ee.locked");
+
+        unlock(&real, 1).expect("the real one still opens");
+        forget_everything();
+    }
+
+    /// What a test leaves behind would decide the next one.
+    fn forget_everything() {
+        clear_content_key();
+        *lock_or_recover(&KNOWN) = None;
+    }
+
+    /// Protection that opens only what it sealed itself.
+    fn protection(name: &'static str) -> impl Fn(&[u8]) -> Option<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        move |bytes| Some(format!("{}:{}", name, STANDARD.encode(bytes)))
+    }
+
+    fn opener(name: &'static str) -> impl Fn(&str) -> Option<Vec<u8>> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        move |sealed| {
+            let value = sealed.strip_prefix(name)?.strip_prefix(':')?;
+            STANDARD.decode(value).ok()
+        }
+    }
+
+    #[test]
+    fn an_installation_whose_protection_is_gone_gets_a_new_key_pair() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("device_key.enc");
+        let load = |name: &'static str, unlocked| {
+            load_or_create_keypair(&path, unlocked, protection(name), opener(name))
+                .map(|pair| pair.public_bytes())
+        };
+        let first = load("a", true).unwrap();
+        assert_eq!(load("a", true).unwrap(), first);
+
+        // Nothing to open it with yet says nothing about the file.
+        let locked = load_or_create_keypair(&path, false, |_| None, |_| None);
+        assert_eq!(locked.err().unwrap().code, "e2ee.device_key_unopenable");
+        assert_eq!(load("a", true).unwrap(), first);
+
+        let second = load("b", true).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(load("b", true).unwrap(), second);
+        assert_eq!(load("a", true).unwrap(), first, "the old one was kept");
     }
 }
 

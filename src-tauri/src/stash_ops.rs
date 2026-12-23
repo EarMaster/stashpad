@@ -83,6 +83,9 @@ pub struct StashChange {
     /// Empty removes the AI's version.
     pub enhanced_content: Option<String>,
     pub removed_attachments: Vec<String>,
+    /// Files added in the edit. They are in the cache already, and become part of the stash
+    /// only here, together with the rest of the edit.
+    pub added_attachments: Vec<Attachment>,
 }
 
 fn failed(e: rusqlite::Error) -> UiError {
@@ -122,6 +125,34 @@ pub fn is_inside(dir: &Path, path: &Path) -> bool {
     path.starts_with(dir) && !path.components().any(|c| c == Component::ParentDir)
 }
 
+/// Fails unless these files from the editor can be recorded for this stash.
+fn check_new_files(
+    conn: &Connection,
+    attachments: &[Attachment],
+    stash_id: &str,
+    cache: &Path,
+) -> Result<(), UiError> {
+    for att in attachments {
+        // Whatever path is recorded gets uploaded, so it has to be one of our own files.
+        let path = Path::new(&att.file_path);
+        if !crate::ids::is_record_id(&att.id) || !is_inside(cache, path) {
+            return Err(format!("{} is not an attachment of this stash", att.file_name).into());
+        }
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT stash_id FROM attachments WHERE id = ?1",
+                params![att.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failed)?;
+        if owner.is_some_and(|id| id != stash_id) {
+            return Err(format!("{} belongs to another stash", att.file_name).into());
+        }
+    }
+    Ok(())
+}
+
 /// Create a stash from what is in the editor. `cache` is where its files have to be.
 pub fn create(
     db: &mut DbManager,
@@ -137,25 +168,7 @@ pub fn create(
     }
     check_context(&db.conn, &new.context_id)?;
 
-    for att in &new.attachments {
-        // Whatever path is recorded gets uploaded, so it has to be one of our own files.
-        let path = Path::new(&att.file_path);
-        if !crate::ids::is_record_id(&att.id) || !is_inside(cache, path) {
-            return Err(format!("{} is not an attachment of this stash", att.file_name).into());
-        }
-        let owner: Option<String> = db
-            .conn
-            .query_row(
-                "SELECT stash_id FROM attachments WHERE id = ?1",
-                params![att.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(failed)?;
-        if owner.is_some_and(|id| id != new.id) {
-            return Err(format!("{} belongs to another stash", att.file_name).into());
-        }
-    }
+    check_new_files(&db.conn, &new.attachments, &new.id, cache)?;
 
     insert(
         db,
@@ -186,8 +199,15 @@ pub fn insert(db: &mut DbManager, stash: StashItem, place: Place) -> Result<Stas
 }
 
 /// Change a stash. Returns the files that nothing refers to any more, for the caller to delete.
-pub fn update(db: &mut DbManager, id: &str, change: &StashChange) -> Result<Vec<PathBuf>, UiError> {
+/// `cache` is where added files have to be.
+pub fn update(
+    db: &mut DbManager,
+    id: &str,
+    change: &StashChange,
+    cache: &Path,
+) -> Result<Vec<PathBuf>, UiError> {
     let tx = db.conn.transaction().map_err(failed)?;
+    check_new_files(&tx, &change.added_attachments, id, cache)?;
     let changed = tx
         .execute(
             "UPDATE stashes SET content = COALESCE(?2, content), \
@@ -198,6 +218,14 @@ pub fn update(db: &mut DbManager, id: &str, change: &StashChange) -> Result<Vec<
         .map_err(failed)?;
     if changed == 0 {
         return Err(stash_gone());
+    }
+
+    for att in &change.added_attachments {
+        let att = Attachment {
+            stash_id: id.to_string(),
+            ..att.clone()
+        };
+        insert_attachment(&tx, &att).map_err(failed)?;
     }
 
     let mut paths: Vec<String> = Vec::new();
@@ -605,12 +633,12 @@ mod tests {
             enhanced_content: Some("better".into()),
             ..Default::default()
         };
-        update(&mut db, NOTE, &enhanced).unwrap();
+        update(&mut db, NOTE, &enhanced, cache.path()).unwrap();
         let text = StashChange {
             content: Some("new".into()),
             ..Default::default()
         };
-        update(&mut db, NOTE, &text).unwrap();
+        update(&mut db, NOTE, &text, cache.path()).unwrap();
 
         let saved = live_stash(&db, NOTE).unwrap();
         assert_eq!(saved.content, "new");
@@ -626,9 +654,40 @@ mod tests {
             removed_attachments: vec![FILE.into()],
             ..Default::default()
         };
-        let unused = update(&mut db, NOTE, &change).unwrap();
+        let unused = update(&mut db, NOTE, &change, cache.path()).unwrap();
         assert_eq!(unused, [PathBuf::from(&made.attachments[0].file_path)]);
         assert!(live_stash(&db, NOTE).unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn a_file_added_in_an_edit_is_recorded_with_it() {
+        let (mut db, cache) = setup();
+        create(&mut db, note(NOTE), Place::Top, cache.path()).unwrap();
+        all_synced(&db);
+        let added = file(cache.path(), NOTE);
+        let change = StashChange {
+            content: Some("new text".into()),
+            added_attachments: vec![added.clone()],
+            ..Default::default()
+        };
+        update(&mut db, NOTE, &change, cache.path()).unwrap();
+        let stash = live_stash(&db, NOTE).unwrap();
+        assert_eq!(stash.content, "new text");
+        assert_eq!(stash.attachments.len(), 1);
+        assert_eq!(pending(&db, NOTE), (true, false));
+
+        // Any file the user can read would otherwise be uploaded with the stash.
+        let outside = StashChange {
+            content: Some("lost".into()),
+            added_attachments: vec![Attachment {
+                id: "00000000-0000-4000-8000-0000000000f2".into(),
+                file_path: "/etc/passwd".into(),
+                ..added
+            }],
+            ..Default::default()
+        };
+        assert!(update(&mut db, NOTE, &outside, cache.path()).is_err());
+        assert_eq!(live_stash(&db, NOTE).unwrap().content, "new text");
     }
 
     #[test]
@@ -663,7 +722,9 @@ mod tests {
             removed_attachments: vec![FILE.into()],
             ..Default::default()
         };
-        assert!(update(&mut db, NOTE, &change).unwrap().is_empty());
+        assert!(update(&mut db, NOTE, &change, cache.path())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -717,7 +778,7 @@ mod tests {
             ..Default::default()
         };
         let errors = [
-            update(&mut db, NOTE, &text).unwrap_err(),
+            update(&mut db, NOTE, &text, cache.path()).unwrap_err(),
             attach(&mut db, &file(cache.path(), NOTE)).unwrap_err(),
             set_completed(&mut db, NOTE, true, Place::Top).unwrap_err(),
             move_to(&mut db, NOTE, WORK).unwrap_err(),

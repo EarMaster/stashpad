@@ -28,6 +28,13 @@ popover, not for the person who wrote the commit.
   took syncing down with it. It now runs in the background part, and so do downloading attachments,
   putting together what a copy holds, and creating, changing and moving stashes. Nothing changes in
   how you use it
+- **An exported context comes back exactly as it was.** Importing one split a note at every heading
+  of the third level, removed its blank lines, dropped its horizontal rules and forgot the version
+  written by AI. The file now says where each stash ends. Exports you made since version 1.9 are read
+  better as well; older ones do not say which headings are yours, so they come in as before
+- **You put back a download of your account one context at a time.** The notes for 1.8.0 said that
+  Stashpad reads the `export.json` of the account page, but there never was a way to do it in the
+  app. The download now also has a file for each context, which you import like any other export
 
 ### Fixed
 
@@ -35,6 +42,24 @@ popover, not for the person who wrote the commit.
   of an encrypted account and linked another one without restarting Stashpad, everything was sent to
   the new account sealed with a key it does not have, and no device could open it there. The key is
   now tied to its account and is dropped with it
+- **Your settings can no longer be replaced by the defaults.** If the settings file could not be read
+  when Stashpad started, because a virus scanner held it for a moment for example, the next change
+  wrote the defaults over it, and you were signed out and without your AI provider. Stashpad now
+  tries again and keeps the old file next to the new one. Two changes shortly after one another also
+  no longer undo each other
+- **Without a system key store, sync works again once you have entered the passphrase.** On such a
+  Linux system you stayed signed out until the next start, and a change in the settings before you
+  entered it deleted the cloud sign-in and the AI key. If you have forgotten the passphrase you can
+  now start over, or go on without it for the time being
+- **An installation whose key has been lost can be let back in.** When the key could no longer be
+  opened, neither an approval from another device nor the recovery code helped. It now gets a new one
+  and asks to be approved again
+- **An attachment you add while editing belongs to the stash only when you save.** It was sent to your
+  other devices straight away and stayed there when you discarded the edit
+- **Starting Stashpad a second time no longer clears your completed stashes.** With "clear on
+  restart", the second start cleaned up the queue of the window that was already open
+- **You are told when the database cannot be opened.** Stashpad closed again on every start without a
+  word. It now shows what is wrong and where the file is, and leaves the file alone
 - **An edit you have not saved survives leaving the stash.** Switching the context, which also
   happens by itself when another window matches a rule, opening the settings, searching or filtering
   threw away what you had typed into a stash. It is now still there when you come back, and closing
@@ -65,7 +90,7 @@ popover, not for the person who wrote the commit.
   text and silently left the files behind. The copy now gets files of its own, and waits for those
   that are still being downloaded. Copies you made earlier stay without them
 - **Changes made during a sync are sent right afterwards.** They could wait up to 15 minutes, as did
-  an account export you had just read back in and an account you had just switched to encryption
+  an account you had just switched to encryption
 - **"Complete all" completes your stashes again.** It asked for confirmation and then changed
   nothing
 - **The empty editor names the right keys for saving.** It said Cmd+Enter on every system, also on
@@ -99,6 +124,16 @@ popover, not for the person who wrote the commit.
 
 ### Security
 
+- **The key of an AI provider is no longer sent to another one.** If you chose a different provider
+  without entering a key for it, the one of the provider before came back at the next start and went
+  out with your requests. It is now deleted when you switch
+- **Encryption no longer trusts whatever key the server hands out.** An installation believed the
+  server at every start about which key your account has, so somebody who had taken over the server
+  could have given it one of their own and read what you wrote from then on. It now remembers the key
+  and refuses any other. Only the first time, when you approve a new installation, does it still have
+  to believe the server
+- **On Linux, other users of the computer cannot read your Stashpad folder.** It could be open to them,
+  depending on the system. That is corrected at the next start
 - **On a Mac, an image dragged from a browser can only become an image.** The server it came from
   could choose the ending of the file, and with a prepared one write a file of its choice into your
   home folder. Only known image types are accepted now

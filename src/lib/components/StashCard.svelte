@@ -15,6 +15,7 @@
 
 <script lang="ts">
   import type {
+    Attachment,
     StashChange,
     StashItem,
     FilePreviewData,
@@ -387,9 +388,17 @@
   }
 
   /** Fails if it could not be saved, and the editor then stays open with what is in it. */
-  async function saveEdit(content: string, removedAttachments: string[], added: boolean) {
-    if (content.trim() !== item.content || removedAttachments.length > 0 || added) {
-      await onUpdate({ content, removedAttachments });
+  async function saveEdit(
+    content: string,
+    removedAttachments: string[],
+    addedAttachments: Attachment[],
+  ) {
+    if (
+      content.trim() !== item.content ||
+      removedAttachments.length > 0 ||
+      addedAttachments.length > 0
+    ) {
+      await onUpdate({ content, removedAttachments, addedAttachments });
     }
     editDrafts.end(item.id);
   }

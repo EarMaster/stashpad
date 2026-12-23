@@ -280,7 +280,12 @@
     "unlockAction": "Unlock",
     "workLocally": "Work locally without one",
     "rememberedNotice": "Passphrase remembered on this machine — recoverable by anyone with access to your user account.",
-    "forgetRemembered": "Ask for it again at startup"
+    "forgetRemembered": "Ask for it again at startup",
+    "lockedNotice": "The passphrase for this installation has not been entered, so cloud sync and the AI provider key are not available.",
+    "forgotten": "Forgotten?",
+    "notNow": "Continue without it for now",
+    "forgetWarning": "Stashpad then forgets this passphrase and everything it protects: your cloud sign-in, the key of your AI provider and this installation's encryption key. Your stashes stay where they are. Afterwards you can set a new passphrase and sign in again. If your account is encrypted, this installation has to be approved again, or you use your recovery code.",
+    "forgetAction": "Start over without it"
   },
   "encryption": {
     "title": "Encryption",
@@ -638,7 +643,7 @@
     "e2ee": {
       "nowhere_safe": "Stashpad has nowhere safe on this machine to keep an encryption key. Set a device passphrase under Settings, or use a machine with a system keychain.",
       "device_key_unopenable": "This installation's key could not be opened on this machine.",
-      "device_key_damaged": "This installation's key is damaged. Approve this machine again from one that can already read your stashes, or use your recovery code.",
+      "key_changed": "The server sent a different key than the one your account has, so Stashpad does not use it and does not sync. If you do not know why, please contact us. Your recovery code also lets this installation back in.",
       "device_key_wrong_size": "That installation published a key of the wrong size, so it was not approved.",
       "fingerprint_mismatch": "The codes do not match. That installation shows {shown}, so do not approve it.",
       "not_encrypted": "This account is not encrypted.",

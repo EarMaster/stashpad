@@ -123,11 +123,12 @@
     removedAssets?: string[];
     /** Original attachments when editing - used for tracking adds/removes */
     initialFiles?: Attachment[];
-    /**
-     * Save an existing stash. `added` says that files were added, which are stored with it
-     * already. If this fails, the editor keeps what is in it.
-     */
-    onSave?: (content: string, removedAttachments: string[], added: boolean) => Promise<void>;
+    /** Save an existing stash. If this fails, the editor keeps what is in it. */
+    onSave?: (
+      content: string,
+      removedAttachments: string[],
+      addedAttachments: Attachment[],
+    ) => Promise<void>;
     onCancel?: () => void;
     saveLabel?: string;
     autoFocus?: boolean;
@@ -782,7 +783,12 @@
     isSaving = true;
     try {
       if (onSave) {
-        await onSave(content, removedAssets, addedAssets.length > 0);
+        const added = new Set(addedAssets.map((asset: AddedAsset) => asset.id));
+        await onSave(
+          content,
+          removedAssets,
+          files.filter((file: Attachment) => added.has(file.id)),
+        );
       } else {
         const created = await adapter.createStash(
           { id: stashId, contextId: currentContextId ?? "default", content, attachments: files },

@@ -280,7 +280,12 @@
     "unlockAction": "解锁",
     "workLocally": "不设置，仅在本地工作",
     "rememberedNotice": "已在这台电脑上记住密码短语，任何能访问你用户账户的人都可以恢复它。",
-    "forgetRemembered": "启动时重新询问"
+    "forgetRemembered": "启动时重新询问",
+    "lockedNotice": "尚未输入此安装的密码短语，因此云同步和 AI 服务商密钥暂不可用。",
+    "forgotten": "忘记了？",
+    "notNow": "暂时不输入，继续使用",
+    "forgetWarning": "Stashpad 随后会忘记此密码短语及其保护的所有内容：你的云端登录、AI 服务商密钥以及此安装的加密密钥。你的暂存项会原样保留。之后你可以设置新的密码短语并重新登录。如果你的账户已加密，则需要重新批准此安装，或使用你的恢复码。",
+    "forgetAction": "重新开始"
   },
   "encryption": {
     "title": "加密",
@@ -638,7 +643,7 @@
     "e2ee": {
       "nowhere_safe": "Stashpad 在这台电脑上找不到安全的地方来保存加密密钥。请在“设置”中设置设备密码短语，或使用带有系统钥匙串的电脑。",
       "device_key_unopenable": "无法在这台电脑上打开此安装的密钥。",
-      "device_key_damaged": "此安装的密钥已损坏。请在一个已能读取你暂存项的安装上重新批准这台电脑，或使用你的恢复码。",
+      "key_changed": "服务器发送的密钥与你账户原有的密钥不同，因此 Stashpad 不会使用它，也不会同步。如果你不清楚原因，请联系我们。你也可以用恢复码让此安装重新获得访问权限。",
       "device_key_wrong_size": "该安装发布的密钥大小不正确，因此未予批准。",
       "fingerprint_mismatch": "代码不一致。该安装显示的是 {shown}，请不要批准它。",
       "not_encrypted": "此账户未加密。",

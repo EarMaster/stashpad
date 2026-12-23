@@ -101,12 +101,53 @@ pub fn get_system_prompt_path() -> PathBuf {
     get_app_dir().join("enhancement_prompt.txt")
 }
 
+/// Write a file only this user may read, so that a reader sees either the old content or the
+/// new one: written beside it, flushed to the disk, then renamed over it.
+pub fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+
+    let write = || {
+        // One left over from an interrupted write would keep the permissions it was made with.
+        match fs::remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        std::io::Write::write_all(&mut file, content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Keep other users of this machine out of the folder that holds the stashes, their files and
+/// the keys. On Windows a user's folder is closed to others already.
+#[cfg(unix)]
+fn close_to_others(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+        log::warn!("Could not restrict access to {}: {}", dir.display(), e);
+    }
+}
+
 pub fn ensure_storage_ready() {
     let app_dir = get_app_dir();
     let cache_dir = app_dir.join("cache");
     if !app_dir.exists() {
         fs::create_dir_all(&app_dir).expect("Failed to create app dir");
     }
+    // On every start: folders made by earlier versions were open to everybody.
+    #[cfg(unix)]
+    close_to_others(&app_dir);
     if !cache_dir.exists() {
         fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
     }

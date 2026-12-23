@@ -99,7 +99,7 @@ impl SyncBackend for Host {
     }
 
     async fn save_cursor(&self, user_id: Option<String>, cursor: String) {
-        let snapshot = {
+        {
             let mut settings = self.settings.lock_settings();
             match settings.cloud_config {
                 Some(ref mut config) if config.user_id == user_id => {
@@ -107,9 +107,8 @@ impl SyncBackend for Host {
                 }
                 _ => return,
             }
-            settings.clone()
-        };
-        persist_settings_off_thread(snapshot).await;
+        }
+        persist_settings_off_thread(&self.settings).await;
     }
 
     async fn refresh_account(&self) -> Result<(), UiError> {

@@ -130,7 +130,7 @@ async fn absorb_refreshed_token(settings_state: &Arc<SettingsState>, response: &
 
     // Same shape as everywhere else in this file: mutate under the lock, then drop it
     // before the credential store and the settings file are touched.
-    let snapshot = {
+    {
         let mut settings = settings_state.lock_settings();
         let Some(ref mut config) = settings.cloud_config else {
             return;
@@ -139,10 +139,9 @@ async fn absorb_refreshed_token(settings_state: &Arc<SettingsState>, response: &
             return;
         }
         config.access_token = Some(new_token);
-        settings.clone()
-    };
+    }
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(settings_state).await;
 }
 
 #[tauri::command]
@@ -192,7 +191,7 @@ pub async fn refresh_cloud_account(
     // Update local config with subscription info. The lock is dropped before the write:
     // holding it across the credential store and the settings file blocked every other
     // command that reads settings, each one parking its own Tokio worker.
-    let (updated_config, snapshot) = {
+    let updated_config = {
         let mut settings = settings_state.lock_settings();
         let Some(ref mut config) = settings.cloud_config else {
             return Err("Cloud config not found".into());
@@ -206,10 +205,10 @@ pub async fn refresh_cloud_account(
             .map(|s| s.to_string());
         config.enterprise_owner_id = account["enterpriseOwnerId"].as_str().map(|s| s.to_string());
 
-        (config.clone(), settings.clone())
+        config.clone()
     };
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(settings_state).await;
 
     let mut return_config = updated_config;
     return_config.access_token = None;
@@ -277,7 +276,7 @@ pub async fn exchange_link_code_api(
     let user_id_val = data["user_id"].as_str().map(|s| s.to_string());
 
     // Same as above: mutate under the lock, then release it before the blocking write.
-    let (config, snapshot) = {
+    let config = {
         let mut settings = settings_state.lock_settings();
         let mut config = settings.cloud_config.clone().unwrap_or(CloudConfig {
             enabled: false,
@@ -311,10 +310,10 @@ pub async fn exchange_link_code_api(
         config.enabled = true;
 
         settings.cloud_config = Some(config.clone());
-        (config, settings.clone())
+        config
     };
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(&settings_state).await;
 
     let mut return_config = config;
     return_config.access_token = None;

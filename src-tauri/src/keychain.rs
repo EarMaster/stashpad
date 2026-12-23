@@ -247,22 +247,46 @@ pub fn store_cloud_token_in_keychain(token: &str) -> bool {
     )
 }
 
-/// Retrieve a secret from the system keychain.
-/// Generic helper used for both AI API key and cloud access token.
+/// Retrieve a secret from the system keychain. `None` only when the store says it holds none:
+/// a store that is locked or does not answer is an error, and treating that as "nothing
+/// there" replaces what is still in it.
 pub fn get_secret_from_keychain(
     create_entry: fn() -> Result<keyring::Entry, keyring::Error>,
+) -> Result<Option<String>, keyring::Error> {
+    match create_entry()?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`get_secret_from_keychain`] for a secret that is only read, where a store that does not
+/// answer means going without it for this session.
+fn read_secret(
+    create_entry: fn() -> Result<keyring::Entry, keyring::Error>,
+    label: &str,
 ) -> Option<String> {
-    create_entry().ok()?.get_password().ok()
+    get_secret_from_keychain(create_entry).unwrap_or_else(|e| {
+        // A machine without a credential store cannot answer, and has said so at startup.
+        if keychain_status() == KeychainStatus::Working {
+            log::error!(
+                "Could not read the {} from the credential store: {}",
+                label,
+                e
+            );
+        }
+        None
+    })
 }
 
 /// Retrieve API key from system keychain
 pub fn get_api_key_from_keychain() -> Option<String> {
-    get_secret_from_keychain(create_keychain_entry)
+    read_secret(create_keychain_entry, "API key")
 }
 
 /// Retrieve cloud access token from system keychain
 pub fn get_cloud_token_from_keychain() -> Option<String> {
-    get_secret_from_keychain(create_cloud_keychain_entry)
+    read_secret(create_cloud_keychain_entry, "cloud token")
 }
 
 /// Delete a secret from the keychain.

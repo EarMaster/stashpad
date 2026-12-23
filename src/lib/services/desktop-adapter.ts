@@ -438,6 +438,10 @@ export class DesktopStorageAdapter implements IStorageService {
         await invoke('decline_local_key');
     }
 
+    async forgetLocalPassphrase(): Promise<void> {
+        await invoke('forget_local_passphrase');
+    }
+
     async e2eeStatus(): Promise<E2eeStatus> {
         return await invoke('e2ee_status');
     }

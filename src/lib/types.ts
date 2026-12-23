@@ -52,6 +52,8 @@ export interface StashChange {
     enhancedContent?: string;
     /** Ids of attachments to take off the stash. */
     removedAttachments?: string[];
+    /** Files saved with `saveAsset` during the edit. They join the stash only here. */
+    addedAttachments?: Attachment[];
 }
 
 export interface AppContext {
@@ -357,6 +359,8 @@ export interface IStorageService {
     setLocalPassphrase(passphrase: string, remember: boolean): Promise<void>;
     setLocalKeyRemembered(remember: boolean): Promise<void>;
     declineLocalKey(): Promise<void>;
+    /** Drop a forgotten passphrase and what was sealed with it, so a new one can be set. */
+    forgetLocalPassphrase(): Promise<void>;
 
     // Content encryption. Every one of these is a no-op for an account that has not
     // turned it on, which is the default.

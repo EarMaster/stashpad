@@ -38,6 +38,8 @@ tauri-plugin-global-shortcut = "2.3.1"
 # holds this shortcut" apart from other failures means rebuilding that exact message.
 global-hotkey = "0.7"
 tauri-plugin-dialog = "2.8.4"
+# The plugin's own dialog crate, for the one message shown before there is an app to show it.
+rfd = { version = "0.17", default-features = false }
 window-vibrancy = "0.5"
 tauri-plugin-window-state = "2.4.1"
 tauri-plugin-shell = "2.3.3"

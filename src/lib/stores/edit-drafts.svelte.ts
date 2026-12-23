@@ -13,7 +13,7 @@
 
 import type { Attachment, StashItem } from '../types';
 
-/** A file that was added to a stash while it was being edited, and is stored already. */
+/** A file added while a stash is being edited. It is on the disk, but not in the stash yet. */
 export interface AddedAsset {
     id: string;
     filePath: string;
@@ -75,7 +75,7 @@ export class EditDrafts {
         );
     }
 
-    /** End every edit. Returns the files added in them, which are stored already. */
+    /** End every edit. Returns the files added in them, for the caller to delete. */
     discardAll(): AddedAsset[] {
         const added = Object.values(this.drafts).flatMap((draft) => draft.added);
         this.drafts = {};

@@ -48,7 +48,7 @@ pub async fn create_stash(
     stash_ops::create(&mut state.lock_db(), stash, place, &cache_dir())
 }
 
-/// Change a stash's text, the AI's version of it, or take attachments off it.
+/// Change a stash's text, the AI's version of it, or its attachments.
 #[tauri::command]
 pub async fn update_stash(
     state: State<'_, Arc<DbState>>,
@@ -56,7 +56,7 @@ pub async fn update_stash(
     change: StashChange,
 ) -> Result<(), UiError> {
     let _sync = crate::sync_host::SyncAfter;
-    let unused = stash_ops::update(&mut state.lock_db(), &id, &change)?;
+    let unused = stash_ops::update(&mut state.lock_db(), &id, &change, &cache_dir())?;
     if unused.is_empty() {
         return Ok(());
     }
@@ -312,11 +312,12 @@ const ASSET_META_HEADER: &str = "x-stashpad-asset";
 /// multi-million-element JavaScript array that then had to be `JSON.stringify`d, all on
 /// the webview's main thread. That is the "app freezes when I paste an image" path. A
 /// raw body transfers the same bytes with no per-byte JavaScript work at all.
+///
+/// Like [`save_asset_from_path`] this only stores the file. It belongs to the stash once the
+/// editor saves, through `create_stash` or `update_stash`: recorded straight away it was sent
+/// with the next sync, and stayed on the other devices when the edit was discarded.
 #[tauri::command]
-pub async fn save_asset(
-    state: State<'_, Arc<DbState>>,
-    request: tauri::ipc::Request<'_>,
-) -> Result<Attachment, UiError> {
+pub async fn save_asset(request: tauri::ipc::Request<'_>) -> Result<Attachment, UiError> {
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err("Asset upload must send a raw body".into());
     };
@@ -334,8 +335,7 @@ pub async fn save_asset(
         .map_err(|e| format!("Could not parse asset metadata: {}", e))?;
 
     let data = data.clone();
-    let att = store_asset(meta, move |path| fs::write(path, data)).await?;
-    record_asset(&state, att)
+    store_asset(meta, move |path| fs::write(path, data)).await
 }
 
 /// Put a file into the cache, at `<context>/<stash>/<name>`. `write` fills in its content.
@@ -385,24 +385,6 @@ where
     .await
 }
 
-/// Record a file added in the editor. For a stash that is still being written there is nothing
-/// to record it under yet: `create_stash` does that.
-fn record_asset(state: &DbState, att: Attachment) -> Result<Attachment, UiError> {
-    let saved = {
-        let db = state.lock_db();
-        match db.get_stash(&att.stash_id) {
-            Ok(Some(_)) => stash_ops::insert_attachment(&db.conn, &att).map(|_| ()),
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        }
-    };
-    if let Err(e) = saved {
-        let _ = fs::remove_file(&att.file_path);
-        return Err(format!("Could not save the attachment: {}", e).into());
-    }
-    Ok(att)
-}
-
 /// Copy a file the user dropped or picked into the cache - see handover.rs.
 async fn import_asset(
     path: &str,
@@ -426,14 +408,12 @@ async fn import_asset(
 /// Add a dropped or picked file to what is in the editor.
 #[tauri::command]
 pub async fn save_asset_from_path(
-    state: State<'_, Arc<DbState>>,
     path: String,
     context_id: Option<String>,
     stash_id: String,
     syntax: Option<String>,
 ) -> Result<Attachment, UiError> {
-    let att = import_asset(&path, context_id, stash_id, syntax).await?;
-    record_asset(&state, att)
+    import_asset(&path, context_id, stash_id, syntax).await
 }
 
 /// Add a dropped or picked file to a stash in the queue.
@@ -526,8 +506,8 @@ pub async fn delete_asset(
 
     let still_used = {
         let mut db = state.lock_db();
-        // A file in a stash that is still being written has no row yet, and then this
-        // removes none.
+        // A file added in an edit that is not saved yet has no row, and then this removes
+        // none.
         let ids = match id.filter(|id| !id.is_empty()) {
             Some(id) => vec![id],
             None => attachments_at(&db.conn, &path_str).map_err(|e| e.to_string())?,

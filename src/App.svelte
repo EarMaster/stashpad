@@ -90,6 +90,8 @@
    const appWindow = getCurrentWindow();
    const adapter = new DesktopStorageAdapter();
    let localKeyStatus = $state<LocalKeyStatus>("notNeeded");
+   /** The user went on without entering the passphrase. The settings can ask for it again. */
+   let localKeySkipped = $state(false);
    const cloudSync = new CloudSyncService(adapter);
 
    updateChecker.configure({
@@ -820,6 +822,8 @@
             onCheckForUpdates={() => handleExplicitCheck()}
             onTriggerSync={() => cloudSync.sync()}
             onAuthChanged={() => cloudSync.authenticated()}
+            deviceKeyStatus={localKeyStatus}
+            onEnterPassphrase={() => (localKeySkipped = false)}
             {isCheckingForUpdates}
             updateInfo={updateChecker.available}
             updateVersion={updateChecker.indicatorVersion}
@@ -884,12 +888,15 @@
 
       <!-- Device passphrase. Blocks the app only on a machine with no key store, and
            only until the user has chosen once. -->
-      {#if localKeyStatus === "unset" || localKeyStatus === "locked"}
+      {#if localKeyStatus === "unset" || (localKeyStatus === "locked" && !localKeySkipped)}
          <DeviceKeyPrompt
             status={localKeyStatus}
-            onResolved={() => {
-               adapter.localKeyStatus().then((s) => (localKeyStatus = s));
+            onResolved={async () => {
+               localKeyStatus = await adapter.localKeyStatus();
+               // The account and the AI key were waiting for the passphrase.
+               await loadSettings();
             }}
+            onSkip={() => (localKeySkipped = true)}
          />
       {/if}
 

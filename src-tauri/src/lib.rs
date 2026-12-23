@@ -25,7 +25,6 @@ use active_win_pos_rs::get_active_window;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::Manager;
 
-mod account_export;
 mod ai;
 mod browser_drop;
 mod content;
@@ -47,6 +46,7 @@ mod project_digest;
 mod project_folders;
 mod settings;
 mod shortcuts;
+mod startup_failure;
 mod stash_ops;
 mod stashes;
 mod state;
@@ -188,9 +188,13 @@ pub fn run() {
     let local_key_status = localkey::initialize();
     log::info!("Device key status at startup: {:?}", local_key_status);
 
+    let settings = load_settings_from_disk();
+
     // 2. Initialize DB
     let db_path = get_app_dir().join("stashpad.db");
-    let db_manager = DbManager::new(&db_path).expect("Failed to init DB");
+    let db_manager = DbManager::new(&db_path).unwrap_or_else(|e| {
+        startup_failure::cannot_open_database(&db_path, &e, settings.locale.as_deref())
+    });
 
     let db_state = Arc::new(DbState {
         db: Arc::new(Mutex::new(db_manager)),
@@ -198,7 +202,7 @@ pub fn run() {
 
     let tracker_state = Arc::new(Mutex::new(TrackerState::new()));
     let settings_state = Arc::new(SettingsState {
-        settings: Mutex::new(load_settings_from_disk()),
+        settings: Mutex::new(settings),
     });
 
     // 2b. First launch after the credential store started working: move the secrets out
@@ -211,14 +215,6 @@ pub fn run() {
 
     // The sync engine. Idle until the interface is up and asks for it.
     sync_host::install(db_state.clone(), settings_state.clone(), ws_state.clone());
-
-    // Perform startup cleanup. Settings are copied out first so the two locks are never
-    // held at once - the same ordering every command uses.
-    {
-        let settings_snapshot = settings_state.lock_settings().clone();
-        let mut db_lock = db_state.lock_db();
-        perform_startup_cleanup(&mut db_lock, &settings_snapshot);
-    }
 
     let tracker_state_clone = tracker_state.clone();
     let settings_state_clone = settings_state.clone();
@@ -288,7 +284,7 @@ pub fn run() {
 
     // Clone for setup hook
     let settings_state_for_setup = settings_state.clone();
-    let settings_state_for_unlock = settings_state.clone();
+    let db_state_for_setup = db_state.clone();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
@@ -322,6 +318,15 @@ pub fn run() {
             logging::attach(logger, max_level);
             app.handle().plugin(log_plugin)?;
 
+            // Clear completed stashes. Only here: a second start of the app gets as far as the
+            // single-instance plugin, which runs before this, and used to clear the queue of
+            // the one that is open. Settings are copied out first so the two locks are never
+            // held at once - the same ordering every command uses.
+            {
+                let settings = settings_state_for_setup.lock_settings().clone();
+                perform_startup_cleanup(&mut db_state_for_setup.lock_db(), &settings);
+            }
+
             sync_host::attach(app.handle().clone());
 
             // Open this installation's copy of the content key, if there is one.
@@ -333,32 +338,7 @@ pub fn run() {
             // cannot read it", and the panel's answer was to type the recovery code. None of
             // that was needed: the device key was sitting in the credential store the whole
             // time.
-            //
-            // Spawned rather than awaited because it makes a network call, and a slow or
-            // absent connection must not hold up the window. A failure is logged and left:
-            // the panel still offers the recovery code for the cases this cannot cover, such
-            // as an installation that has never been approved.
-            {
-                let settings_for_unlock = settings_state_for_unlock.clone();
-                tauri::async_runtime::spawn(async move {
-                    match e2ee_enrol::unlock_this_installation(&settings_for_unlock).await {
-                        Ok(true) => log::info!("Content key opened from this installation's key"),
-                        // At `info`, not `debug`. The app ships `app_lib` at `Info`, so as
-                        // `debug` this branch said nothing at all - and it is the branch
-                        // that fires whenever the panel goes on to ask for a recovery code.
-                        // A startup that logs neither this nor an error is then the only
-                        // way to tell that the task did not run, which is a distinction
-                        // worth being able to make.
-                        Ok(false) => log::info!(
-                            "The server holds no key for this installation, so it cannot \
-                             read encrypted stashes yet - approve it from an installation \
-                             that can, or use the recovery code. (Expected when the account \
-                             is not encrypted.)"
-                        ),
-                        Err(e) => log::warn!("Could not open the content key at startup: {}", e),
-                    }
-                });
-            }
+            e2ee_enrol::unlock_in_background(&settings_state_for_setup);
 
             // Apply initial window effects based on saved settings
             let settings = settings_state_for_setup.lock_settings();
@@ -563,6 +543,7 @@ pub fn run() {
             localkey::set_local_passphrase,
             localkey::set_local_key_remembered,
             localkey::decline_local_key,
+            localkey::forget_local_passphrase,
             e2ee_enrol::e2ee_status,
             e2ee_enrol::e2ee_register_device,
             e2ee_enrol::e2ee_enable,
@@ -574,9 +555,6 @@ pub fn run() {
             e2ee_enrol::e2ee_conversion_progress,
             e2ee_enrol::e2ee_seal,
             e2ee_enrol::e2ee_create_access_key,
-            account_export::read_account_export,
-            account_export::import_account_export,
-            account_export::export_whole_account,
             handover::pick_files,
             handover::pick_save_path,
             handover::read_handed_over_file,

@@ -85,6 +85,8 @@
     onCheckForUpdates,
     onTriggerSync,
     onAuthChanged,
+    deviceKeyStatus = "notNeeded",
+    onEnterPassphrase,
     isCheckingForUpdates = false,
     updateInfo,
     updateVersion,
@@ -107,6 +109,14 @@
     onTriggerSync?: () => void;
     /** Fired after login/logout so the sync service can start or stop immediately. */
     onAuthChanged?: () => void | Promise<void>;
+    /**
+     * Device passphrase. Stays "notNeeded" - and what the settings say about it hidden - on
+     * every machine with a working OS credential store, which is all of Windows, macOS and any
+     * desktop Linux with a keyring service.
+     */
+    deviceKeyStatus?: LocalKeyStatus;
+    /** Ask for the passphrase again, after the user went on without it. */
+    onEnterPassphrase?: () => void;
     isCheckingForUpdates?: boolean;
     /** A verified update from a check this session - has notes and is installable */
     updateInfo?: UpdateInfo | null;
@@ -296,14 +306,12 @@
   /** Cloud storage usage, fetched when the panel opens. Null until it arrives. */
   let cloudUsage = $state<CloudUsage | null>(null);
 
-  // Device passphrase. Stays "notNeeded" - and the block below stays hidden - on every
-  // machine with a working OS credential store, which is all of Windows, macOS and any
-  // desktop Linux with a keyring service.
-  let deviceKeyStatus = $state<LocalKeyStatus>("notNeeded");
+  /** Matches `MAX_CLEAR_COMPLETED_DAYS` in `settings.rs`. */
+  const CLEAR_COMPLETED_DAYS_MAX = 365;
+
   let deviceKeyRemembered = $state(false);
 
   async function refreshDeviceKey() {
-    deviceKeyStatus = await adapter.localKeyStatus();
     deviceKeyRemembered = await adapter.localKeyIsRemembered();
   }
 
@@ -431,6 +439,11 @@
   function handlePresetChange(presetId: string) {
     const preset = getPresetById(presetId);
     if (preset && settings.aiConfig) {
+      // A key belongs to the provider it was entered for.
+      if (settings.aiConfig.endpoint !== preset.endpoint) {
+        settings.aiConfig.apiKey = "";
+        settings.aiConfig.hasApiKey = false;
+      }
       settings.aiConfig.presetId = presetId;
       settings.aiConfig.endpoint = preset.endpoint;
       settings.aiConfig.model = preset.defaultModel;
@@ -975,6 +988,22 @@
         </h2>
 
         <!-- Device passphrase, only where there is no OS credential store -->
+        {#if deviceKeyStatus === "locked"}
+          <div
+            class="flex items-start justify-between gap-3 p-3 rounded-lg border border-border bg-card"
+          >
+            <div class="text-xs text-muted-foreground">
+              {$_("deviceKey.lockedNotice")}
+            </div>
+            <button
+              type="button"
+              class="shrink-0 text-xs text-primary hover:underline"
+              onclick={() => onEnterPassphrase?.()}
+            >
+              {$_("deviceKey.unlockAction")}
+            </button>
+          </div>
+        {/if}
         {#if deviceKeyStatus !== "notNeeded" && deviceKeyRemembered}
           <div
             class="flex items-start justify-between gap-3 p-3 rounded-lg border border-border bg-card"
@@ -1254,15 +1283,18 @@
               <input
                 type="number"
                 min="1"
-                max="365"
+                max={CLEAR_COMPLETED_DAYS_MAX}
                 class="w-20 rounded-md border border-border bg-background px-3 py-1.5 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-colors"
                 value={settings.clearCompletedDays ?? 7}
                 oninput={(e) => {
-                  const val = parseInt(e.currentTarget.value);
-                  if (!isNaN(val)) {
-                    settings.clearCompletedDays = val;
-                    saveSoon();
-                  }
+                  // An empty field leaves the stored value alone; blur restores it.
+                  const val = parseInt(e.currentTarget.value, 10);
+                  if (isNaN(val) || val < 1) return;
+                  settings.clearCompletedDays = Math.min(val, CLEAR_COMPLETED_DAYS_MAX);
+                  saveSoon();
+                }}
+                onblur={(e) => {
+                  e.currentTarget.value = String(settings.clearCompletedDays ?? 7);
                 }}
               />
               <span class="text-xs text-muted-foreground"

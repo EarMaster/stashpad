@@ -128,7 +128,11 @@ describe('editing a stash in the queue', () => {
         );
         await tick();
         await vi.waitFor(() => expect(textarea()).toBeNull());
-        expect(onUpdate).toHaveBeenCalledWith({ content: 'done', removedAttachments: [] });
+        expect(onUpdate).toHaveBeenCalledWith({
+            content: 'done',
+            removedAttachments: [],
+            addedAttachments: [],
+        });
         expect(editDrafts.get('s1')).toBeUndefined();
         await unmount(card);
     });

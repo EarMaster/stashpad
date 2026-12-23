@@ -161,45 +161,18 @@ pub async fn unlock_this_installation(
     e2ee_session::clear_content_key();
 
     let (server, user_id, device_id) = fetch_state(settings_state).await?;
+    if server.epoch == 0 {
+        return Ok(false);
+    }
+    let keypair = e2ee_session::load_or_create_device_keypair()?;
+    if publish_unless_known(settings_state, &server, &device_id, &keypair).await {
+        // Nothing can be waiting for a key the server has only just heard of.
+        return Ok(false);
+    }
     let Some(wrapped) = server.wrapped_key_for_device.as_deref() else {
-        // Nothing to unlock with. If the account is encrypted, say so to the server, so the
-        // machine that *can* read the stashes has something to approve.
-        //
-        // Without this the second installation stayed invisible: it never published its
-        // public key, so it never appeared in anyone's pending list, and "approve it from an
-        // installation that has the key" asked the user to act on a request that was never
-        // sent. The recovery code was the only way in on every machine, every time.
-        //
-        // Only when this installation is absent from the list, so the ordinary case - a
-        // machine already waiting, or already approved - costs no request at all.
-        if server.epoch > 0 && !server.devices.iter().any(|d| d.device_id == device_id) {
-            match register_this_installation(settings_state).await {
-                // The fingerprint is deliberately not logged. It is not secret - it is
-                // a truncated hash over the account id and the *public* key, and the
-                // panel shows it precisely so two screens can be compared. But it is
-                // derived from the keypair this function loads, so CodeQL traces it back
-                // through open_secret/seal_secret to the device secret and reports
-                // cleartext logging of sensitive information (rust/cleartext-logging,
-                // high). Dismissing that on a crypto path to keep a value a log file has
-                // no use for is the wrong trade - the comparison happens in the interface.
-                Ok(_fingerprint) => log::info!(
-                    // concat! rather than a `\` line continuation. The continuation left
-                    // the indentation inside the string here, so the sentence reached the
-                    // log with a run of spaces in the middle of it. concat! has no such
-                    // ambiguity, whatever the cause was.
-                    concat!(
-                        "Published this installation's key - approve it from an ",
-                        "installation that can already read your stashes",
-                    )
-                ),
-                // Not fatal: the recovery code still works, and the next start tries again.
-                Err(e) => log::warn!("Could not publish this installation's key: {}", e),
-            }
-        }
         return Ok(false);
     };
 
-    let keypair = e2ee_session::load_or_create_device_keypair()?;
     e2ee_session::unlock_with_device(
         &keypair,
         wrapped,
@@ -210,12 +183,83 @@ pub async fn unlock_this_installation(
     Ok(true)
 }
 
+/// [`unlock_this_installation`] without waiting for it: it makes a network call, and a slow or
+/// absent connection must not hold anything up.
+///
+/// A failure is logged and left: the panel still offers the recovery code for the cases this
+/// cannot cover, such as an installation that has never been approved.
+pub fn unlock_in_background(settings_state: &Arc<SettingsState>) {
+    let settings_state = settings_state.clone();
+    tauri::async_runtime::spawn(async move {
+        match unlock_this_installation(&settings_state).await {
+            Ok(true) => log::info!("Content key opened from this installation's key"),
+            // At `info`, not `debug`. The app ships `app_lib` at `Info`, so as `debug` this
+            // branch said nothing at all - and it is the branch that fires whenever the panel
+            // goes on to ask for a recovery code. A startup that logs neither this nor an
+            // error is then the only way to tell that the task did not run, which is a
+            // distinction worth being able to make.
+            Ok(false) => log::info!(concat!(
+                "The server holds no key for this installation, so it cannot read encrypted ",
+                "stashes yet - approve it from an installation that can, or use the recovery ",
+                "code. (Expected when the account is not encrypted.)"
+            )),
+            Err(e) => log::warn!("Could not open the content key: {}", e),
+        }
+    });
+}
+
+/// Tell the server this installation's public key, unless it has it already. Returns whether
+/// it had to be told.
+///
+/// Without this a second installation stayed invisible: it never appeared in anyone's pending
+/// list, and "approve it from an installation that has the key" asked the user to act on a
+/// request that was never sent. The same goes for one that had to make itself a new key pair:
+/// whatever the server still holds for the old one cannot be opened here.
+///
+/// The ordinary case - a machine already waiting, or already approved - costs no request.
+async fn publish_unless_known(
+    settings_state: &Arc<SettingsState>,
+    server: &ServerState,
+    device_id: &str,
+    keypair: &e2ee::DeviceKeypair,
+) -> bool {
+    let public_key = keypair.public_b64();
+    if server
+        .devices
+        .iter()
+        .any(|d| d.device_id == device_id && d.public_key == public_key)
+    {
+        return false;
+    }
+    match register_this_installation(settings_state).await {
+        // The fingerprint is deliberately not logged. It is not secret - it is a truncated
+        // hash over the account id and the *public* key, and the panel shows it precisely so
+        // two screens can be compared. But it is derived from the keypair loaded here, so
+        // CodeQL traces it back through open_secret/seal_secret to the device secret and
+        // reports cleartext logging of sensitive information (rust/cleartext-logging, high).
+        // Dismissing that on a crypto path to keep a value a log file has no use for is the
+        // wrong trade - the comparison happens in the interface.
+        Ok(_fingerprint) => log::info!(concat!(
+            "Published this installation's key - approve it from an ",
+            "installation that can already read your stashes",
+        )),
+        // Not fatal: the recovery code still works, and the next start tries again.
+        Err(e) => log::warn!("Could not publish this installation's key: {}", e),
+    }
+    true
+}
+
 #[tauri::command]
 pub async fn e2ee_status(
     settings_state: State<'_, Arc<SettingsState>>,
 ) -> Result<EnrolmentStatus, UiError> {
-    let (server, user_id, device_id) = fetch_state(&settings_state).await?;
+    let (mut server, user_id, device_id) = fetch_state(&settings_state).await?;
     let keypair = e2ee_session::load_or_create_device_keypair()?;
+    if server.epoch > 0
+        && publish_unless_known(&settings_state, &server, &device_id, &keypair).await
+    {
+        server = fetch_state(&settings_state).await?.0;
+    }
 
     // Unlock opportunistically: if the server is holding a wrap for this installation and
     // the session has not opened it yet, do it now rather than waiting for a ceremony.
@@ -379,7 +423,7 @@ pub async fn e2ee_enable(
     .await?;
 
     let fingerprint = e2ee::fingerprint(&user_id, &keypair.public_bytes());
-    e2ee_session::set_content_key(content_key, 1, &user_id);
+    e2ee_session::hold(content_key, 1, &user_id);
 
     Ok(EnableResult {
         recovery_code,
@@ -511,6 +555,9 @@ pub async fn e2ee_recover(
             "This account is not encrypted",
         ));
     }
+    // The key is wrapped to the public key below, which the server has to know for this
+    // installation. It does not when the old key pair was lost.
+    publish_unless_known(&settings_state, &server, &device_id, &keypair).await;
 
     let recovery = crate::sync::e2ee_get(&settings_state, "/e2ee/recovery").await?;
     let salt = recovery["kdfSalt"]

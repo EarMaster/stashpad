@@ -350,14 +350,19 @@ fn build_markdown(
                 format_heading_date(&stash.created_at)
             ));
             // The id, so references between stashes in this archive can be pointed at
-            // the new ids an import gives them. A comment renders as nothing, so the
-            // document still reads cleanly, and older builds import it as invisible text.
-            out.push_str(&format!("{}{} -->\n\n", STASH_ID_MARKER, stash.id));
+            // the new ids an import gives them.
+            out.push_str(&format!("{}\n\n", marker(STASH_ID_MARKER, &stash.id)));
 
-            if !stash.content.trim().is_empty() {
-                out.push_str(stash.content.trim_end());
+            // Set off by one blank line on each side, which the importer takes away again.
+            // Everything in between is the user's text exactly as it is.
+            out.push_str(&stash.content);
+            out.push_str("\n\n");
+            if let Some(enhanced) = &stash.enhanced_content {
+                out.push_str(&format!("{}\n\n", marker(ENHANCED_MARKER, &stash.id)));
+                out.push_str(enhanced);
                 out.push_str("\n\n");
             }
+            out.push_str(&format!("{}\n\n", marker(STASH_END_MARKER, &stash.id)));
 
             let lines: Vec<String> = match archived {
                 Some(archived) => archived
@@ -430,13 +435,23 @@ fn strip_archive_prefix(name: &str) -> String {
     name.to_string()
 }
 
-/// Parse an exported document back into stashes.
-///
-/// Deliberately reproduces the previous parser's behaviour, quirks included: blank lines
-/// inside a stash's content are dropped, and a bare `---` ends the stash. Changing either
-/// would change how already-exported archives import, which is a separate decision.
 /// Opens the line under each stash heading that records the stash's id.
 const STASH_ID_MARKER: &str = "<!-- stash-id: ";
+
+/// Opens the line between a stash's text and the AI's version of it.
+const ENHANCED_MARKER: &str = "<!-- stash-enhanced: ";
+
+/// Opens the line after a stash's text.
+const STASH_END_MARKER: &str = "<!-- stash-end: ";
+
+/// A line that says something to the importer. A comment renders as nothing, so the document
+/// still reads cleanly, and older builds import it as invisible text.
+///
+/// Every one names its stash. A stash can hold the text of an exported document, and only its
+/// own markers may end it.
+fn marker(kind: &str, stash_id: &str) -> String {
+    format!("{}{} -->", kind, stash_id)
+}
 
 /// The id recorded on a marker line, if this is one.
 fn parse_stash_id_marker(line: &str) -> Option<&str> {
@@ -456,20 +471,22 @@ fn remap_references(stashes: &mut [StashItem], new_ids: &HashMap<String, String>
         return;
     }
     for stash in stashes.iter_mut() {
-        if !stash.content.contains("stash:") {
-            continue;
+        for text in std::iter::once(&mut stash.content).chain(&mut stash.enhanced_content) {
+            if !text.contains("stash:") {
+                continue;
+            }
+            for (old, new) in new_ids {
+                *text = text.replace(&format!("(stash:{})", old), &format!("(stash:{})", new));
+            }
         }
-        let mut content = stash.content.clone();
-        for (old, new) in new_ids {
-            content = content.replace(&format!("(stash:{})", old), &format!("(stash:{})", new));
-        }
-        stash.content = content;
     }
 }
 
+/// Parse an exported document back into stashes.
 fn parse_markdown(content: &str, context_id: &str) -> ParsedDocument {
+    let content = content.replace("\r\n", "\n");
     let mut metadata = ArchiveMetadata::default();
-    let mut body = content;
+    let mut body = content.as_str();
 
     if let Some(rest) = content.strip_prefix("---\n") {
         if let Some(end) = rest.find("\n---") {
@@ -481,111 +498,225 @@ fn parse_markdown(content: &str, context_id: &str) -> ParsedDocument {
         }
     }
 
-    let mut stashes: Vec<StashItem> = Vec::new();
-    let mut unreadable_dates = 0u32;
-
-    let mut current: Option<StashItem> = None;
-    let mut content_lines: Vec<String> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut in_attachments = false;
-    let mut section_completed = false;
-    let mut new_ids: HashMap<String, String> = HashMap::new();
-
-    // Close the stash under construction and push it.
-    macro_rules! flush {
-        () => {
-            if let Some(mut stash) = current.take() {
-                stash.content = content_lines.join("\n").trim().to_string();
-                stash.files = std::mem::take(&mut files);
-                stashes.push(stash);
-                content_lines.clear();
-            }
-        };
-    }
-
-    for line in body.lines() {
-        if let Some(section) = parse_section_header(line) {
-            flush!();
-            section_completed = section;
-            in_attachments = false;
-            continue;
-        }
-
-        if let Some(heading) = line.strip_prefix("### ") {
-            flush!();
-
-            let created_at = match parse_heading_date(heading) {
-                Some(instant) => time::to_canonical(&instant),
-                None => {
-                    unreadable_dates += 1;
-                    time::now_iso()
-                }
-            };
-
-            current = Some(StashItem {
-                id: Uuid::new_v4().to_string(),
-                content: String::new(),
-                enhanced_content: None,
-                files: Vec::new(),
-                attachments: Vec::new(),
-                created_at,
-                context_id: context_id.to_string(),
-                completed: section_completed,
-                completed_at: if section_completed {
-                    Some(time::now_iso())
-                } else {
-                    None
-                },
-                updated_at: None,
-                deleted: false,
-            });
-            content_lines.clear();
-            files.clear();
-            in_attachments = false;
-            continue;
-        }
-
-        if current.is_none() {
-            continue;
-        }
-
-        if content_lines.is_empty() {
-            if let (Some(old), Some(stash)) = (parse_stash_id_marker(line), current.as_ref()) {
-                new_ids.insert(old.to_lowercase(), stash.id.clone());
-                continue;
-            }
-        }
-
-        if line.starts_with("**Attachments:**") {
-            in_attachments = true;
-            continue;
-        }
-
-        if line == "---" {
-            in_attachments = false;
-            continue;
-        }
-
-        if in_attachments {
-            if let Some(name) = parse_attachment_line(line) {
-                files.push(name);
-            }
-            continue;
-        }
-
-        if !line.trim().is_empty() {
-            content_lines.push(line.to_string());
-        }
-    }
-
-    flush!();
-    remap_references(&mut stashes, &new_ids);
+    let lines: Vec<&str> = body.lines().collect();
+    let mut reader = StashReader {
+        context_id,
+        unreadable_dates: 0,
+    };
+    let stashes = if lines.iter().any(|l| parse_stash_id_marker(l).is_some()) {
+        reader.read_marked(&lines)
+    } else {
+        reader.read_unmarked(&lines)
+    };
 
     ParsedDocument {
         stashes,
         metadata,
-        unreadable_dates,
+        unreadable_dates: reader.unreadable_dates,
     }
+}
+
+/// Where a stash begins in a document that records ids: its heading, its id, and the line its
+/// text starts on.
+///
+/// The heading alone says nothing, because `### ` is also how people write headings in their
+/// notes. Taking every one for a new stash cut such a note into pieces on import.
+fn marked_heading<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, &'a str, usize)> {
+    let heading = lines[at].strip_prefix("### ")?;
+    let marker = next_text(lines, at + 1)?;
+    Some((heading, parse_stash_id_marker(lines[marker])?, marker + 1))
+}
+
+/// `## Active Stashes (N)` in a document that records ids: only right above a stash.
+fn marked_section(lines: &[&str], at: usize) -> Option<bool> {
+    let completed = parse_section_header(lines[at])?;
+    marked_heading(lines, next_text(lines, at + 1)?)?;
+    Some(completed)
+}
+
+/// The next line that is not blank.
+fn next_text(lines: &[&str], from: usize) -> Option<usize> {
+    (from..lines.len()).find(|&i| !lines[i].trim().is_empty())
+}
+
+/// Text as it was written, without the one blank line around it that sets it off.
+fn text_between(lines: &[&str]) -> String {
+    let lines = match lines {
+        ["", rest @ ..] => rest,
+        all => all,
+    };
+    let lines = match lines {
+        [rest @ .., ""] => rest,
+        all => all,
+    };
+    lines.join("\n")
+}
+
+/// The files an attachment list names, up to the `---` that ends the stash.
+fn listed_files(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .skip_while(|line| !line.starts_with("**Attachments:**"))
+        .take_while(|line| **line != "---")
+        .filter_map(|line| parse_attachment_line(line))
+        .collect()
+}
+
+struct StashReader<'a> {
+    context_id: &'a str,
+    unreadable_dates: u32,
+}
+
+impl StashReader<'_> {
+    fn stash(&mut self, heading: &str, completed: bool) -> StashItem {
+        let created_at = match parse_heading_date(heading) {
+            Some(instant) => time::to_canonical(&instant),
+            None => {
+                self.unreadable_dates += 1;
+                time::now_iso()
+            }
+        };
+        StashItem {
+            id: Uuid::new_v4().to_string(),
+            content: String::new(),
+            enhanced_content: None,
+            files: Vec::new(),
+            attachments: Vec::new(),
+            created_at,
+            context_id: self.context_id.to_string(),
+            completed,
+            completed_at: completed.then(time::now_iso),
+            updated_at: None,
+            deleted: false,
+        }
+    }
+
+    /// Read a document that records the stashes' ids.
+    fn read_marked(&mut self, lines: &[&str]) -> Vec<StashItem> {
+        let mut stashes = Vec::new();
+        let mut new_ids: HashMap<String, String> = HashMap::new();
+        let mut completed = false;
+        let mut at = 0;
+
+        while at < lines.len() {
+            if let Some(section) = marked_section(lines, at) {
+                completed = section;
+            }
+            let Some((heading, id, start)) = marked_heading(lines, at) else {
+                at += 1;
+                continue;
+            };
+            let mut stash = self.stash(heading, completed);
+            new_ids.insert(id.to_lowercase(), stash.id.clone());
+
+            let end_marker = marker(STASH_END_MARKER, id);
+            let end = (start..lines.len()).find(|&i| lines[i] == end_marker);
+            let next = (end.unwrap_or(start)..lines.len())
+                .find(|&i| marked_heading(lines, i).is_some() || marked_section(lines, i).is_some())
+                .unwrap_or(lines.len());
+
+            match end {
+                Some(end) => {
+                    let text = &lines[start..end];
+                    let enhanced_marker = marker(ENHANCED_MARKER, id);
+                    let enhanced = text.iter().position(|line| *line == enhanced_marker);
+                    stash.content = text_between(&text[..enhanced.unwrap_or(text.len())]);
+                    stash.enhanced_content = enhanced.map(|i| text_between(&text[i + 1..]));
+                    stash.files = listed_files(&lines[end + 1..next]);
+                }
+                None => (stash.content, stash.files) = split_unended(&lines[start..next]),
+            }
+            stashes.push(stash);
+            at = next;
+        }
+
+        remap_references(&mut stashes, &new_ids);
+        stashes
+    }
+
+    /// Read a document from before ids were recorded.
+    ///
+    /// Reproduces what the parser of that time did, quirks included: every `### ` starts a
+    /// stash, blank lines are dropped, and a bare `---` ends the text. Nothing in such a
+    /// document tells a heading in a note from one the exporter wrote.
+    fn read_unmarked(&mut self, lines: &[&str]) -> Vec<StashItem> {
+        let mut stashes: Vec<StashItem> = Vec::new();
+        let mut current: Option<StashItem> = None;
+        let mut content_lines: Vec<&str> = Vec::new();
+        let mut in_attachments = false;
+        let mut section_completed = false;
+
+        // Close the stash under construction and push it.
+        macro_rules! flush {
+            () => {
+                if let Some(mut stash) = current.take() {
+                    stash.content = content_lines.join("\n").trim().to_string();
+                    stashes.push(stash);
+                }
+                content_lines.clear();
+            };
+        }
+
+        for line in lines {
+            if let Some(section) = parse_section_header(line) {
+                flush!();
+                section_completed = section;
+                in_attachments = false;
+                continue;
+            }
+            if let Some(heading) = line.strip_prefix("### ") {
+                flush!();
+                current = Some(self.stash(heading, section_completed));
+                in_attachments = false;
+                continue;
+            }
+            let Some(stash) = current.as_mut() else {
+                continue;
+            };
+
+            if line.starts_with("**Attachments:**") {
+                in_attachments = true;
+            } else if *line == "---" {
+                in_attachments = false;
+            } else if in_attachments {
+                stash.files.extend(parse_attachment_line(line));
+            } else if !line.trim().is_empty() {
+                content_lines.push(line);
+            }
+        }
+
+        flush!();
+        stashes
+    }
+}
+
+/// The text and files of a stash from a version that recorded its id but not where its text
+/// ends. The exporter wrote the attachment list and a `---` last, so only the last of each
+/// is taken for its own.
+fn split_unended(lines: &[&str]) -> (String, Vec<String>) {
+    let trimmed = |lines: &[&str]| -> usize {
+        lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .map_or(0, |last| last + 1)
+    };
+    let mut end = trimmed(lines);
+    if end > 0 && lines[end - 1] == "---" {
+        end = trimmed(&lines[..end - 1]);
+    }
+
+    let list = lines[..end]
+        .iter()
+        .rposition(|line| line.starts_with("**Attachments:**"))
+        .filter(|&at| {
+            let mut rest = lines[at + 1..end].iter().peekable();
+            rest.peek().is_some() && rest.all(|line| line.starts_with("- "))
+        });
+    let files = list
+        .map(|at| listed_files(&lines[at..end]))
+        .unwrap_or_default();
+    let text = &lines[..list.unwrap_or(end)];
+    (text.join("\n").trim().to_string(), files)
 }
 
 /// `## Active Stashes (N)` / `## Completed Stashes (N)` → whether it is the completed one.
@@ -726,17 +857,6 @@ pub async fn export_context_archive(
     dest_path: String,
 ) -> Result<ExportSummary, UiError> {
     crate::handover::check(&dest_path)?;
-    write_context_archive(state, context_id, stash_ids, include_attachments, dest_path).await
-}
-
-/// [`export_context_archive`] without the check, for callers that chose the path themselves.
-pub async fn write_context_archive(
-    state: State<'_, Arc<DbState>>,
-    context_id: String,
-    stash_ids: Vec<String>,
-    include_attachments: bool,
-    dest_path: String,
-) -> Result<ExportSummary, UiError> {
     let wanted: HashSet<String> = stash_ids.into_iter().collect();
 
     let (context, project_folder, stashes) = {
@@ -1238,6 +1358,76 @@ mod tests {
         assert_eq!(done.content, "second entry");
         assert!(active.created_at.starts_with("2026-08-18T10:00:00"));
         assert!(done.created_at.starts_with("2026-08-17T09:30:00"));
+    }
+
+    /// Everything the format itself is made of, inside notes: headings, rules, an attachment
+    /// list, and a whole exported document.
+    #[test]
+    fn a_note_that_looks_like_the_format_survives_a_round_trip() {
+        let nested = build_markdown(
+            "Inner",
+            &metadata(),
+            &[stash("inner", "inside", "2026-08-16T10:00:00Z", false)],
+            None,
+            time::now(),
+        );
+        let texts = [
+            "# Plan\n\nfirst\n\n\nsecond\n\n---\n\n### Step\n\n## Active Stashes (3)\n\ndone",
+            "    indented code\n\n```\n---\n\n### no heading\n```\n",
+            "**Attachments:**\n- not a file\n\n---",
+            "",
+            &nested,
+        ];
+        let mut stashes: Vec<StashItem> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                stash(
+                    &format!("id-{i}"),
+                    text,
+                    &format!("2026-08-{}T10:00:00Z", 28 - i),
+                    i == 1,
+                )
+            })
+            .collect();
+        stashes[0].enhanced_content = Some("ACTION: x\n\n---\n\n### y".into());
+
+        let md = build_markdown("Work", &metadata(), &stashes, None, time::now());
+        for md in [md.clone(), md.replace('\n', "\r\n")] {
+            let mut parsed = parse_markdown(&md, "ctx").stashes;
+            parsed.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            let contents: Vec<&str> = parsed.iter().map(|s| s.content.as_str()).collect();
+            assert_eq!(contents, texts);
+            assert_eq!(parsed[0].enhanced_content, stashes[0].enhanced_content);
+            assert_eq!(parsed[1].enhanced_content, None);
+            assert!(parsed[1].completed);
+            assert!(parsed.iter().all(|s| s.files.is_empty()));
+        }
+    }
+
+    /// Written since ids are recorded, but before the end of a text was.
+    #[test]
+    fn an_archive_without_end_markers_keeps_its_text() {
+        let md = "# Work\n\nTotal stashes: 2\n\n---\n\n## Active Stashes (2)\n\n\
+                  ### 2026-08-18 10:00:00\n\n<!-- stash-id: a -->\n\nfirst\n\n---\n\n### Step\n\n\
+                  last\n\n**Attachments:**\n- [x.png](attachments/x.png)\n\n---\n\n\
+                  ### 2026-08-17 10:00:00\n\n<!-- stash-id: b -->\n\nsecond\n\n---\n\n";
+        let parsed = parse_markdown(md, "ctx").stashes;
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].content, "first\n\n---\n\n### Step\n\nlast");
+        assert_eq!(parsed[0].files, ["attachments/x.png"]);
+        assert_eq!(parsed[1].content, "second");
+    }
+
+    #[test]
+    fn an_archive_without_ids_is_read_as_before() {
+        let md = "# Work\n\n---\n\n## Completed Stashes (1)\n\n### 2026-08-18 10:00:00\n\n\
+                  first\n\nsecond\n\n**Attachments:**\n- a.txt\n\n---\n\n";
+        let parsed = parse_markdown(md, "ctx").stashes;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].content, "first\nsecond");
+        assert_eq!(parsed[0].files, ["a.txt"]);
+        assert!(parsed[0].completed);
     }
 
     #[test]
