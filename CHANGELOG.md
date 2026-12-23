@@ -17,6 +17,9 @@ popover, not for the person who wrote the commit.
   the system's own, on the left inside the header, and replace the two that Stashpad drew on the
   right. The window gets the rounded corners that go with them and can fill the screen. On Windows
   and Linux everything stays where it was
+- **Text is drawn in your system's own font.** Latin text came out in the font meant for Chinese,
+  such as Microsoft YaHei on Windows, because it was named first. It is now Segoe UI on Windows, San
+  Francisco on a Mac and whatever your desktop is set to on Linux. Chinese text looks as before
 - **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
   decided in the part of the app that draws the interface, so a window that hung or was reloaded
   took syncing down with it. It now runs in the background part, and so do downloading attachments,
