@@ -59,6 +59,7 @@
   import { getFileRefResolver } from "$lib/stores/context-folders.svelte";
   import FilePreviewTooltip from "./FilePreviewTooltip.svelte";
   import FilePreviewModal from "./FilePreviewModal.svelte";
+  import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
   import { getRelativeTime } from "$lib/utils/date";
   import {
@@ -387,20 +388,43 @@
     if (files.length > 0) await adapter.startDrag("", files);
   }
 
-  /** Fails if it could not be saved, and the editor then stays open with what is in it. */
+  /** The text another device or an assistant saved while this stash was being edited. */
+  let conflictText = $state("");
+  let conflictOpen = $state(false);
+  let answerConflict: ((overwrite: boolean) => void) | undefined;
+
+  function askAboutConflict(): Promise<boolean> {
+    conflictText = item.content;
+    conflictOpen = true;
+    return new Promise((resolve) => (answerConflict = resolve));
+  }
+
+  /**
+   * Whether the edit is over. If it could not be saved this fails, and the editor then
+   * stays open with what is in it, as it does when the user wants to go on editing.
+   */
   async function saveEdit(
     content: string,
     removedAttachments: string[],
     addedAttachments: Attachment[],
-  ) {
+  ): Promise<boolean> {
+    const original = editDrafts.get(item.id)?.original ?? item.content;
+    const change: StashChange = { removedAttachments, addedAttachments };
+    // Only a text that was changed here. One that was changed elsewhere meanwhile would
+    // otherwise be put back to how it was when the edit began.
+    if (content.trim() !== original.trim() && content.trim() !== item.content.trim()) {
+      if (item.content !== original && !(await askAboutConflict())) return false;
+      change.content = content;
+    }
     if (
-      content.trim() !== item.content ||
+      change.content !== undefined ||
       removedAttachments.length > 0 ||
       addedAttachments.length > 0
     ) {
-      await onUpdate({ content, removedAttachments, addedAttachments });
+      await onUpdate(change);
     }
     editDrafts.end(item.id);
+    return true;
   }
 
   function cancelEdit() {
@@ -1039,3 +1063,21 @@
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />
+
+<!-- The stash was changed elsewhere while it was being edited here -->
+<ConfirmationDialog
+  bind:open={conflictOpen}
+  title={$_("stashCard.conflict.title")}
+  description={$_("stashCard.conflict.description")}
+  confirmText={$_("stashCard.conflict.overwrite")}
+  cancelText={$_("stashCard.conflict.keepEditing")}
+  variant="destructive"
+  onConfirm={() => {
+    answerConflict?.(true);
+    conflictOpen = false;
+  }}
+  onCancel={() => answerConflict?.(false)}
+>
+  <pre
+    class="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-border bg-muted/50 p-2 text-xs font-mono select-text">{conflictText}</pre>
+</ConfirmationDialog>

@@ -32,6 +32,7 @@ mod contexts;
 mod copy;
 pub mod db;
 mod downloads;
+mod drafts;
 mod e2ee;
 mod e2ee_enrol;
 mod e2ee_session;
@@ -42,6 +43,7 @@ mod keychain;
 mod localkey;
 mod logging;
 mod models;
+mod navigation_guard;
 mod project_digest;
 mod project_folders;
 mod settings;
@@ -375,6 +377,17 @@ pub fn run() {
                         let check_updates_item = MenuItemBuilder::new(check_updates_label)
                             .id("check_for_updates")
                             .build(app)?;
+                        // Not the predefined item: that one ends the process on the spot,
+                        // without asking about text that has not been saved.
+                        let quit_label = match locale.as_deref() {
+                            Some("de") => "Stashpad beenden",
+                            Some("zh") => "退出 Stashpad",
+                            _ => "Quit Stashpad",
+                        };
+                        let quit_item = MenuItemBuilder::new(quit_label)
+                            .id("quit")
+                            .accelerator("Cmd+Q")
+                            .build(app)?;
                         let app_submenu = SubmenuBuilder::new(app, "stashpad")
                             .about(None)
                             .item(&check_updates_item)
@@ -385,7 +398,7 @@ pub fn run() {
                             .hide_others()
                             .show_all()
                             .separator()
-                            .quit()
+                            .item(&quit_item)
                             .build()?;
                         let edit_submenu = SubmenuBuilder::new(app, "Edit")
                             .undo()
@@ -417,12 +430,19 @@ pub fn run() {
                     }
                 }
 
-                // Emit Tauri event when "Check for Updates…" menu item is clicked
-                app.on_menu_event(|app, event| {
-                    if event.id().0 == "check_for_updates" {
+                // The two menu items of our own
+                app.on_menu_event(|app, event| match event.id().0.as_str() {
+                    "check_for_updates" => {
                         use tauri::Emitter;
                         let _ = app.emit("menu:check-for-updates", ());
                     }
+                    // Closing the only window ends the app, and the window asks first.
+                    "quit" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.close();
+                        }
+                    }
+                    _ => {}
                 });
 
                 apply_window_effects_to_window(&window, visual_effects_enabled, theme.as_deref());
@@ -453,6 +473,7 @@ pub fn run() {
         .manage(settings_state);
 
     builder
+        .plugin(navigation_guard::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(
@@ -517,6 +538,8 @@ pub fn run() {
             transfer::commit_import,
             transfer::discard_import,
             stashes::load_stashes,
+            drafts::load_drafts,
+            drafts::save_drafts,
             stashes::delete_stash,
             stashes::complete_open_stashes,
             stashes::delete_completed_stashes,

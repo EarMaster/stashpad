@@ -487,10 +487,11 @@
     "noActiveStashesFound": "No active stashes found matching filters.",
     "restoreOrder": "Restore manual order",
     "completeAll": "Complete all",
-    "completeAllConfirm": "Are you sure you want to complete all active stashes in this context?",
+    "completeAllConfirm": "Complete {count, plural, one {the open stash} other {all # open stashes}} in “{name}”?",
     "sortOldest": "Date: Oldest first",
     "sortNewest": "Date: Newest first",
     "stashAdded": "Stash added",
+    "clearCompletedConfirm": "Delete {count, plural, one {the completed stash} other {all # completed stashes}} in “{name}”?",
     "filterStashes": "Filter stashes",
     "search": {
       "open": "Search ({shortcut})",
@@ -551,7 +552,13 @@
     "removeEnhanced": "Remove enhanced version",
     "contentEdited": "Original content was edited. Regenerate enhanced version?",
     "regenerate": "Regenerate",
-    "keepEnhanced": "Keep current"
+    "keepEnhanced": "Keep current",
+    "conflict": {
+      "title": "Changed in the meantime",
+      "description": "While you were editing it, this stash was changed elsewhere: on another device or by an assistant. If you save, your text replaces this one. To keep it, go back and cancel your edit.",
+      "overwrite": "Replace it",
+      "keepEditing": "Keep editing"
+    }
   },
   "stashRef": {
     "stateOpen": "Open",
@@ -570,6 +577,7 @@
     "saving": "Saving…",
     "dropFiles": "Drop attachment(s) to stash",
     "dragFilesHere": "or drag attachments here…",
+    "addingFiles": "Adding {count, plural, one {# attachment} other {# attachments}}…",
     "addFile": "Add attachments",
     "selectFilesTitle": "Select files to attach",
     "removeFile": "Remove file",
@@ -684,6 +692,9 @@
       "changes_refused": "The server did not accept some of your changes, so they are only on this device.",
       "attachment_removed": "This attachment was removed on another device.",
       "storage_full": "Your cloud storage is full. Remove attachments or upgrade to add more."
+    },
+    "ai": {
+      "cut_off": "The AI provider stopped before the text was finished, because it became too long. Nothing was changed."
     }
   },
   "fileRef": {

@@ -50,14 +50,21 @@ export function withoutCode(content: string): string {
 
 /** The tags and colors in a piece of text that is known to hold no code. */
 export function findInText(text: string): Tag[] {
-    const found: Tag[] = [];
+    return [...tagsIn(text)];
+}
+
+/** The first of them, without looking any further. */
+export function firstInText(text: string): Tag | undefined {
+    return tagsIn(text).next().value ?? undefined;
+}
+
+function* tagsIn(text: string): Generator<Tag, void> {
     for (const match of text.matchAll(PATTERN)) {
         const start = match.index + match[1].length;
         // The target of `[top](#top)`.
-        if (text.slice(0, start).endsWith("](")) continue;
-        found.push({ text: match[2], start, isColor: isHexColor(match[2]) });
+        if (text.endsWith("](", start)) continue;
+        yield { text: match[2], start, isColor: isHexColor(match[2]) };
     }
-    return found;
 }
 
 /** Every tag and color of a stash, each once, sorted. */

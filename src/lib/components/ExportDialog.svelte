@@ -4,6 +4,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { _, locale } from "$lib/i18n";
     import { compareTimestamps, localTimeZone, now } from "$lib/utils/time";
     import { portal } from "$lib/actions/portal";
@@ -255,7 +256,7 @@
     }
 
     function handleKeydown(event: KeyboardEvent) {
-        if (open && event.key === "Escape") {
+        if (open && event.key === "Escape" && !isComposing(event)) {
             event.preventDefault();
             handleClose();
         }

@@ -65,14 +65,26 @@ export class EditDrafts {
         }
     }
 
+    /** The edits that have changed something, as plain data for keeping them. */
+    changed(): Record<string, EditDraft> {
+        return Object.fromEntries(
+            Object.entries($state.snapshot(this.drafts)).filter(
+                ([, draft]) =>
+                    draft.content !== draft.original ||
+                    draft.added.length > 0 ||
+                    draft.removed.length > 0,
+            ),
+        );
+    }
+
     /** Whether closing the app now would lose something. */
     hasChanges(): boolean {
-        return Object.values(this.drafts).some(
-            (draft) =>
-                draft.content !== draft.original ||
-                draft.added.length > 0 ||
-                draft.removed.length > 0,
-        );
+        return Object.keys(this.changed()).length > 0;
+    }
+
+    /** Take up the edits that were open when the app ended. */
+    restore(edits: Record<string, EditDraft>): void {
+        this.drafts = { ...edits };
     }
 
     /** End every edit. Returns the files added in them, for the caller to delete. */

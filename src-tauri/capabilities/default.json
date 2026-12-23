@@ -16,7 +16,8 @@
     "core:window:allow-close",
     "core:window:allow-destroy",
     "updater:allow-check",
-    "updater:allow-download-and-install",
+    "updater:allow-download",
+    "updater:allow-install",
     "process:allow-restart"
   ]
 }

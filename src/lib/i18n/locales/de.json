@@ -513,8 +513,9 @@
     "sortNewest": "Sortieren: Neueste zuerst",
     "restoreOrder": "Manuelle Sortierung wiederherstellen",
     "completeAll": "Alle erledigen",
-    "completeAllConfirm": "Alle aktiven Stashes als erledigt markieren?",
-    "stashAdded": "Stash hinzugefügt"
+    "completeAllConfirm": "{count, plural, one {Den offenen Stash} other {Alle # offenen Stashes}} in „{name}“ als erledigt markieren?",
+    "stashAdded": "Stash hinzugefügt",
+    "clearCompletedConfirm": "{count, plural, one {Den erledigten Stash} other {Alle # erledigten Stashes}} in „{name}“ löschen?"
   },
   "stashCard": {
     "saveFailed": "Die Änderung konnte nicht gespeichert werden",
@@ -551,7 +552,13 @@
     "removeEnhanced": "Verbesserte Version entfernen",
     "contentEdited": "Originalinhalt wurde bearbeitet. Verbesserte Version neu generieren?",
     "regenerate": "Neu generieren",
-    "keepEnhanced": "Beibehalten"
+    "keepEnhanced": "Beibehalten",
+    "conflict": {
+      "title": "Inzwischen geändert",
+      "description": "Während du ihn bearbeitet hast, wurde dieser Stash woanders geändert: auf einem anderen Gerät oder von einem Assistenten. Wenn du speicherst, ersetzt dein Text diesen hier. Willst du ihn behalten, geh zurück und brich die Bearbeitung ab.",
+      "overwrite": "Ersetzen",
+      "keepEditing": "Weiter bearbeiten"
+    }
   },
   "stashRef": {
     "stateOpen": "Offen",
@@ -570,6 +577,7 @@
     "saving": "Speichere…",
     "dropFiles": "Anhänge hier ablegen",
     "dragFilesHere": "oder hierher ziehen…",
+    "addingFiles": "{count, plural, one {# Anhang wird} other {# Anhänge werden}} hinzugefügt…",
     "addFile": "Anhänge hinzufügen",
     "selectFilesTitle": "Dateien zum Anhängen auswählen",
     "removeFile": "Datei entfernen",
@@ -684,6 +692,9 @@
       "changes_refused": "Der Server hat einige deiner Änderungen nicht angenommen, sie sind nur auf diesem Gerät.",
       "attachment_removed": "Dieser Anhang wurde auf einem anderen Gerät entfernt.",
       "storage_full": "Dein Cloud-Speicher ist voll. Entferne Anhänge oder erweitere dein Abo, um mehr hinzuzufügen."
+    },
+    "ai": {
+      "cut_off": "Der KI-Anbieter hat aufgehört, bevor der Text fertig war, weil er zu lang wurde. Es wurde nichts geändert."
     }
   },
   "fileRef": {

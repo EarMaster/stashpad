@@ -51,6 +51,41 @@ popover, not for the person who wrote the commit.
   Linux system you stayed signed out until the next start, and a change in the settings before you
   entered it deleted the cloud sign-in and the AI key. If you have forgotten the passphrase you can
   now start over, or go on without it for the time being
+- **What you are writing survives an update, a crash and Cmd+Q.** The text in the editor was only in
+  the window, so installing an update threw it away without asking, and so did quitting with the
+  keyboard on a Mac. Stashpad now keeps it on your device while you type, with its attachments and
+  with the stashes you are editing, and it is there again at the next start. If you close the window
+  yourself you are still asked, and what you discard is gone
+- **A stash waits for its attachments.** If you saved while a large file or a picture was still being
+  added, the stash went without it. The file turned up in the next one, which then could not be saved.
+  The editor now shows what is still being added, and saving waits for it. If a file cannot be added
+  you see that before anything is saved. Text you type while a stash is being saved stays in the
+  editor for the next one
+- **An edit no longer overwrites what changed elsewhere.** If another device or an assistant changed a
+  stash while you were editing it, saving replaced their text without a word. Stashpad now shows you
+  the other text and asks
+- **“Clear completed” and “Complete all” act on what they name.** With automatic context detection the
+  context could change while the question was open, and the answer then went to the new one. The
+  question now names the context and says how many stashes it is about. With a filter or a search
+  active both are hidden, because they always meant the whole context
+- **Text in angle brackets is no longer missing on the card.** Something like `<instructions>` was not
+  shown, though it was there when you copied the stash, and after a `<title>` or `<script>` the whole
+  rest was gone. You now see it as you typed it
+- **Typing Chinese, Japanese and Korean no longer sets off shortcuts.** The Enter that takes a
+  suggestion of the input method also saved, picked a tag or jumped to the next search result, and
+  Escape closed the editor
+- **AI results are complete, and newer OpenAI models work.** A long stash came back cut off and
+  replaced the text on the card. The limit now grows with the text, and if the provider still stops
+  early you get a message instead of half a text. OpenAI's newer models refused every request because
+  of settings they no longer accept
+- **A single stash can no longer freeze the window.** Rendering a large log with many asterisks took
+  minutes, and again at every start. Such a text is now shown as it is
+- **Contexts changed on another device show up without a restart.** New ones were missing from the
+  list, and if the one in use had been deleted nothing could be saved in it any more. Stashpad now
+  changes to the default context
+- **A `stashpad://` link opens its stash once.** After the settings had been open it jumped to the
+  stash of the last link again, and a link that came in while they were open was lost
+- Videos play in the preview on Windows again
 - **An installation whose key has been lost can be let back in.** When the key could no longer be
   opened, neither an approval from another device nor the recovery code helped. It now gets a new one
   and asks to be approved again
@@ -156,6 +191,10 @@ popover, not for the person who wrote the commit.
   could have given it one of their own and read what you wrote from then on. It now remembers the key
   and refuses any other. Only the first time, when you approve a new installation, does it still have
   to believe the server
+- **A link in a stash can no longer take the place of the app.** A click on one that was written in an
+  unusual way, such as `HTTPS://` in capitals, opened the page in Stashpad's own window, with nothing
+  to tell the two apart. The window now refuses to show anything but Stashpad, and text in a stash
+  can no longer bring a layout of its own that covers the app
 - **Nothing is sent unencrypted from a device that is still waiting for approval.** On an encrypted
   account, an installation without the key could send its stashes in plain text. It now waits for the
   key, and remembers that the account is encrypted even if the server claims otherwise

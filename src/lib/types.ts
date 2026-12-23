@@ -13,6 +13,7 @@
 
 import type { LogLevel } from './utils/log';
 import type { SyncStatusUpdate } from './services/cloud-sync';
+import type { Drafts } from './stores/draft-keeper';
 
 export interface Attachment {
     id: string;
@@ -200,6 +201,10 @@ export interface IStorageService {
     /** Add a dropped or picked file to a stash in the queue. */
     attachFile(stashId: string, path: string): Promise<Attachment>;
     loadStashes(): Promise<StashItem[]>;
+    /** What was in the editors when the app ended, without the files that are gone since. */
+    loadDrafts(): Promise<Drafts>;
+    /** Keep what is in the editors on this device, in place of what was kept before. */
+    saveDrafts(drafts: Drafts): Promise<void>;
     /**
      * Save an asset file to the cache directory.
      * Files are stored in a hierarchical structure: cache/<contextId>/<stashId>/<filename>

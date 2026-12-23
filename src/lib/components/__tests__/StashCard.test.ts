@@ -119,6 +119,53 @@ describe('editing a stash in the queue', () => {
         await unmount(card);
     });
 
+    const save = () =>
+        textarea()!.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }),
+        );
+    const button = (label: string) =>
+        [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === label);
+
+    it('asks before it replaces a text that was changed elsewhere', async () => {
+        const first = show();
+        startEdit();
+        type('mine');
+        await unmount(first);
+        const card = show({ ...item, content: 'theirs' });
+
+        save();
+        await vi.waitFor(() => expect(button('stashCard.conflict.keepEditing')).toBeDefined());
+        expect(document.body.textContent).toContain('theirs');
+        button('stashCard.conflict.keepEditing')!.click();
+        await vi.waitFor(() => expect(button('common.save')).toBeDefined());
+        expect(onUpdate).not.toHaveBeenCalled();
+        expect(textarea()!.value).toBe('mine');
+
+        save();
+        await vi.waitFor(() => expect(button('stashCard.conflict.overwrite')).toBeDefined());
+        button('stashCard.conflict.overwrite')!.click();
+        await vi.waitFor(() => expect(textarea()).toBeNull());
+        expect(onUpdate).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ content: 'mine' }),
+        );
+        await unmount(card);
+    });
+
+    it('does not put back the old text when only a file was changed', async () => {
+        const first = show();
+        startEdit();
+        editDrafts.get('s1')!.removed = ['f'];
+        await unmount(first);
+        const card = show({ ...item, content: 'theirs' });
+        save();
+        await vi.waitFor(() => expect(textarea()).toBeNull());
+        expect(onUpdate).toHaveBeenCalledExactlyOnceWith({
+            removedAttachments: ['f'],
+            addedAttachments: [],
+        });
+        await unmount(card);
+    });
+
     it('is over once it is saved', async () => {
         const card = show();
         startEdit();

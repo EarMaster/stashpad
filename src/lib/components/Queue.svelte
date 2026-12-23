@@ -81,7 +81,7 @@
    } from "$lib/utils/stash-search";
    import { showError } from "$lib/utils/show-error";
    import { log } from "$lib/utils/log";
-   import { onStashLink } from "$lib/utils/deep-link";
+   import { isComposing } from "$lib/utils/keyboard";
 
    let {
       transferMode,
@@ -96,6 +96,7 @@
       onSwitchContext,
       aiConfig,
       autoDetectedWindowTitle,
+      linkedStashId = $bindable(null),
    } = $props<{
       transferMode: string;
       refreshTrigger: number;
@@ -112,6 +113,12 @@
       aiConfig?: AIConfig;
       /** Window title from auto-detection (only set when auto-detection matched) */
       autoDetectedWindowTitle?: string;
+      /**
+       * A stash that a `stashpad://stash/<id>` link points at (see `deep-link.ts`). Held
+       * until the stash is in the list, because a link that launched the app arrives before
+       * the first load finishes, and cleared then.
+       */
+      linkedStashId?: string | null;
    }>();
 
    // Derive the current context object for passing to StashCard
@@ -477,6 +484,7 @@
    }
 
    function handleSearchKeydown(e: KeyboardEvent) {
+      if (isComposing(e)) return;
       if (e.key === "Escape") {
          e.preventDefault();
          closeSearch();
@@ -644,7 +652,8 @@
       resolveRef(id, stashes, currentContextId);
 
    const contextName = (id: string): string =>
-      contexts.find((c) => c.id === id)?.name ?? id;
+      contexts.find((c) => c.id === id)?.name ??
+      (id === "default" ? $_("common.default") : id);
 
    $effect(() => {
       refCandidates = [...activeStashes, ...completedStashes].filter(
@@ -672,12 +681,6 @@
       }
       revealStash(ref.stash.id);
    }
-
-   /**
-    * A `stashpad://stash/<id>` link (see `deep-link.ts`). Held until the stash is in the
-    * list, because a link that launched the app arrives before the first load finishes.
-    */
-   let linkedStashId = $state<string | null>(null);
 
    $effect(() => {
       const id = linkedStashId;
@@ -762,10 +765,25 @@
       showMenu = false;
    }
 
+   /**
+    * What the dialog for completing or deleting many stashes is about.
+    *
+    * Kept from the moment it opens. The context in use can change while it is on screen,
+    * because it follows the window in front, and the answer was for the one it named.
+    */
+   let bulk = $state({ contextId: "default", count: 0, referenced: false });
+
+   function askAboutAll(affected: StashItem[]) {
+      bulk = {
+         contextId: currentContextId || "default",
+         count: affected.length,
+         referenced: affected.some((s) => referrerCount(s.id) > 0),
+      };
+   }
+
    async function completeAllActive() {
-      await change(adapter.completeOpenStashes(currentContextId || "default"));
       showCompleteAllConfirm = false;
-      showMenu = false;
+      await change(adapter.completeOpenStashes(bulk.contextId));
    }
 
    function inContext(stash: StashItem): boolean {
@@ -993,7 +1011,8 @@
    }
 
    async function clearCompleted() {
-      await change(adapter.deleteCompletedStashes(currentContextId));
+      showClearCompletedConfirm = false;
+      await change(adapter.deleteCompletedStashes(bulk.contextId));
    }
 
    function handleDndConsider(e: CustomEvent) {
@@ -1048,22 +1067,12 @@
 
    // Tauri drag-drop event listeners for StashCard targeting
    let unlistenDrop: UnlistenFn | null = null;
-   let unlistenStashLink: (() => void) | null = null;
    let unlistenEnter: UnlistenFn | null = null;
    let unlistenOver: UnlistenFn | null = null;
    let unlistenLeave: UnlistenFn | null = null;
 
    onMount(async () => {
       window.addEventListener("keydown", handleSearchShortcut);
-
-      try {
-         unlistenStashLink = await onStashLink((id) => {
-            log.info(`[Queue] Opening stash ${id} from a link`);
-            linkedStashId = id;
-         });
-      } catch (err) {
-         log.error("[Queue] Could not listen for stash links:", err);
-      }
 
       // Listen for Tauri's native drag events to coordinate StashCard drop zones
       unlistenEnter = await listen<{ position: { x: number; y: number } }>(
@@ -1379,17 +1388,22 @@
                               </button>
                            {/if}
 
-                           <div class="h-px bg-border my-1"></div>
-                           <button
-                              class="flex items-center gap-2 px-3 py-2 text-xs hover:bg-muted text-left w-full transition-colors"
-                              onclick={() => {
-                                 showMenu = false;
-                                 showCompleteAllConfirm = true;
-                              }}
-                           >
-                              <CheckCheck size={14} />
-                              {$_("queue.completeAll")}
-                           </button>
+                           <!-- It is for the whole context, which is not what is on screen
+                                while a filter or a search hides some of it. -->
+                           {#if !isFiltering && activeStashes.length > 0}
+                              <div class="h-px bg-border my-1"></div>
+                              <button
+                                 class="flex items-center gap-2 px-3 py-2 text-xs hover:bg-muted text-left w-full transition-colors"
+                                 onclick={() => {
+                                    showMenu = false;
+                                    askAboutAll(activeStashes);
+                                    showCompleteAllConfirm = true;
+                                 }}
+                              >
+                                 <CheckCheck size={14} />
+                                 {$_("queue.completeAll")}
+                              </button>
+                           {/if}
                         </div>
                      {/if}
                   </div>
@@ -1607,15 +1621,20 @@
                         {$_("queue.backToTop")}
                      </button>
                   {/if}
-                  <button
-                     class="text-[9px] flex items-center gap-1 text-red-500/70 dark:text-red-400/70 hover:text-red-600 dark:hover:text-red-500 transition-colors bg-red-500/5 dark:bg-red-400/5 px-1.5 py-0.5 rounded border border-red-500/10 dark:border-red-400/10 pointer-events-auto"
-                     onclick={() => (showClearCompletedConfirm = true)}
-                     title={$_("queue.deleteAllCompleted")}
-                     use:tooltip
-                  >
-                     <Trash2 size={10} />
-                     {$_("queue.clearCompleted")}
-                  </button>
+                  {#if !isFiltering}
+                     <button
+                        class="text-[9px] flex items-center gap-1 text-red-500/70 dark:text-red-400/70 hover:text-red-600 dark:hover:text-red-500 transition-colors bg-red-500/5 dark:bg-red-400/5 px-1.5 py-0.5 rounded border border-red-500/10 dark:border-red-400/10 pointer-events-auto"
+                        onclick={() => {
+                           askAboutAll(completedStashes);
+                           showClearCompletedConfirm = true;
+                        }}
+                        title={$_("queue.deleteAllCompleted")}
+                        use:tooltip
+                     >
+                        <Trash2 size={10} />
+                        {$_("queue.clearCompleted")}
+                     </button>
+                  {/if}
                </div>
             </div>
 
@@ -1692,21 +1711,23 @@
       <ConfirmationDialog
          bind:open={showClearCompletedConfirm}
          title={$_("queue.clearCompleted")}
-         description={completedStashes.some((s) => referrerCount(s.id) > 0)
-            ? `${$_("queue.deleteAllCompleted")} ${$_("stashRef.clearReferenced")}`
-            : $_("queue.deleteAllCompleted")}
+         description={[
+            $_("queue.clearCompletedConfirm", {
+               values: { count: bulk.count, name: contextName(bulk.contextId) },
+            }),
+            ...(bulk.referenced ? [$_("stashRef.clearReferenced")] : []),
+         ].join(" ")}
          confirmText={$_("common.delete")}
          variant="destructive"
-         onConfirm={() => {
-            clearCompleted();
-            showClearCompletedConfirm = false; // handled by dialog close but good to be explicit
-         }}
+         onConfirm={clearCompleted}
       />
 
       <ConfirmationDialog
          bind:open={showCompleteAllConfirm}
          title={$_("queue.completeAll")}
-         description={$_("queue.completeAllConfirm")}
+         description={$_("queue.completeAllConfirm", {
+            values: { count: bulk.count, name: contextName(bulk.contextId) },
+         })}
          confirmText={$_("queue.completeAll")}
          variant="default"
          onConfirm={completeAllActive}

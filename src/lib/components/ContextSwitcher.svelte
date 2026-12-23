@@ -14,6 +14,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import type { Context } from "$lib/types";
     import { toEpochMs } from "$lib/utils/time";
     import { _, date as formatDate } from "$lib/i18n";
@@ -168,7 +169,7 @@
     onclick={(e) => {
         if (e.target === e.currentTarget) onClose();
     }}
-    onkeydown={(e) => e.key === "Escape" && onClose()}
+    onkeydown={(e) => e.key === "Escape" && !isComposing(e) && onClose()}
 >
     <div
         class="bg-card border border-border rounded-lg shadow-xl w-[350px] overflow-hidden flex flex-col"

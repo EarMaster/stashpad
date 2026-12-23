@@ -16,7 +16,8 @@ import hljs from "highlight.js";
 import DOMPurify from "dompurify";
 import type { RefState } from "./stash-refs";
 import { readFileRef, type FileRefResolver } from "./file-refs";
-import { findInText, isHexColor, tagAtStart } from "./tags";
+import { findInText, firstInText, isHexColor, tagAtStart } from "./tags";
+import { log } from "./log";
 
 /**
  * How a `stash:` link should look, supplied by the component rendering it.
@@ -40,13 +41,55 @@ let activeFileResolver: FileRefResolver | null = null;
 
 const STASH_HREF = /^stash:([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
     return text
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
 }
+
+const ALLOWED_TAGS = [
+    // Markdown block elements
+    'p', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'blockquote', 'pre', 'code', 'hr',
+    // Lists
+    'ul', 'ol', 'li',
+    // Inline formatting
+    'strong', 'em', 'del', 's', 'sub', 'sup', 'mark',
+    // Links & images
+    'a', 'img',
+    // Tables
+    'table', 'thead', 'tbody', 'tr', 'th', 'td',
+    // Custom extension elements (tags, mentions, commands)
+    'span',
+    // Definition lists
+    'dl', 'dt', 'dd',
+    // Details/summary
+    'details', 'summary',
+];
+const allowedTags = new Set(ALLOWED_TAGS);
+
+/** A whole comment, a whole tag with its name, or a lone `<`. */
+const HTML_PIECE = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:"[^"]*"|'[^']*'|[^"'<>])*>|</g;
+
+/**
+ * Turn every tag this app does not render into the text it was typed as.
+ *
+ * The sanitizer would take it out without a trace, and prompts are full of tags of their
+ * own: `<instructions>` was missing on the card and was there when the stash was copied.
+ * One that never closes, such as `<title>` or `<script>`, took everything after it along.
+ */
+function escapeOtherTags(html: string): string {
+    return html.replace(HTML_PIECE, (piece, name?: string) =>
+        piece.startsWith('<!--') || (name && allowedTags.has(name.toLowerCase()))
+            ? piece
+            : escapeHtml(piece),
+    );
+}
+
+/** Whether marked would start an HTML block here with a tag that is only text to us. */
+const OTHER_TAG_AT_START = /^ {0,3}<\/?([a-zA-Z][a-zA-Z0-9-]*)/;
 
 // Initialize marked with syntax highlighting
 // Using a singleton ensures we don't accidentally stack extensions if we used marked.use() repeatedly in components
@@ -59,7 +102,19 @@ const markedInstance = new Marked(
         }
     }),
     {
+        tokenizer: {
+            // Leaves a line that starts with such a tag to the other rules, so what is
+            // between `<instructions>` and its end is still rendered as Markdown. Within an
+            // HTML block it would all be plain text without its line breaks.
+            html(src) {
+                const name = OTHER_TAG_AT_START.exec(src)?.[1];
+                return name && !allowedTags.has(name.toLowerCase()) ? undefined : false;
+            },
+        },
         renderer: {
+            html(token) {
+                return escapeOtherTags(token.text);
+            },
             // A `stash:` link becomes a reference chip. It is emitted as a span with the
             // id in `title`, because DOMPurify drops the scheme from `href` and every
             // data attribute; `injectRefs` turns it into the interactive chip after
@@ -143,46 +198,22 @@ const markedInstance = new Marked(
                     }
                 },
                 renderer(token) {
-                    return `<span class="ai-command">${token.text}</span>`;
+                    return `<span class="ai-command">${escapeHtml(token.text)}</span>`;
                 }
             },
-            {
-                name: 'color',
-                level: 'inline',
-                start(src) {
-                    return findInText(src).find((t) => t.isColor)?.start;
-                },
-                tokenizer(src, tokens) {
-                    const match = tagAtStart(src);
-                    if (match && isHexColor(match)) {
-                        return {
-                            type: 'color',
-                            raw: match,
-                            text: match
-                        };
-                    }
-                },
-                renderer(token) {
-                    // Similar to tags, we emit raw text and replace after DOMPurify
-                    return token.raw;
-                }
-            },
+            // Tags and colors in one: with a rule each, the one that finds nothing would search
+            // the whole rest of the paragraph again at every hit of the other.
             {
                 name: 'tag',
                 level: 'inline',
                 start(src) {
-                    return findInText(src).find((t) => !t.isColor)?.start;
+                    return firstInText(src)?.start;
                 },
-                tokenizer(src, tokens) {
+                tokenizer(src) {
                     const match = tagAtStart(src);
-                    if (match && !isHexColor(match)) {
-                        return {
-                            type: 'tag',
-                            raw: match,
-                            text: match
-                        };
-                    }
+                    if (match) return { type: 'tag', raw: match, text: match };
                 },
+                // As it was typed; `injectBadges` makes the badge after sanitizing.
                 renderer(token) {
                     return token.raw;
                 }
@@ -214,36 +245,34 @@ export function getTagHue(text: string): number {
 
 
 /**
+ * The classes our own renderers and highlight.js write. Text in a stash can come from a
+ * website or a model, and with any other class - or a `style` - it could lay itself over the
+ * window and pass for a part of the app.
+ */
+const OWN_CLASS = /^(?:hljs(?:-[\w-]+)?|language-[\w+#.-]+|ai-[\w-]+|(?:file|stash)-ref[\w-]*|[a-z]+_{1,2})$/;
+
+// An instance of its own, as hooks apply to every use of one.
+const purifier = DOMPurify(window);
+purifier.addHook('uponSanitizeAttribute', (_node, data) => {
+    if (data.attrName !== 'class') return;
+    data.attrValue = data.attrValue.split(/\s+/).filter((name) => OWN_CLASS.test(name)).join(' ');
+    data.keepAttr = data.attrValue !== '';
+});
+
+/**
  * Sanitize HTML output using DOMPurify to prevent XSS attacks.
  * Allows safe tags needed for markdown rendering, syntax highlighting,
  * and custom tag/mention/command extensions.
  */
 export function sanitizeHtml(html: string): string {
-    return DOMPurify.sanitize(html, {
-        ALLOWED_TAGS: [
-            // Markdown block elements
-            'p', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-            'blockquote', 'pre', 'code', 'hr',
-            // Lists
-            'ul', 'ol', 'li',
-            // Inline formatting
-            'strong', 'em', 'del', 's', 'sub', 'sup', 'mark',
-            // Links & images
-            'a', 'img',
-            // Tables
-            'table', 'thead', 'tbody', 'tr', 'th', 'td',
-            // Custom extension elements (tags, mentions, commands)
-            'span',
-            // Definition lists
-            'dl', 'dt', 'dd',
-            // Details/summary
-            'details', 'summary',
-        ],
+    return purifier.sanitize(html, {
+        ALLOWED_TAGS,
         ALLOWED_ATTR: [
             // Link/image attributes
             'href', 'src', 'alt', 'title', 'target', 'rel',
-            // Styling (for highlight.js classes, tag badge hue via --hue CSS var, etc.)
-            'class', 'style',
+            // Only our own ones, see OWN_CLASS. No `style`: the badges that need one are put in
+            // after this.
+            'class',
             // Table attributes
             'align', 'valign', 'colspan', 'rowspan',
             // Misc
@@ -251,7 +280,7 @@ export function sanitizeHtml(html: string): string {
         ],
         // Allow data: URIs for base64 images but not javascript:
         ALLOW_DATA_ATTR: false,
-        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|asset):|data:image\/)/i,
+        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel):|data:image\/)/i,
     });
 }
 
@@ -365,6 +394,51 @@ function injectFileRefs(html: string): string {
     return template.innerHTML;
 }
 
+/** A run of marks that could open an emphasis or a strikethrough. */
+const OPENING_MARKS = /(?:^|[^\p{L}\p{N}_])_+(?=\S)|\*+(?=\S)|~+(?=\S)/gu;
+/** A line that begins a paragraph of its own without an empty one before it. */
+const OWN_PARAGRAPH = /^\s*(?:$|(?:[-*+]|\d+[.)]|#{1,6})\s|\|)/;
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
+
+/**
+ * How much work rendering the marks of a text is.
+ *
+ * For each one that could open something, marked looks through the rest of the paragraph
+ * for its counterpart. So it is not their number that counts, nor the length of the text,
+ * but one times the other, paragraph by paragraph. A plan with thousands of bold words
+ * costs next to nothing. A log of 64 KB with a lone `**` in every line froze the window
+ * for minutes - and did so again at every start, as the stash was still there.
+ */
+function markCost(text: string): number {
+    let cost = 0;
+    let marks = 0;
+    let length = 0;
+    let fence = '';
+    const endParagraph = () => {
+        cost += marks * length;
+        marks = length = 0;
+    };
+    for (const line of text.split('\n')) {
+        const found = FENCE.exec(line)?.[1] ?? '';
+        if (fence) {
+            if (found.startsWith(fence)) fence = '';
+            continue;
+        }
+        if (found || OWN_PARAGRAPH.test(line)) endParagraph();
+        if (found) {
+            fence = found;
+            continue;
+        }
+        marks += line.match(OPENING_MARKS)?.length ?? 0;
+        length += line.length + 1;
+    }
+    endParagraph();
+    return cost;
+}
+
+/** Rendering a text of this cost takes about a quarter of a second. */
+const MAX_MARK_COST = 5_000_000;
+
 /**
  * Parse markdown content and sanitize the output to prevent XSS.
  * Use this instead of raw `marked.parse()` + `{@html}`.
@@ -376,6 +450,8 @@ function injectFileRefs(html: string): string {
  *  4. injectRefs – makes `stash:` reference chips clickable
  *  5. injectFileRefs – makes `@path` file chips hoverable
  *
+ * A text that would take too long to render, or cannot be rendered, is shown as it is.
+ *
  * `resolveRef` supplies the live label and state of each referenced stash, and
  * `resolveFile` checks `@path`s against the context's linked project folder.
  */
@@ -384,18 +460,20 @@ export function safeParse(
     resolveRef?: RefResolver,
     resolveFile?: FileRefResolver,
 ): string {
+    const asItIs = () => `<pre>${escapeHtml(content)}</pre>`;
+    if (markCost(content) > MAX_MARK_COST) return asItIs();
     activeRefResolver = resolveRef ?? null;
     activeFileResolver = resolveFile ?? null;
-    let raw: string;
     try {
-        raw = markedInstance.parse(content) as string;
+        const sanitized = sanitizeHtml(markedInstance.parse(content) as string);
+        return injectFileRefs(injectRefs(injectBadges(sanitized)));
+    } catch (e) {
+        // Quotes nested thousands deep, for one. The queue would not come up over it.
+        log.warn("Could not render a text as Markdown:", e instanceof Error ? e.name : typeof e);
+        return asItIs();
     } finally {
         activeRefResolver = null;
         activeFileResolver = null;
     }
-    const sanitized = sanitizeHtml(raw);
-    return injectFileRefs(injectRefs(injectBadges(sanitized)));
 }
 
-
-export default markedInstance;

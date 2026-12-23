@@ -152,6 +152,107 @@ describe('markdown utilities', () => {
     });
 
 
+    describe('tags that are not HTML to us', () => {
+        const text = (markdown: string) => {
+            const div = document.createElement('div');
+            div.innerHTML = safeParse(markdown);
+            return div;
+        };
+
+        it('shows them as they were typed', () => {
+            for (const markdown of [
+                'before <instructions>do it</instructions> after',
+                'A <title> and the rest',
+                'Say <script> and go on',
+                'With <style> in it',
+                'An <iframe> here',
+                'Some <template> there',
+                'Vec<String> and a <b',
+                '/users/<id>/edit it',
+                '<!-- never closed, and more',
+            ]) {
+                expect(text(markdown).textContent!.trim(), markdown).toBe(markdown);
+            }
+        });
+
+        it('renders what is between them, at the start of a line too', () => {
+            const div = text('<instructions>\n\n- **one**\n- two\n\n</instructions>\n\nend');
+            expect(div.textContent).toContain('<instructions>');
+            expect(div.textContent).toContain('</instructions>');
+            expect(div.querySelectorAll('li')).toHaveLength(2);
+            expect(div.querySelector('strong')!.textContent).toBe('one');
+
+            for (const tag of ['title', 'script', 'style', 'iframe', 'template']) {
+                const rest = text(`<${tag}>\n\n**still there**`);
+                expect(rest.textContent, tag).toContain(`<${tag}>`);
+                expect(rest.querySelector('strong'), tag).not.toBeNull();
+            }
+        });
+
+        it('still renders the ones it knows, and no others inside them', () => {
+            const div = text('<details>\n<summary>More</summary>\n<foo>x</foo>\n</details>');
+            expect(div.querySelector('details > summary')!.textContent).toBe('More');
+            expect(div.textContent).toContain('<foo>x</foo>');
+            expect(text('a<br>b').querySelector('br')).not.toBeNull();
+            expect(text('<!-- gone -->').textContent!.trim()).toBe('');
+        });
+
+        it('never lets one in as markup', () => {
+            const div = text('<img src=x onerror=x()>\n\n<a href="javascript:x()">y</a> /<img src=x onerror=x()>');
+            expect(div.innerHTML).not.toMatch(/<[^>]*(onerror|javascript)/);
+        });
+    });
+
+    describe('looks', () => {
+        it('takes no style and no foreign class from the text', () => {
+            const html = safeParse('<span class="fixed inset-0 ai-mention" style="position:fixed">x</span>');
+            expect(html).toContain('<span class="ai-mention">x</span>');
+            expect(safeParse('<span class="fixed">x</span>')).toContain('<span>x</span>');
+        });
+
+        it('keeps the colors of code and tags', () => {
+            const html = safeParse('```js\nfunction f() {}\n```\n\n#tag');
+            expect(html).toContain('class="hljs language-js"');
+            expect(html).toContain('hljs-title function_');
+            expect(html).toContain('--tag-bg');
+        });
+    });
+
+    describe('a text with a great many marks', () => {
+        it('is shown as it is, at once', () => {
+            for (const piece of ['**a ', '_a ', '*a **b ', '~~a ', 'line **a\n']) {
+                const content = piece.repeat(65_536 / piece.length);
+                const start = performance.now();
+                const html = safeParse(content);
+                expect(performance.now() - start, piece).toBeLessThan(2000);
+                expect(html).toBe(`<pre>${content}</pre>`);
+            }
+        });
+
+        it('is rendered in good time below the limit', () => {
+            const start = performance.now();
+            const html = safeParse('**a '.repeat(1_000));
+            expect(performance.now() - start).toBeLessThan(3000);
+            expect(html).toContain('<p>');
+        });
+
+        it('does not count against a long text', () => {
+            for (const markdown of [
+                '- **one** thing\n'.repeat(3000),
+                '**one** thing\n\n'.repeat(3000),
+                'const some_name = 1;\n'.repeat(3000) + '\n**one**',
+                '```c\n' + 'char **a;\n'.repeat(3000) + '```\n**one**',
+            ]) {
+                expect(safeParse(markdown), markdown.slice(0, 20)).toContain('<strong>one</strong>');
+            }
+        }, 20_000);
+
+        it('is shown as it is when it cannot be rendered', () => {
+            const content = '> '.repeat(8_000);
+            expect(safeParse(content)).toBe(`<pre>${'&gt; '.repeat(8_000)}</pre>`);
+        });
+    });
+
     describe('getTagHue', () => {
         it('should return a number between 0 and 360', () => {
             const hue = getTagHue('#test');
@@ -192,7 +293,7 @@ describe('markdown utilities', () => {
             // Badges are added after sanitizing. Finding text by splitting the HTML on
             // `<[^>]*>` broke on a `>` inside an attribute: the badge closed the title and
             // the rest of it came out as live elements.
-            const result = safeParse('[x](https://a "q> #foo <img src=x onerror=alert(1)> <b>INJ</b>")');
+            const result = safeParse('[x](https://a "q> #foo <img src=x onerror=x()> <b>INJ</b>")');
             const doc = new DOMParser().parseFromString(result, 'text/html');
             expect(doc.querySelector('img')).toBeNull();
             expect(doc.querySelector('b')).toBeNull();

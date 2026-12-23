@@ -73,7 +73,9 @@ export type UpdaterSettingsPatch = Partial<
 export interface PendingUpdate {
     version: string;
     body?: string | null;
-    downloadAndInstall(): Promise<void>;
+    download(): Promise<void>;
+    /** On Windows this ends the app, so nothing after it runs. */
+    install(): Promise<void>;
 }
 
 export interface UpdaterDeps {
@@ -81,6 +83,8 @@ export interface UpdaterDeps {
     check(options: { timeout: number }): Promise<PendingUpdate | null>;
     /** The `get_installation_source` command. */
     installationSource(): Promise<string>;
+    /** Called once the download is there: the app is about to end, without asking. */
+    beforeInstall(): Promise<void>;
     /** `relaunch` from `@tauri-apps/plugin-process`. */
     relaunch(): Promise<void>;
     now(): number;
@@ -309,7 +313,12 @@ export class UpdateChecker {
 
         this.status = 'installing';
         try {
-            await this.pending.downloadAndInstall();
+            // In two steps, because the download can take minutes in which the user goes on
+            // typing, and what they type has to be kept before the app ends.
+            const update = this.pending;
+            await update.download();
+            await deps.beforeInstall();
+            await update.install();
             await deps.relaunch();
         } finally {
             this.status = 'idle';

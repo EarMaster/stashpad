@@ -31,10 +31,14 @@ function harness(options: { update?: PendingUpdate | null; source?: string } = {
         shortcuts: {},
     };
 
-    const downloadAndInstall = vi.fn().mockResolvedValue(undefined);
+    const steps: string[] = [];
+    const step = (name: string) => vi.fn(async () => void steps.push(name));
+    const download = step('download');
+    const install = step('install');
+    const beforeInstall = step('beforeInstall');
     const update: PendingUpdate | null =
         options.update === undefined
-            ? { version: '2.0.0', body: 'Fixes', downloadAndInstall }
+            ? { version: '2.0.0', body: 'Fixes', download, install }
             : options.update;
 
     const check = vi.fn().mockImplementation(async () => update);
@@ -46,6 +50,7 @@ function harness(options: { update?: PendingUpdate | null; source?: string } = {
     checker.configure({
         check,
         installationSource,
+        beforeInstall,
         relaunch,
         now: () => now,
         persist,
@@ -58,7 +63,8 @@ function harness(options: { update?: PendingUpdate | null; source?: string } = {
         installationSource,
         relaunch,
         persist,
-        downloadAndInstall,
+        steps,
+        install,
         get now() {
             return now;
         },
@@ -164,7 +170,8 @@ describe('UpdateChecker sit-out modes', () => {
         h.check.mockResolvedValue({
             version: '2.1.0',
             body: '',
-            downloadAndInstall: vi.fn(),
+            download: vi.fn(),
+            install: vi.fn(),
         });
         await h.checker.check();
         expect(h.checker.showIndicator).toBe(true);
@@ -318,7 +325,8 @@ describe('UpdateChecker.install', () => {
         await h.checker.check();
         await h.checker.install();
 
-        expect(h.downloadAndInstall).toHaveBeenCalledTimes(1);
+        // What is in the editors is kept after the download, which can take a while.
+        expect(h.steps).toEqual(['download', 'beforeInstall', 'install']);
         expect(h.relaunch).toHaveBeenCalledTimes(1);
     });
 
@@ -327,7 +335,7 @@ describe('UpdateChecker.install', () => {
         await h.checker.check();
 
         await expect(h.checker.install()).rejects.toThrow();
-        expect(h.downloadAndInstall).not.toHaveBeenCalled();
+        expect(h.steps).toEqual([]);
         expect(h.relaunch).not.toHaveBeenCalled();
     });
 
@@ -338,7 +346,7 @@ describe('UpdateChecker.install', () => {
         await h.checker.check();
 
         await expect(h.checker.install()).rejects.toThrow();
-        expect(h.downloadAndInstall).not.toHaveBeenCalled();
+        expect(h.steps).toEqual([]);
     });
 
     it('refuses to install off a version restored from settings', async () => {
@@ -348,7 +356,7 @@ describe('UpdateChecker.install', () => {
         h.checker.hydrate(baseSettings({ latestKnownUpdateVersion: '2.0.0' }), 'v1.0.0');
 
         await expect(h.checker.install()).rejects.toThrow();
-        expect(h.downloadAndInstall).not.toHaveBeenCalled();
+        expect(h.steps).toEqual([]);
     });
 });
 

@@ -14,6 +14,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { LogLevel } from '../utils/log';
 import type { SyncStatusUpdate } from './cloud-sync';
+import type { Drafts } from '../stores/draft-keeper';
 import type { IStorageService, StashItem, NewStash, StashChange, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview, DownloadUpdate } from '../types';
 
 import { log } from '$lib/utils/log';
@@ -36,6 +37,14 @@ export class DesktopStorageAdapter implements IStorageService {
 
     async duplicateStash(id: string, contextId: string): Promise<StashItem> {
         return await invoke<StashItem>('duplicate_stash', { id, contextId });
+    }
+
+    async loadDrafts(): Promise<Drafts> {
+        return await invoke<Drafts>('load_drafts');
+    }
+
+    async saveDrafts(drafts: Drafts): Promise<void> {
+        await invoke('save_drafts', { drafts });
     }
 
     async saveStashOrder(ids: string[]): Promise<void> {

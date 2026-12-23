@@ -14,6 +14,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { _ } from "$lib/i18n";
     import { untrack } from "svelte";
     import { fade } from "svelte/transition";
@@ -71,7 +72,7 @@
 
     /** Escape dismisses the modal, matching every other dialog in the app. */
     function handleKeydown(event: KeyboardEvent): void {
-        if (open && event.key === "Escape") {
+        if (open && event.key === "Escape" && !isComposing(event)) {
             event.preventDefault();
             onCancel();
         }
@@ -378,7 +379,7 @@
                                             )}
                                             bind:value={linkCode}
                                             onkeydown={(e) => {
-                                                if (e.key === "Enter")
+                                                if (e.key === "Enter" && !isComposing(e))
                                                     exchangeLinkCode();
                                             }}
                                             autocomplete="off"

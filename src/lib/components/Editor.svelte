@@ -34,6 +34,7 @@
     ListOrdered,
     Code,
     Heading,
+    Loader2,
     Maximize2,
     Minimize2,
     TriangleAlert,
@@ -83,6 +84,7 @@
   import { resizeImage, getAttachmentKind } from "$lib/utils/files";
   import { reportError } from "$lib/utils/error-reporting";
   import { errorText } from "$lib/errors";
+  import { isComposing } from "$lib/utils/keyboard";
 
   import { log } from "$lib/utils/log";
   let {
@@ -123,12 +125,15 @@
     removedAssets?: string[];
     /** Original attachments when editing - used for tracking adds/removes */
     initialFiles?: Attachment[];
-    /** Save an existing stash. If this fails, the editor keeps what is in it. */
+    /**
+     * Save an existing stash. If this fails or resolves to false, the editor keeps what is
+     * in it.
+     */
     onSave?: (
       content: string,
       removedAttachments: string[],
       addedAttachments: Attachment[],
-    ) => Promise<void>;
+    ) => Promise<boolean>;
     onCancel?: () => void;
     saveLabel?: string;
     autoFocus?: boolean;
@@ -236,6 +241,105 @@
     return $_("editor.attachmentErrors.saveFailed", { values: { name, reason: errorText(err) } });
   }
 
+  // Files are added, and the stash is saved, one after another. A large file or a picture
+  // that is made smaller takes a while, and a stash saved in that time used to go without
+  // it: the file then turned up in the next one, which could not be saved because of it.
+  let adding = $state(0);
+  let queue: Promise<unknown> = Promise.resolve();
+  /** Moves on when the editor is emptied or left, which drops what is still being added. */
+  let session = 0;
+
+  function inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const result = queue.then(work);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  /** Add one file. `store` puts it into the cache under the id of the stash it is for. */
+  async function addFile(
+    name: string,
+    logContext: string,
+    store: (stashId: string) => Promise<Attachment>,
+  ) {
+    const started = session;
+    adding++;
+    try {
+      await inTurn(async () => {
+        if (started !== session) return;
+        const attachment = await store(stashId);
+        if (started !== session) {
+          await adapter.deleteAsset(attachment.id, attachment.filePath);
+          return;
+        }
+        files = [...files, attachment];
+        // Tracked so that it can be deleted again when the edit is cancelled.
+        addedAssets = [
+          ...addedAssets,
+          { id: attachment.id, filePath: attachment.filePath },
+        ];
+      });
+    } catch (err) {
+      noteAttachmentError(err, logContext, saveFailedMessage(name, err));
+    } finally {
+      adding--;
+    }
+  }
+
+  const IMAGE_TYPES: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+  };
+
+  /** The picture made smaller, or null if it is small enough or cannot be read. */
+  async function shrink(file: File): Promise<File | null> {
+    try {
+      const resized = await resizeImage(file);
+      if (resized === file) return null;
+      return new File([resized], file.name, {
+        type: resized.type,
+        lastModified: nowMs(),
+      });
+    } catch (err) {
+      log.warn("Failed to resize an image, keeping it as it is", err);
+      return null;
+    }
+  }
+
+  /** Add dropped files, making large pictures smaller if the settings say so. */
+  async function addPaths(paths: string[]) {
+    await Promise.all(
+      paths.map((path) => {
+        const name = path.split(/[\\/]/).pop() || "file";
+        const extension = name.split(".").pop()?.toLowerCase() ?? "";
+        return addFile(name, "Failed to save dropped asset", async (stash) => {
+          if (resizeImages && /^(jpe?g|png|webp|gif|bmp)$/.test(extension)) {
+            const smaller = await readImage(path, name, extension).then(
+              (image) => image && shrink(image),
+            );
+            if (smaller) {
+              return adapter.saveAsset(smaller, currentContextId, stash);
+            }
+          }
+          return adapter.saveAssetFromPath(path, currentContextId, stash);
+        });
+      }),
+    );
+  }
+
+  async function readImage(path: string, name: string, extension: string) {
+    try {
+      const data = await adapter.readHandedOverFile(path);
+      const type = IMAGE_TYPES[extension] ?? "application/octet-stream";
+      return new File([data], name, { type });
+    } catch (err) {
+      log.warn("Failed to read a dropped image for resizing", err);
+      return null;
+    }
+  }
+
   // Clear confirmation dialog state
   let clearConfirmDialogOpen = $state(false);
 
@@ -318,91 +422,7 @@
           return;
         }
       }
-      for (const path of paths) {
-        try {
-          // Check if it's an image and we need to resize
-          const isImage = /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(path);
-          if (resizeImages && isImage) {
-            try {
-              // Read the file manually to resize it
-              const data = await adapter.readHandedOverFile(path);
-              const blob = new Blob([data], { type: "image/jpeg" }); // mime type guess, resizeImage handles check
-
-              // resizeImage expects File or Blob.
-              // We need to name it correct so it can detect type from name if blob type is generic?
-              // Actually resizeImage checks file.type.
-              // Let's try to get mime from extension or just pass a File object
-              const fileName = path.split(/[\\/]/).pop() || "image.png";
-              // Simple mime mapping for the file creation
-              const ext = fileName.split(".").pop()?.toLowerCase();
-              let mime = "application/octet-stream";
-              if (ext === "png") mime = "image/png";
-              else if (ext === "jpg" || ext === "jpeg") mime = "image/jpeg";
-              else if (ext === "webp") mime = "image/webp";
-              else if (ext === "gif") mime = "image/gif";
-
-              const originalFile = new File([data], fileName, { type: mime });
-              const resizedBlob = await resizeImage(originalFile);
-
-              // If it was resized, it returns a Blob. If not, it returns original File.
-              // We need to save it.
-              // If it's the original file, we can use saveAssetFromPath (more efficient as it might copy/move?)
-              // BUT saveAssetFromPath invokes rust which reads file again.
-              // If we already read it, might as well use saveAsset.
-              // Actually, if resizeImage returns the original object, we can strictly check reference.
-
-              if (resizedBlob === originalFile) {
-                // No resize needed, use efficient path method
-                const attachment = await adapter.saveAssetFromPath(
-                  path,
-                  currentContextId,
-                  stashId,
-                );
-                files = [...files, attachment];
-                addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-              } else {
-                // Resized, save the new blob
-                // Need to convert Blob to File
-                const newFile = new File([resizedBlob], fileName, {
-                  type: resizedBlob.type,
-                  lastModified: nowMs(),
-                });
-
-                const attachment = await adapter.saveAsset(
-                  newFile,
-                  currentContextId,
-                  stashId,
-                );
-                files = [...files, attachment];
-                addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-              }
-            } catch (resizeErr) {
-              log.warn(
-                "Failed to resize image, falling back to original",
-                resizeErr,
-              );
-              const attachment = await adapter.saveAssetFromPath(
-                path,
-                currentContextId,
-                stashId,
-              );
-              files = [...files, attachment];
-              addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-            }
-          } else {
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              currentContextId,
-              stashId,
-            );
-            files = [...files, attachment];
-            // Track added file for cleanup on cancel
-            addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-          }
-        } catch (err) {
-          noteAttachmentError(err, "Failed to save dropped asset", saveFailedMessage(path.split(/[\\/]/).pop() ?? path, err));
-        }
-      }
+      await addPaths(paths);
     });
   });
 
@@ -641,37 +661,18 @@
     // Check for files first (skip when Shift is held to force inline paste)
     if (!forceInline && clipboardData.files && clipboardData.files.length > 0) {
       e.preventDefault();
-      for (let i = 0; i < clipboardData.files.length; i++) {
-        const file = clipboardData.files[i];
-        try {
-          let fileToSave = file;
-
-          if (resizeImages && file.type.startsWith("image/")) {
-            try {
-              const resizedBlob = await resizeImage(file);
-              if (resizedBlob !== file) {
-                fileToSave = new File([resizedBlob], file.name, {
-                  type: resizedBlob.type,
-                  lastModified: nowMs(),
-                });
-              }
-            } catch (e) {
-              log.warn("Failed to resize pasted image", e);
-            }
-          }
-
-          const attachment = await adapter.saveAsset(
-            fileToSave,
-            currentContextId,
-            stashId,
-          );
-          files = [...files, attachment];
-          // Track added file for cleanup on cancel
-          addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-        } catch (err) {
-          noteAttachmentError(err, "Failed to save pasted file", saveFailedMessage(file.name, err));
-        }
-      }
+      // All of them before the first wait: the list is empty once this event is over.
+      await Promise.all(
+        Array.from(clipboardData.files, (file) =>
+          addFile(file.name, "Failed to save pasted file", async (stash) => {
+            const smaller =
+              resizeImages && file.type.startsWith("image/")
+                ? await shrink(file)
+                : null;
+            return adapter.saveAsset(smaller ?? file, currentContextId, stash);
+          }),
+        ),
+      );
       return;
     }
 
@@ -708,9 +709,6 @@
    * Detects the programming language from content and uses the appropriate file extension.
    */
   async function saveTextAsAttachment(text: string) {
-    // Detect language from content to determine file extension
-    const detection = await detectLanguage(text);
-
     // Generate a filename based on first line or timestamp
     const firstLine = text.split("\n")[0].slice(0, 30).trim();
     const safeName = firstLine.replace(/[^a-zA-Z0-9_-]/g, "_") || "pasted_code";
@@ -724,19 +722,10 @@
     const blob = new Blob([text], { type: mimeType });
     const file = new File([blob], filename, { type: mimeType });
 
-    try {
-      const attachment = await adapter.saveAsset(
-        file,
-        currentContextId,
-        stashId,
-        detection.language ?? undefined,
-      );
-      files = [...files, attachment];
-      // Track added file for cleanup on cancel
-      addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-    } catch (err) {
-      noteAttachmentError(err, "Failed to save text as attachment", saveFailedMessage(filename, err));
-    }
+    await addFile(filename, "Failed to save text as attachment", async (stash) => {
+      const { language } = await detectLanguage(text);
+      return adapter.saveAsset(file, currentContextId, stash, language ?? undefined);
+    });
   }
 
   /**
@@ -777,36 +766,22 @@
     pasteChoiceDialogOpen = false;
   }
 
+  let isEmpty = $derived(!content.trim() && files.length === 0);
+
   async function save(e?: Event) {
-    if (isSaving || (!content.trim() && files.length === 0)) return;
+    if (isSaving || (isEmpty && adding === 0)) return;
     const invertPosition = (e as KeyboardEvent | MouseEvent)?.shiftKey ?? false;
+    // The one on screen now. It can follow the window in front to another while this waits.
+    const contextId = currentContextId ?? "default";
+    const started = session;
+    const failures = attachmentErrors.length;
     isSaving = true;
     try {
-      if (onSave) {
-        const added = new Set(addedAssets.map((asset: AddedAsset) => asset.id));
-        await onSave(
-          content,
-          removedAssets,
-          files.filter((file: Attachment) => added.has(file.id)),
-        );
-      } else {
-        const created = await adapter.createStash(
-          { id: stashId, contextId: currentContextId ?? "default", content, attachments: files },
-          invertPosition,
-        );
-        content = "";
-        files = [];
-        // Collapse expanded editor after stashing
-        isExpanded = false;
-        // The next stash needs an id of its own
-        stashId = crypto.randomUUID();
-        onStash?.(created.id);
-      }
-
-      // Clear tracking arrays after successful save
-      addedAssets = [];
-      removedAssets = [];
-      attachmentErrors = [];
+      while (adding > 0) await queue;
+      // Nothing is saved if the editor was emptied or left meanwhile, nor without a file
+      // that could not be added: the warning about it says so, and saving again goes ahead.
+      if (session !== started || isEmpty || attachmentErrors.length > failures) return;
+      await inTurn(() => (onSave ? saveChanges() : saveNew(contextId, invertPosition)));
     } catch (e) {
       // What is in the editor stays there, so nothing is lost.
       showError($_("editor.saveFailed"), e);
@@ -815,10 +790,51 @@
     }
   }
 
+  async function saveChanges() {
+    const added = new Set(addedAssets.map((asset: AddedAsset) => asset.id));
+    const saved = await onSave(
+      content,
+      removedAssets,
+      files.filter((file: Attachment) => added.has(file.id)),
+    );
+    if (!saved) return;
+    session++;
+    addedAssets = [];
+    removedAssets = [];
+    attachmentErrors = [];
+  }
+
+  async function saveNew(contextId: string, invertPosition: boolean) {
+    const text = content;
+    const saved = files;
+    const created = await adapter.createStash(
+      {
+        id: stashId,
+        contextId,
+        content: text,
+        attachments: saved,
+      },
+      invertPosition,
+    );
+    // Only what was saved goes. Whoever went straight on typing keeps it for the next one.
+    content = content.startsWith(text) ? content.slice(text.length) : content;
+    const ids = new Set(saved.map((file: Attachment) => file.id));
+    files = files.filter((file: Attachment) => !ids.has(file.id));
+    addedAssets = addedAssets.filter((asset: AddedAsset) => !ids.has(asset.id));
+    removedAssets = [];
+    attachmentErrors = [];
+    // Collapse expanded editor after stashing
+    isExpanded = false;
+    // The next stash needs an id of its own
+    stashId = crypto.randomUUID();
+    onStash?.(created.id);
+  }
+
   /**
    * Handle cancel - clean up any files added during this edit session.
    */
   async function handleCancel() {
+    session++;
     // Delete files that were added during this edit session
     for (const asset of addedAssets) {
       try {
@@ -844,7 +860,7 @@
     const skipConfirm = e.shiftKey;
 
     // Only show clear if there's something to clear
-    if (!content.trim() && files.length === 0) return;
+    if (isEmpty && adding === 0) return;
 
     if (skipConfirm) {
       doClear();
@@ -857,6 +873,7 @@
    * Actually clear the editor content and attachments.
    */
   async function doClear() {
+    session++;
     // Delete all files that were added during this session
     for (const asset of addedAssets) {
       try {
@@ -877,6 +894,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (isComposing(e)) return;
     if (showFileSuggestions && fileSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1249,22 +1267,15 @@
     try {
       // The backend opens the dialog, so it knows these files were picked - see handover.rs.
       const paths = await adapter.pickFiles($_("editor.selectFilesTitle"), true);
-      if (paths.length > 0) {
-        for (const path of paths) {
-          try {
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              currentContextId,
-              stashId,
-            );
-            files = [...files, attachment];
-            // Track added file for cleanup on cancel
-            addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-          } catch (err) {
-            noteAttachmentError(err, "Failed to save picked file", saveFailedMessage(path.split(/[\\/]/).pop() ?? path, err));
-          }
-        }
-      }
+      await Promise.all(
+        paths.map((path) =>
+          addFile(
+            path.split(/[\\/]/).pop() ?? path,
+            "Failed to save picked file",
+            (stash) => adapter.saveAssetFromPath(path, currentContextId, stash),
+          ),
+        ),
+      );
     } catch (err) {
       log.error("Failed to open file picker", err);
     }
@@ -1400,6 +1411,7 @@
     placeholder={$_("editor.placeholder", { values: { shortcut: `${modLabel}${enterLabel}` } })}
     bind:value={content}
     bind:this={textareaRef}
+    readonly={isSaving && !!onSave}
     onkeydown={handleKeydown}
     oninput={handleInput}
     onpaste={handlePaste}
@@ -1637,7 +1649,16 @@
             <span>{attachmentErrors.length}</span>
           </button>
         {/if}
-        {#if files.length === 0 && attachmentErrors.length === 0}
+        {#if adding > 0}
+          <span
+            class="shrink-0 flex items-center gap-1 px-2 py-0.5 text-[10px] text-muted-foreground"
+            role="status"
+          >
+            <Loader2 size={10} class="animate-spin" aria-hidden="true" />
+            <span>{$_("editor.addingFiles", { values: { count: adding } })}</span>
+          </span>
+        {/if}
+        {#if files.length === 0 && attachmentErrors.length === 0 && adding === 0}
           <span class="text-[10px] text-muted-foreground/60 italic"
             >{$_("editor.dragFilesHere")}</span
           >
@@ -1657,7 +1678,7 @@
         <button
           class="bg-muted text-muted-foreground hover:bg-muted/80 px-3 py-1.5 rounded-md font-medium text-xs transition-colors shadow-sm disabled:opacity-50"
           onclick={handleClear}
-          disabled={!content.trim() && files.length === 0}
+          disabled={isEmpty && adding === 0}
           title={$_("contexts.shiftClickToSkip")}
           use:tooltip
         >
@@ -1667,7 +1688,7 @@
       <button
         class="bg-primary text-primary-foreground hover:bg-primary/90 px-3 py-1.5 rounded-md font-medium text-xs transition-colors shadow-sm disabled:opacity-50"
         onclick={save}
-        disabled={isSaving || (!content && files.length === 0)}
+        disabled={isSaving || (isEmpty && adding === 0)}
       >
         {isSaving ? $_("editor.saving") : saveLabel || $_("editor.addStash")}
       </button>

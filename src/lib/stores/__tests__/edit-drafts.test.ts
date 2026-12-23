@@ -43,6 +43,21 @@ describe('EditDrafts', () => {
         expect(drafts.get('b')).toBeDefined();
     });
 
+    it('takes up only the edits that had changed something', () => {
+        const before = new EditDrafts();
+        before.start(stash('a'));
+        before.start(stash('b'));
+        before.get('a')!.content = 'typed';
+
+        const after = new EditDrafts();
+        after.restore(JSON.parse(JSON.stringify(before.changed())));
+        expect(after.get('a')!.content).toBe('typed');
+        expect(after.get('a')!.original).toBe('saved');
+        expect(after.get('b')).toBeUndefined();
+        after.get('a')!.content = 'saved';
+        expect(after.hasChanges()).toBe(false);
+    });
+
     it('hands back the added files when everything is discarded', () => {
         const drafts = new EditDrafts();
         drafts.start(stash('a'));

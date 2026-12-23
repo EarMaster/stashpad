@@ -4,6 +4,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { loadContextFolders } from "$lib/stores/context-folders.svelte";
     import { _ } from "$lib/i18n";
     import { compareTimestamps } from "$lib/utils/time";
@@ -406,7 +407,7 @@
      * Escape closes the conflict dialog first, since it sits on top of the import one.
      */
     function handleKeydown(event: KeyboardEvent) {
-        if (event.key !== "Escape") return;
+        if (event.key !== "Escape" || isComposing(event)) return;
 
         if (conflictDialogOpen) {
             event.preventDefault();

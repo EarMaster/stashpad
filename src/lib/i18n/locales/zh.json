@@ -487,10 +487,11 @@
     "noActiveStashesFound": "没有符合筛选条件的活动暂存项。",
     "restoreOrder": "恢复手动排序",
     "completeAll": "全部完成",
-    "completeAllConfirm": "确定要将此上下文中所有活动的暂存项标记为完成吗？",
+    "completeAllConfirm": "将“{name}”中的全部 {count} 个未完成的暂存项标记为已完成？",
     "sortOldest": "日期：最早的在前",
     "sortNewest": "日期：最新的在前",
     "stashAdded": "已添加暂存项",
+    "clearCompletedConfirm": "删除“{name}”中的全部 {count} 个已完成的暂存项？",
     "filterStashes": "筛选暂存项",
     "search": {
       "open": "搜索（{shortcut}）",
@@ -551,7 +552,13 @@
     "removeEnhanced": "移除增强版",
     "contentEdited": "原始内容已被编辑。要重新生成增强版吗？",
     "regenerate": "重新生成",
-    "keepEnhanced": "保留当前版本"
+    "keepEnhanced": "保留当前版本",
+    "conflict": {
+      "title": "内容已在别处更改",
+      "description": "你编辑期间，此暂存项已在别处被更改：可能是在另一台设备上，或由助手更改。如果保存，你的文本将替换下面的内容。要保留它，请返回并取消编辑。",
+      "overwrite": "替换",
+      "keepEditing": "继续编辑"
+    }
   },
   "stashRef": {
     "stateOpen": "未完成",
@@ -570,6 +577,7 @@
     "saving": "正在保存…",
     "dropFiles": "拖放附件以暂存",
     "dragFilesHere": "或将附件拖到此处…",
+    "addingFiles": "正在添加 {count} 个附件…",
     "addFile": "添加附件",
     "selectFilesTitle": "选择要附加的文件",
     "removeFile": "移除文件",
@@ -684,6 +692,9 @@
       "changes_refused": "服务器未接受你的部分更改，它们只保存在这台设备上。",
       "attachment_removed": "此附件已在另一台设备上移除。",
       "storage_full": "你的云存储空间已满。请删除一些附件，或升级以获得更多空间。"
+    },
+    "ai": {
+      "cut_off": "文本过长，AI 提供商在完成之前就停止了。没有进行任何更改。"
     }
   },
   "fileRef": {

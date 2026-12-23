@@ -35,6 +35,7 @@
    import { Sparkles } from "lucide-svelte";
    import { getCurrentWindow } from "@tauri-apps/api/window";
    import { editDrafts } from "$lib/stores/edit-drafts.svelte";
+   import { DraftKeeper, type Drafts } from "$lib/stores/draft-keeper";
    import { watchFullscreen } from "$lib/stores/window-frame.svelte";
    import { listen } from "@tauri-apps/api/event";
    import { check } from "@tauri-apps/plugin-updater";
@@ -47,6 +48,8 @@
    import { errorText } from "$lib/errors";
    import { showError } from "$lib/utils/show-error";
    import { nowMs } from "$lib/utils/time";
+   import { isComposing } from "$lib/utils/keyboard";
+   import { onStashLink } from "$lib/utils/deep-link";
 
    import { log } from "$lib/utils/log";
    /**
@@ -70,9 +73,14 @@
    let refCandidates = $state<StashItem[]>([]);
    let autoDetectedWindowTitle = $state<string | undefined>(undefined);
 
-   // Draft state persistence
-   let editorDraft = $state("");
-   let editorFiles = $state<Attachment[]>([]);
+   // What is being written, starting with what was in the editor when the app ended.
+   const restored = (window as Window & { __initialDrafts__?: Drafts }).__initialDrafts__;
+   delete (window as Window & { __initialDrafts__?: Drafts }).__initialDrafts__;
+   let editorDraft = $state(restored?.content ?? "");
+   let editorFiles = $state<Attachment[]>(restored?.files ?? []);
+
+   /** A stash to show, from a `stashpad://` link. The queue clears it once it has. */
+   let linkedStashId = $state<string | null>(null);
 
    let showExitConfirmation = $state(false);
    let isWin10 = $state(false);
@@ -89,6 +97,16 @@
 
    const appWindow = getCurrentWindow();
    const adapter = new DesktopStorageAdapter();
+   const draftKeeper = new DraftKeeper((drafts) => adapter.saveDrafts(drafts));
+
+   $effect(() => {
+      draftKeeper.note({
+         content: editorDraft,
+         files: $state.snapshot(editorFiles),
+         edits: editDrafts.changed(),
+      });
+   });
+
    let localKeyStatus = $state<LocalKeyStatus>("notNeeded");
    /** The user went on without entering the passphrase. The settings can ask for it again. */
    let localKeySkipped = $state(false);
@@ -97,6 +115,7 @@
    updateChecker.configure({
       check: (options) => check(options),
       installationSource: () => invoke<string>("get_installation_source"),
+      beforeInstall: () => draftKeeper.flush(),
       relaunch,
       now: () => nowMs(),
       // Mutate the shared settings object rather than replacing it: Header and Settings
@@ -214,7 +233,26 @@
          ) {
             event.preventDefault();
             showExitConfirmation = true;
+            return;
          }
+         // So that a stash saved a moment ago does not come back as a draft.
+         await draftKeeper.flush();
+      });
+
+      // Here rather than in the queue, which is gone while the settings are open and is
+      // made anew after them.
+      const unlistenStashLink = onStashLink((id) => {
+         log.info(`Opening stash ${id} from a link`);
+         // The name and the description of a context are saved when their field is left.
+         (document.activeElement as HTMLElement | null)?.blur();
+         contextSelectorOpen = false;
+         isCycling = false;
+         movingStash = null;
+         view = "Main";
+         linkedStashId = id;
+      }).catch((e) => {
+         log.error("Could not listen for stash links:", e);
+         return () => {};
       });
 
       // A refresh that lands while the window is not on screen is deferred until it
@@ -235,18 +273,23 @@
       // pass-through, hidden or not being the only thing it tests.
       let refreshPending = false;
 
+      const refresh = () => {
+         refreshTrigger++;
+         void refreshContexts();
+      };
+
       const requestRefresh = () => {
          if (document.hidden) {
             refreshPending = true;
             return;
          }
-         refreshTrigger++;
+         refresh();
       };
 
       const handleVisibilityChange = () => {
          if (document.hidden || !refreshPending) return;
          refreshPending = false;
-         refreshTrigger++;
+         refresh();
       };
 
       document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -302,6 +345,7 @@
          unlisten.then((f) => f());
          stopWatchingFullscreen();
          unlistenMenuUpdate.then((f) => f());
+         unlistenStashLink.then((f) => f());
          clearInterval(cleanupInterval);
          document.removeEventListener(
             "visibilitychange",
@@ -385,6 +429,7 @@
    });
 
    function handleKeydown(e: KeyboardEvent) {
+      if (isComposing(e)) return;
       const { ctrl, meta, alt, key } = switchShortcut;
       // Only the modifiers the shortcut actually asks for count. Reading e.ctrlKey
       // unconditionally meant an Alt+P binding still opened the switcher on Ctrl+P.
@@ -568,12 +613,33 @@
    let autoChecksStarted = false;
    let cloudSyncStarted = false;
 
-   async function loadContexts() {
+   /** Whether they could be loaded. If not, the list stays as it was. */
+   async function loadContexts(): Promise<boolean> {
       try {
          contexts = await adapter.getContexts();
+         return true;
       } catch (e) {
          log.error("Failed to load contexts", e);
+         return false;
       }
+   }
+
+   /**
+    * Take over contexts that another device created, renamed or deleted.
+    *
+    * If the one in use is gone, the default one takes its place. In the settings as well:
+    * the header goes back to what they name, and a stash saved meanwhile would fail.
+    */
+   async function refreshContexts() {
+      if (!(await loadContexts())) return;
+      const gone = (id?: string) =>
+         !!id && id !== "default" && !contexts.some((c) => c.id === id);
+
+      if (gone(settings.activeContextId)) {
+         settings.activeContextId = "default";
+         void adapter.saveSettings(settings);
+      }
+      if (gone(currentContextId)) currentContextId = "default";
    }
 
    async function loadSettings() {
@@ -755,10 +821,7 @@
             <UpdateNotice
                update={updateChecker.available}
                busy={updateChecker.status === "installing"}
-               onInstall={async () => {
-                  showUpdateNotice = false;
-                  await installUpdate();
-               }}
+               onInstall={() => installUpdate()}
                onSkip={() => {
                   showUpdateNotice = false;
                   updateChecker.skipVersion();
@@ -802,6 +865,7 @@
                onSwitchContext={(id) => selectContext(id)}
                aiConfig={settings.aiConfig}
                {autoDetectedWindowTitle}
+               bind:linkedStashId
             />
          </div>
       {:else if view === "Settings"}
@@ -864,13 +928,15 @@
          confirmText={$_("exitDialog.discardAndExit")}
          variant="destructive"
          onConfirm={async () => {
+            const files = [...editorFiles, ...editDrafts.discardAll()];
             editorDraft = "";
             editorFiles = [];
-            for (const { id, filePath } of editDrafts.discardAll()) {
+            for (const { id, filePath } of files) {
                await adapter
                   .deleteAsset(id, filePath)
-                  .catch((e) => log.error("Could not delete a file of a discarded edit:", e));
+                  .catch((e) => log.error("Could not delete a file of a discarded draft:", e));
             }
+            // The effect that notes the drafts has run by now. Closing writes them.
             appWindow.close();
          }}
       />
