@@ -552,7 +552,7 @@
   "editor": {
     "saveFailed": "Der Stash konnte nicht gespeichert werden",
     "referenceStash": "Auf einen Stash verweisen",
-    "placeholder": "Stash hier eingeben… (Cmd+Enter zum Speichern)",
+    "placeholder": "Stash hier eingeben… ({shortcut} zum Speichern)",
     "addStash": "Stashen",
     "saving": "Speichere…",
     "dropFiles": "Anhänge hier ablegen",

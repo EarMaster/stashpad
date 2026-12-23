@@ -34,6 +34,7 @@
    import { fly } from "svelte/transition";
    import { Sparkles } from "lucide-svelte";
    import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { watchFullscreen } from "$lib/stores/window-frame.svelte";
    import { listen } from "@tauri-apps/api/event";
    import { check } from "@tauri-apps/plugin-updater";
    import { relaunch } from "@tauri-apps/plugin-process";
@@ -201,6 +202,7 @@
       const unlistenMenuUpdate = listen("menu:check-for-updates", () => {
          void handleExplicitCheck();
       });
+      const stopWatchingFullscreen = watchFullscreen();
       const unlisten = appWindow.onCloseRequested(async (event) => {
          if (editorDraft.trim() || editorFiles.length > 0) {
             event.preventDefault();
@@ -291,6 +293,7 @@
 
       return () => {
          unlisten.then((f) => f());
+         stopWatchingFullscreen();
          unlistenMenuUpdate.then((f) => f());
          clearInterval(cleanupInterval);
          document.removeEventListener(

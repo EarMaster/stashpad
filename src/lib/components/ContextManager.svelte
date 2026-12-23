@@ -17,6 +17,7 @@
     import { calculateTotalAttachmentSize } from "$lib/utils/format";
 
     import ContextManagerItem from "./ContextManagerItem.svelte";
+    import ViewHeader from "./ViewHeader.svelte";
 
     import { log } from "$lib/utils/log";
     import { isAIUsable } from "$lib/utils/ai-presets";
@@ -200,20 +201,11 @@
 </script>
 
 <div class="h-full flex flex-col bg-background">
-    <!-- Header -->
-    <div
-        data-tauri-drag-region
-        class="flex items-center gap-3 p-4 border-b border-border bg-muted/20 shrink-0"
-    >
-        <button
-            class="p-2 hover:bg-muted rounded-md text-muted-foreground hover:text-foreground transition-colors"
-            onclick={onBack}
-            title={$_("contexts.back")}
-        >
-            ←
-        </button>
-        <h1 class="text-xl font-bold tracking-tight">{$_("contexts.title")}</h1>
-    </div>
+    <ViewHeader
+        title={$_("contexts.title")}
+        backLabel={$_("contexts.back")}
+        {onBack}
+    />
 
     <!-- Content -->
     <div class="flex-1 overflow-y-auto p-4 scrollbar-hide">

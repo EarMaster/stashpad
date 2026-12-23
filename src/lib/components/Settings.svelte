@@ -61,6 +61,7 @@
   import TagBadge from "./TagBadge.svelte";
   import SettingsButton from "./SettingsButton.svelte";
   import UpdateDetails from "./UpdateDetails.svelte";
+  import ViewHeader from "./ViewHeader.svelte";
   import type { UpdateInfo } from "$lib/stores/updater.svelte";
   import { tooltip } from "$lib/actions/tooltip";
   import { openUrl } from "@tauri-apps/plugin-opener";
@@ -569,26 +570,17 @@
 </script>
 
 <div class="h-full flex flex-col bg-background">
-  <div
-    data-tauri-drag-region
-    class="flex items-center gap-3 p-4 border-b border-border bg-muted/20 shrink-0"
-  >
-    <button
-      class="p-2 hover:bg-muted rounded-md text-muted-foreground hover:text-foreground transition-colors"
-      onclick={() => {
-        // Only trigger cleanup for "after-n-days" strategy (not "on-close" which should only run on restart)
-        if (settings.clearCompletedStrategy === "after-n-days") {
-          adapter.triggerAutoCleanup();
-        }
-        onBack();
-      }}
-      title={$_("settings.backToStash")}
-      use:tooltip
-    >
-      ←
-    </button>
-    <h1 class="text-xl font-bold tracking-tight">{$_("settings.title")}</h1>
-  </div>
+  <ViewHeader
+    title={$_("settings.title")}
+    backLabel={$_("settings.backToStash")}
+    onBack={() => {
+      // Only trigger cleanup for "after-n-days" strategy (not "on-close" which should only run on restart)
+      if (settings.clearCompletedStrategy === "after-n-days") {
+        adapter.triggerAutoCleanup();
+      }
+      onBack();
+    }}
+  />
 
   <div class="flex-1 overflow-y-auto p-4 scrollbar-hide">
     <div class="space-y-6 max-w-2xl mx-auto">

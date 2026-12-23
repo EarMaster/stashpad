@@ -552,7 +552,7 @@
   "editor": {
     "saveFailed": "The stash could not be saved",
     "referenceStash": "Reference a stash",
-    "placeholder": "Type your stash here… (Cmd+Enter to save)",
+    "placeholder": "Type your stash here… ({shortcut} to save)",
     "addStash": "Stash",
     "saving": "Saving…",
     "dropFiles": "Drop attachment(s) to stash",

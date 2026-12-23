@@ -552,7 +552,7 @@
   "editor": {
     "saveFailed": "无法保存该暂存项",
     "referenceStash": "引用暂存项",
-    "placeholder": "在此输入暂存内容…（Cmd+Enter 保存）",
+    "placeholder": "在此输入暂存内容…（{shortcut} 保存）",
     "addStash": "暂存",
     "saving": "正在保存…",
     "dropFiles": "拖放附件以暂存",

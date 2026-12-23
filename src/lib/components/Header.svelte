@@ -35,6 +35,10 @@
   import logoIconLight from "../../../assets/stashpad/Icon.svg";
   import logoTypo from "../../../assets/stashpad/Typo.svg";
   import { tooltip } from "$lib/actions/tooltip";
+  import {
+    buttonsOverHeader,
+    systemWindowButtons,
+  } from "$lib/stores/window-frame.svelte";
 
   import { log } from "$lib/utils/log";
   let contextInfo = $state<AppContext>({
@@ -165,6 +169,12 @@
     return () => clearInterval(interval);
   });
 
+  // Same outer height either way: the system's buttons are placed for the middle of 52 px.
+  let size = $derived.by(() => {
+    if (!systemWindowButtons) return "mt-1 h-12 px-4";
+    return buttonsOverHeader() ? "h-[52px] pl-[88px] pr-4" : "h-[52px] px-4";
+  });
+
   function getContextName(id: string) {
     if (id === "default") return $_("common.default");
     return contexts.find((c) => c.id === id)?.name || $_("common.unknown");
@@ -172,7 +182,7 @@
 </script>
 
 <header
-  class="relative flex mt-1 h-12 w-full items-center justify-between border-b border-border bg-background/95 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/60 z-50 select-none"
+  class="relative flex {size} w-full items-center justify-between border-b border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 z-50 select-none"
 >
   <!-- Window Drag Area -->
   <div data-tauri-drag-region class="absolute inset-0 z-0"></div>
@@ -213,9 +223,12 @@
     </div>
   </div>
 
-  <!-- Center: Brand Logo (hidden automatically when narrow) -->
+  <!-- Center: Brand Logo (hidden automatically when narrow, sooner where the system's
+       window buttons push the context name towards it) -->
   <div
-    class="z-10 absolute left-1/2 -translate-x-1/2 hidden sm:flex items-center gap-1.5 shrink-0 select-none cursor-default py-2 pointer-events-none"
+    class="z-10 absolute left-1/2 -translate-x-1/2 hidden {systemWindowButtons
+      ? 'md:flex'
+      : 'sm:flex'} items-center gap-1.5 shrink-0 select-none cursor-default py-2 pointer-events-none"
   >
     <!-- Logo -->
     <img src={logoIcon} alt="{$_('app.name')} Icon" class="h-8 w-8 block" />
@@ -277,22 +290,24 @@
     >
       <SettingsIcon size={16} />
     </button>
-    <div class="w-px h-4 bg-border mx-1"></div>
-    <button
-      class="p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded-md transition-colors pointer-events-auto"
-      onclick={() => getCurrentWindow().minimize()}
-      title={$_("common.minimize")}
-      use:tooltip
-    >
-      <Minus size={16} />
-    </button>
-    <button
-      class="p-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors pointer-events-auto"
-      onclick={() => getCurrentWindow().close()}
-      title={$_("common.close")}
-      use:tooltip
-    >
-      <X size={16} />
-    </button>
+    {#if !systemWindowButtons}
+      <div class="w-px h-4 bg-border mx-1"></div>
+      <button
+        class="p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded-md transition-colors pointer-events-auto"
+        onclick={() => getCurrentWindow().minimize()}
+        title={$_("common.minimize")}
+        use:tooltip
+      >
+        <Minus size={16} />
+      </button>
+      <button
+        class="p-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors pointer-events-auto"
+        onclick={() => getCurrentWindow().close()}
+        title={$_("common.close")}
+        use:tooltip
+      >
+        <X size={16} />
+      </button>
+    {/if}
   </div>
 </header>

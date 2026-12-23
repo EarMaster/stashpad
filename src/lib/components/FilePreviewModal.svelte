@@ -39,6 +39,7 @@
     import { locale } from "$lib/i18n";
     import { tooltip } from "$lib/actions/tooltip";
     import { externalLinks } from "$lib/actions/externalLinks";
+    import { buttonsOverHeader } from "$lib/stores/window-frame.svelte";
 
     import { log } from "$lib/utils/log";
     let {
@@ -305,7 +306,9 @@
         aria-modal="true"
     >
         <div
-            class="relative flex h-full w-full items-center justify-center p-4 md:p-8"
+            class="relative flex h-full w-full items-center justify-center {buttonsOverHeader()
+                ? 'px-4 pt-12 pb-4 md:px-8'
+                : 'p-4 md:p-8'}"
             transition:fade={{ duration: 150 }}
         >
             <!-- Navigation Buttons -->

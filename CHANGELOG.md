@@ -13,6 +13,10 @@ popover, not for the person who wrote the commit.
 
 ### Changed
 
+- **On a Mac, Stashpad has the window buttons every other app has.** Close, minimise and zoom are now
+  the system's own, on the left inside the header, and replace the two that Stashpad drew on the
+  right. The window gets the rounded corners that go with them and can fill the screen. On Windows
+  and Linux everything stays where it was
 - **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
   decided in the part of the app that draws the interface, so a window that hung or was reloaded
   took syncing down with it. It now runs in the background part, and so do downloading attachments,
@@ -38,6 +42,10 @@ popover, not for the person who wrote the commit.
   an account export you had just read back in and an account you had just switched to encryption
 - **"Complete all" completes your stashes again.** It asked for confirmation and then changed
   nothing
+- **The empty editor names the right keys for saving.** It said Cmd+Enter on every system, also on
+  Windows and Linux, where it is Ctrl+Enter
+- A tooltip no longer stays behind in the top left corner when you click a button right after
+  reaching it, as with the gear that opens the settings
 - **Linking a different account sends it all of your stashes.** When a session had expired and you
   linked another account without signing out first, that account only ever received what you changed
   from then on

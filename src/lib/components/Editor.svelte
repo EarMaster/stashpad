@@ -71,6 +71,7 @@
   import { onMount, onDestroy, untrack, tick } from "svelte";
 
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
+  import { buttonsOverHeader } from "$lib/stores/window-frame.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
   import {
     checkAttachmentSizeLimits,
@@ -257,6 +258,7 @@
   const modLabel = isMacPlatform ? "⌘" : "Ctrl+";
   const altLabel = isMacPlatform ? "⌥" : "Alt+";
   const shiftLabel = isMacPlatform ? "⇧" : "Shift+";
+  const enterLabel = isMacPlatform ? "↩" : "Enter";
 
   const adapter = new DesktopStorageAdapter();
 
@@ -1271,7 +1273,7 @@
   bind:this={rootEl}
   data-editor-root
   class="{isExpanded
-    ? 'fixed inset-4 z-50 shadow-2xl'
+    ? `fixed z-50 shadow-2xl ${buttonsOverHeader() ? 'inset-x-4 top-[60px] bottom-4' : 'inset-4'}`
     : 'relative'} flex flex-col rounded-xl border border-border bg-[var(--muted-editor)] text-card-foreground transition-all duration-200 overflow-hidden"
   style={isExpanded ? '' : `min-height: ${minHeightValue}; max-height: ${maxHeightValue};`}
   ondrop={handleDrop}
@@ -1381,7 +1383,7 @@
 
   <textarea
     class="flex-1 bg-transparent resize-none outline-none text-sm p-4 placeholder:text-muted-foreground/50 font-mono min-h-full"
-    placeholder={$_("editor.placeholder")}
+    placeholder={$_("editor.placeholder", { values: { shortcut: `${modLabel}${enterLabel}` } })}
     bind:value={content}
     bind:this={textareaRef}
     onkeydown={handleKeydown}
