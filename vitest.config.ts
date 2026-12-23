@@ -17,7 +17,7 @@ import { svelteTesting } from '@testing-library/svelte/vite';
 import path from 'path';
 
 export default defineConfig({
-    plugins: [svelte({ hot: !process.env.VITEST }), svelteTesting()],
+    plugins: [svelte(), svelteTesting()],
     test: {
         globals: true,
         environment: 'jsdom',
@@ -40,7 +40,7 @@ export default defineConfig({
     },
     resolve: {
         alias: {
-            $lib: path.resolve(__dirname, './src/lib'),
+            $lib: path.resolve(import.meta.dirname, './src/lib'),
         },
     },
 });

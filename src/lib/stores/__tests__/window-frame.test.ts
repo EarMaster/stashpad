@@ -12,6 +12,8 @@
 // See the GNU Affero General Public License for more details.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// Compiled here, before the first test's time starts: loadOn() only runs it again.
+import "../window-frame.svelte";
 
 const window_ = vi.hoisted(() => ({
     fullscreen: false,

@@ -15,6 +15,10 @@ import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import path from 'path';
 
+/** Matches the modules of these packages, whichever way the path separators go. */
+const packages = (...names: string[]) =>
+    new RegExp(`[\\\\/]node_modules[\\\\/](${names.join('|').replaceAll('/', '[\\\\/]')})[\\\\/]`);
+
 export default defineConfig({
     plugins: [svelte()],
     resolve: {
@@ -23,23 +27,31 @@ export default defineConfig({
         },
     },
     build: {
-        rollupOptions: {
+        rolldownOptions: {
             output: {
-                manualChunks: {
-                    // UI framework components
-                    'vendor-ui': ['lucide-svelte', 'svelte-dnd-action', '@thisux/sveltednd'],
-                    // Markdown rendering
-                    'vendor-markdown': ['marked', 'marked-highlight'],
-                    // Syntax highlighting (large — all language grammars)
-                    'vendor-hljs': ['highlight.js'],
-                    // Tauri plugins
-                    'vendor-tauri': [
-                        '@tauri-apps/api',
-                        '@tauri-apps/plugin-dialog',
-                        '@tauri-apps/plugin-autostart',
+                codeSplitting: {
+                    groups: [
+                        // UI framework components
+                        {
+                            name: 'vendor-ui',
+                            test: packages('lucide-svelte', 'svelte-dnd-action', '@thisux/sveltednd'),
+                        },
+                        // Markdown rendering
+                        { name: 'vendor-markdown', test: packages('marked', 'marked-highlight') },
+                        // Syntax highlighting (large — all language grammars)
+                        { name: 'vendor-hljs', test: packages('highlight.js') },
+                        // Tauri plugins
+                        {
+                            name: 'vendor-tauri',
+                            test: packages(
+                                '@tauri-apps/api',
+                                '@tauri-apps/plugin-dialog',
+                                '@tauri-apps/plugin-autostart',
+                            ),
+                        },
+                        // Internationalization
+                        { name: 'vendor-i18n', test: packages('svelte-i18n') },
                     ],
-                    // Internationalization
-                    'vendor-i18n': ['svelte-i18n'],
                 },
             },
         },
