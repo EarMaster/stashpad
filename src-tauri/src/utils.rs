@@ -159,19 +159,38 @@ pub fn ensure_storage_ready() {
     }
 }
 
-/// Longest single on-disk name `reserve_unique_path` will produce, in characters.
+/// Longest single on-disk name `reserve_unique_path` will produce, in bytes.
 ///
 /// Windows caps one path component at 255 UTF-16 units and the parent path eats into
 /// MAX_PATH on top of that, so 200 leaves room for the cache folder nesting and for a
 /// ` (999)` suffix.
-const MAX_FILE_NAME_CHARS: usize = 200;
+const MAX_FILE_NAME_BYTES: usize = 200;
 
 /// How many numbered names are tried before falling back to a random suffix.
 const MAX_UNIQUE_ATTEMPTS: u32 = 999;
 
-/// Take at most `max` characters, never splitting a multi-byte one.
-fn truncate_chars(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
+/// Take at most `max` bytes, never splitting a character.
+fn truncate_bytes(value: &str, max: usize) -> &str {
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Replace what one of the platforms does not allow in a file name.
+///
+/// On every platform, not just on Windows, so that a file can be taken along from any of them.
+pub fn portable_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Split a file name into the part a numeric suffix goes after, and the extension.
@@ -187,7 +206,7 @@ fn split_file_name(name: &str) -> (String, String) {
         .unwrap_or_default();
     let ext = path
         .extension()
-        .map(|e| format!(".{}", truncate_chars(&e.to_string_lossy(), 32)))
+        .map(|e| format!(".{}", truncate_bytes(&e.to_string_lossy(), 32)))
         .unwrap_or_default();
     (stem, ext)
 }
@@ -212,10 +231,12 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
 
     fs::create_dir_all(dir)?;
 
-    // Final component only, so a name carrying a directory prefix cannot escape `dir`.
+    // Final component only, so a name carrying a directory prefix cannot escape `dir`. The name
+    // comes from whatever device the file was attached on, and a `?` or a `:` in it made the
+    // download fail here after every byte had arrived, again and again.
     let base = Path::new(desired_name)
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| portable_file_name(&n.to_string_lossy()))
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "unknown_file".to_string());
 
@@ -226,10 +247,10 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
     // name fails with a "file name too long" error, which is not `AlreadyExists` and would
     // leave the loop below as a hard error rather than a retry.
     let build = |suffix: &str| -> PathBuf {
-        let room = MAX_FILE_NAME_CHARS
-            .saturating_sub(suffix.chars().count() + ext.chars().count())
-            .max(1);
-        dir.join(format!("{}{}{}", truncate_chars(&stem, room), suffix, ext))
+        let room = MAX_FILE_NAME_BYTES
+            .saturating_sub(suffix.len() + ext.len())
+            .max(4);
+        dir.join(format!("{}{}{}", truncate_bytes(&stem, room), suffix, ext))
     };
 
     for attempt in 0..=MAX_UNIQUE_ATTEMPTS {
@@ -249,8 +270,8 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
 
     // A thousand files of one name in a single stash does not happen, but the loop still
     // has to end with a usable path rather than an error.
-    let random = truncate_chars(&uuid::Uuid::new_v4().simple().to_string(), 8);
-    let path = build(&format!(" ({})", random));
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    let path = build(&format!(" ({})", truncate_bytes(&random, 8)));
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1117,6 +1138,29 @@ mod reserve_unique_path_tests {
         assert_ne!(first, second);
         assert!(name_of(&second).chars().count() <= 200);
         assert!(name_of(&second).ends_with(".png"));
+    }
+
+    /// Linux counts bytes, and 200 of these are 600.
+    #[test]
+    fn a_long_name_of_wide_characters_stays_within_the_limit_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = reserve_unique_path(dir.path(), &format!("{}.png", "暂".repeat(200))).unwrap();
+        assert!(name_of(&path).len() <= 200);
+        assert!(name_of(&path).ends_with("暂.png"));
+    }
+
+    #[test]
+    fn a_name_windows_does_not_allow_is_made_to_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("Was ist das?.png", "Was ist das_.png"),
+            ("Bildschirmfoto 10:42:07.png", "Bildschirmfoto 10_42_07.png"),
+            ("a<b>|c*.txt", "a_b__c_.txt"),
+        ] {
+            let path = reserve_unique_path(dir.path(), name).unwrap();
+            assert_eq!(name_of(&path), expected);
+            assert!(path.is_file());
+        }
     }
 
     #[test]

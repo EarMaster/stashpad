@@ -64,6 +64,8 @@
     let unreadableDates = $state(0);
     /** Attachments the document links to that the archive does not hold. */
     let missingAttachments = $state<string[]>([]);
+    /** The folder on this device the import will link the context to. */
+    let projectFolder = $state<string | undefined>();
     /** Why reading or importing failed. Both used to reach only the console. */
     let errorMessage = $state("");
     let isImporting = $state(false);
@@ -228,6 +230,7 @@
             importToken = preview.token;
             unreadableDates = preview.unreadableDates;
             missingAttachments = preview.missingAttachments ?? [];
+            projectFolder = preview.metadata?.projectFolder;
 
             const metadata: Metadata | undefined = preview.metadata
                 ? {
@@ -755,6 +758,14 @@
                                         count: missingAttachments.length,
                                         names: missingAttachments.join(", "),
                                     },
+                                })}
+                            </div>
+                        {/if}
+
+                        {#if projectFolder}
+                            <div class="text-xs text-muted-foreground break-all">
+                                {$_("contexts.importDialog.projectFolder", {
+                                    values: { path: projectFolder },
                                 })}
                             </div>
                         {/if}

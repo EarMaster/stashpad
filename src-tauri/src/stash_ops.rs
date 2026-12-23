@@ -22,11 +22,11 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::db::{next_position_at_end, DbManager, WriteOrigin};
+use crate::db::{next_position_at_end, DbManager, WriteOrigin, NEXT_VERSION};
 use crate::models::{Attachment, StashItem};
 use crate::time::{now_iso, now_ts};
 use crate::uierror::UiError;
@@ -210,10 +210,18 @@ pub fn update(
     check_new_files(&tx, &change.added_attachments, id, cache)?;
     let changed = tx
         .execute(
-            "UPDATE stashes SET content = COALESCE(?2, content), \
-             enhanced_content = COALESCE(?3, enhanced_content), \
-             updated_at = ?4, pending_sync = 1 WHERE id = ?1 AND deleted = 0",
-            params![id, change.content, change.enhanced_content, now_ts()],
+            &format!(
+                "UPDATE stashes SET content = COALESCE(:content, content), \
+                 enhanced_content = COALESCE(:enhanced, enhanced_content), \
+                 updated_at = {}, pending_sync = 1 WHERE id = :id AND deleted = 0",
+                NEXT_VERSION
+            ),
+            named_params! {
+                ":id": id,
+                ":content": change.content,
+                ":enhanced": change.enhanced_content,
+                ":now": now_ts(),
+            },
         )
         .map_err(failed)?;
     if changed == 0 {
@@ -243,14 +251,20 @@ pub fn update(
         paths.push(path);
     }
 
+    let unused = unused_files(&tx, paths).map_err(failed)?;
+    tx.commit().map_err(failed)?;
+    Ok(unused)
+}
+
+/// Which of the files of removed attachments can go. Rows from before names were made unique
+/// can share one.
+pub fn unused_files(conn: &Connection, paths: Vec<String>) -> rusqlite::Result<Vec<PathBuf>> {
     let mut unused = Vec::new();
     for path in paths {
-        // Rows from before names were made unique can share a file.
-        if !path.trim().is_empty() && !is_used(&tx, &path).map_err(failed)? {
+        if !path.trim().is_empty() && !is_used(conn, &path)? {
             unused.push(PathBuf::from(path));
         }
     }
-    tx.commit().map_err(failed)?;
     Ok(unused)
 }
 
@@ -265,9 +279,12 @@ pub fn remove_attachment(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     )?;
     // The stash itself has to be sent, because that is what carries its attachments.
     conn.execute(
-        "UPDATE stashes SET updated_at = ?2, pending_sync = 1 \
-         WHERE id = (SELECT stash_id FROM attachments WHERE id = ?1)",
-        params![id, now_ts()],
+        &format!(
+            "UPDATE stashes SET updated_at = {}, pending_sync = 1 \
+             WHERE id = (SELECT stash_id FROM attachments WHERE id = :id)",
+            NEXT_VERSION
+        ),
+        named_params! { ":id": id, ":now": now_ts() },
     )?;
     conn.execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
     Ok(())
@@ -297,8 +314,12 @@ pub fn attach(db: &mut DbManager, att: &Attachment) -> Result<(), UiError> {
     // The stash itself has to be sent, because that is what carries its attachments.
     let changed = tx
         .execute(
-            "UPDATE stashes SET updated_at = ?2, pending_sync = 1 WHERE id = ?1 AND deleted = 0",
-            params![att.stash_id, now_ts()],
+            &format!(
+                "UPDATE stashes SET updated_at = {}, pending_sync = 1 \
+                 WHERE id = :id AND deleted = 0",
+                NEXT_VERSION
+            ),
+            named_params! { ":id": att.stash_id, ":now": now_ts() },
         )
         .map_err(failed)?;
     if changed == 0 {
@@ -347,13 +368,22 @@ pub fn set_completed(
     }
 
     let position = place.position(&db.conn).map_err(failed)?;
-    let now = now_ts();
     db.conn
         .execute(
-            "UPDATE stashes SET completed = ?2, completed_at = ?3, updated_at = ?4, \
-             pending_sync = 1, position = ?5, position_updated_at = ?4, pending_position = 1 \
-             WHERE id = ?1",
-            params![id, completed, completed.then(now_iso), now, position],
+            &format!(
+                "UPDATE stashes SET completed = :completed, completed_at = :at, \
+                 updated_at = {}, pending_sync = 1, position = :position, \
+                 position_updated_at = MAX(:now, COALESCE(position_updated_at, 0) + 1), \
+                 pending_position = 1 WHERE id = :id",
+                NEXT_VERSION
+            ),
+            named_params! {
+                ":id": id,
+                ":completed": completed,
+                ":at": completed.then(now_iso),
+                ":now": now_ts(),
+                ":position": position,
+            },
         )
         .map_err(failed)?;
     Ok(())
@@ -368,8 +398,12 @@ pub fn move_to(db: &mut DbManager, id: &str, context_id: &str) -> Result<(), UiE
     }
     db.conn
         .execute(
-            "UPDATE stashes SET context_id = ?2, updated_at = ?3, pending_sync = 1 WHERE id = ?1",
-            params![id, context_id, now_ts()],
+            &format!(
+                "UPDATE stashes SET context_id = :context, updated_at = {}, pending_sync = 1 \
+                 WHERE id = :id",
+                NEXT_VERSION
+            ),
+            named_params! { ":id": id, ":context": context_id, ":now": now_ts() },
         )
         .map_err(failed)?;
     Ok(())
@@ -390,6 +424,12 @@ pub fn copy_with_files(
 ) -> Result<StashItem, UiError> {
     let id = Uuid::new_v4().to_string();
     let folder = cache.join(safe_component(context_id)).join(&id);
+    // A recorded path outside the cache is not one of ours. Copied, its content would become an
+    // attachment and be uploaded, whatever file it is.
+    let foreign = |att: &&Attachment| !is_inside(cache, Path::new(&att.file_path));
+    if let Some(att) = source.attachments.iter().find(foreign) {
+        return Err(format!("{} is not in the attachment cache", att.file_name).into());
+    }
     let attachments = copy_files(&source.attachments, &id, &folder).inspect_err(|_| {
         // The folder is this copy's alone.
         let _ = fs::remove_dir_all(&folder);
@@ -432,6 +472,15 @@ fn copy_files(
 /// Make an id safe to use as the name of a folder.
 pub fn safe_component(value: &str) -> String {
     value.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '.'], "_")
+}
+
+/// Remove files that no attachment refers to any more, as far as they are in `cache`.
+pub fn delete_files(cache: &Path, files: &[PathBuf]) {
+    for path in files.iter().filter(|path| is_inside(cache, path)) {
+        if let Err(e) = fs::remove_file(path) {
+            log::warn!("Could not remove {}: {}", path.display(), e);
+        }
+    }
 }
 
 /// Remove what `cache` holds for these stashes. Looks in every context: a stash that was moved

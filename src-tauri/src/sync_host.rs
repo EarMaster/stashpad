@@ -93,6 +93,12 @@ impl Drop for SyncAfter {
     }
 }
 
+impl Host {
+    fn user_id(&self) -> String {
+        crate::sync::account_id(&self.settings)
+    }
+}
+
 impl SyncBackend for Host {
     fn config(&self) -> Option<CloudConfig> {
         self.settings.lock_settings().cloud_config.clone()
@@ -143,6 +149,37 @@ impl SyncBackend for Host {
 
     fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError> {
         db(self.db.lock_db().claim_pending_positions())
+    }
+
+    fn queue_everything(&self) -> Result<(), UiError> {
+        // An encrypted account may already hold them unsealed, and is never done converting
+        // as long as it does.
+        let with_intro = crate::e2ee_session::is_encrypted(&self.user_id());
+        db(self.db.lock_db().queue_everything(with_intro))
+    }
+
+    fn drop_attachments(&self, ids: &[String]) -> Result<usize, UiError> {
+        let (files, rows) = db(self.db.lock_db().delete_removed_attachments(ids))?;
+        crate::stash_ops::delete_files(&crate::stashes::cache_dir(), &files);
+        Ok(rows)
+    }
+
+    fn forget_uploads(&self, ids: &[String]) -> Result<(), UiError> {
+        db(self.db.lock_db().forget_uploads(ids))
+    }
+
+    fn delete_vanished(&self, stashes: &[String], contexts: &[String]) -> Result<usize, UiError> {
+        let deleted = db(self.db.lock_db().delete_vanished(stashes, contexts))?;
+        crate::stash_ops::remove_files(&crate::stashes::cache_dir(), &deleted);
+        Ok(deleted.len())
+    }
+
+    fn may_open_more(&self) -> bool {
+        crate::e2ee_session::may_open_more(&self.user_id())
+    }
+
+    fn note_records(&self, unreadable: &[String], readable: &[String], everything: bool) -> usize {
+        crate::e2ee_session::note_records(&self.user_id(), unreadable, readable, everything)
     }
 
     fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>, UiError> {

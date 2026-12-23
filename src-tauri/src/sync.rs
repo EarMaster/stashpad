@@ -59,11 +59,16 @@ const ERROR_SNIPPET_CHARS: usize = 100;
 /// as a code, the interface can switch to its upgrade state instead of showing a sync error
 /// it would then retry on every cycle.
 fn coded_refusal(status: reqwest::StatusCode, body: &str) -> Option<UiError> {
-    if status != reqwest::StatusCode::FORBIDDEN {
+    if status != reqwest::StatusCode::FORBIDDEN && status != reqwest::StatusCode::GONE {
         return None;
     }
     let json: serde_json::Value = serde_json::from_str(body).ok()?;
     match json["code"].as_str()? {
+        // Taken out on another device while this one still had it. The engine drops it here.
+        "attachment_removed" => Some(UiError::new(
+            "cloud.attachment_removed",
+            "This attachment was removed on another device.",
+        )),
         "subscription_required" => Some(UiError::new(
             "cloud.subscription_required",
             "Cloud sync needs a subscription.",
@@ -318,6 +323,42 @@ pub async fn exchange_link_code_api(
     let mut return_config = config;
     return_config.access_token = None;
     Ok(return_config)
+}
+
+/// End this installation's session on the server, before the token is forgotten here.
+///
+/// Every token this installation was given, not only the current one. Linking it again later
+/// brings it back. Does not hold up signing out for long when the server cannot be reached.
+pub(crate) async fn revoke_this_installation(
+    settings_state: &Arc<SettingsState>,
+) -> Result<(), UiError> {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+    let (endpoint, token) = {
+        let settings = settings_state.lock_settings();
+        let Some(config) = settings.cloud_config.as_ref() else {
+            return Ok(());
+        };
+        let Some(token) = config.access_token.clone() else {
+            return Ok(());
+        };
+        (config.endpoint.clone(), token)
+    };
+    let device_id = crate::utils::get_device_id(None).await?;
+    let response = api_client()?
+        .delete(format!(
+            "{}/account/devices/{}",
+            endpoint.trim_end_matches('/'),
+            device_id
+        ))
+        .header("Authorization", format!("Bearer {}", token))
+        .timeout(PATIENCE)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("the server answered {}", response.status()).into());
+    }
+    Ok(())
 }
 
 /// The id of the linked account, or nothing.
@@ -806,6 +847,28 @@ pub async fn upload_attachment_to_cloud(
     Ok(true)
 }
 
+/// Where the key of a file that is about to be downloaded is: in the descriptor the server
+/// keeps, or in the one a sync left in the row.
+///
+/// The row loses its descriptor to the real name with the first download, and a device that
+/// uploaded the file never had it there. So the server's comes first. One that sends none, on
+/// an encrypted account, leaves no way to tell what the file is. Saved as it is, the encrypted
+/// bytes would pass for the picture.
+fn file_descriptor<'a>(
+    from_server: Option<&'a str>,
+    in_row: &'a str,
+    encrypted: bool,
+) -> Result<&'a str, UiError> {
+    match from_server {
+        Some(name) => Ok(name),
+        None if encrypted && !crate::envelope::is_envelope(in_row) => Err(UiError::new(
+            "e2ee.attachment_undecryptable",
+            "The server did not say how this file is encrypted",
+        )),
+        None => Ok(in_row),
+    }
+}
+
 /// Download an attachment's bytes from the cloud into the local cache.
 ///
 /// Sync previously only ever uploaded. A device receiving a stash got attachment
@@ -883,6 +946,12 @@ pub async fn download_attachment_from_cloud(
     let download_url = data["downloadUrl"]
         .as_str()
         .ok_or_else(|| "No download URL in response".to_string())?;
+    let descriptor = file_descriptor(
+        data["fileName"].as_str(),
+        &file_name,
+        crate::e2ee_session::is_encrypted(&account_id(settings_state)),
+    )?
+    .to_string();
 
     let file_resp = client
         .get(download_url)
@@ -916,33 +985,13 @@ pub async fn download_attachment_from_cloud(
     };
 
     let details =
-        crate::e2ee_session::open_attachment_metadata(&file_name, &attachment_id, &user_id)?;
+        crate::e2ee_session::open_attachment_metadata(&descriptor, &attachment_id, &user_id)?;
 
-    let (bytes, file_name) = match details {
-        Some(details) => {
-            let plaintext = crate::e2ee_session::open_attachment_bytes(&details, &bytes)?;
-            let name = details.file_name.clone();
-
-            // The row still carries the sealed descriptor in its name column, so put the
-            // real values back now that they are known. Other devices did the same on their
-            // own merge; this is simply where this one finds out.
-            let db = state.lock_db();
-            db.conn
-                .execute(
-                    "UPDATE attachments SET file_name = ?1, mime_type = ?2, syntax = ?3, \
-                     file_size = ?4 WHERE id = ?5",
-                    params![
-                        name,
-                        details.mime_type,
-                        details.syntax,
-                        details.plaintext_size,
-                        attachment_id
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-
-            (plaintext, name)
-        }
+    let (bytes, file_name) = match &details {
+        Some(details) => (
+            crate::e2ee_session::open_attachment_bytes(details, &bytes)?,
+            details.file_name.clone(),
+        ),
         None => (bytes.to_vec(), file_name),
     };
 
@@ -1015,6 +1064,25 @@ pub async fn download_attachment_from_cloud(
 
     {
         let db = state.lock_db();
+        // The row still carries the sealed descriptor in its name column, so put the real
+        // values there. Only now that the file is in place: the descriptor holds the key, and
+        // overwritten any earlier, a download that failed on a full disk could not be tried
+        // again.
+        if let Some(details) = &details {
+            db.conn
+                .execute(
+                    "UPDATE attachments SET file_name = ?1, mime_type = ?2, syntax = ?3, \
+                     file_size = ?4 WHERE id = ?5",
+                    params![
+                        details.file_name,
+                        details.mime_type,
+                        details.syntax,
+                        details.plaintext_size,
+                        attachment_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         // uploaded_at is set too: the bytes demonstrably already exist in the cloud, so
         // this device must not push them back up.
         db.conn
@@ -1173,6 +1241,9 @@ pub fn connect_websocket(
         const HEALTHY_CONNECTION: std::time::Duration = std::time::Duration::from_secs(60);
 
         let mut retry_backoff = 1;
+        // Whether there was a time without a connection. Nobody is told afterwards what was
+        // announced during it, so it has to be asked for.
+        let mut was_disconnected = false;
 
         loop {
             log::info!("[WebSocket] Attempting to connect to {}", ws_endpoint);
@@ -1227,6 +1298,9 @@ pub fn connect_websocket(
                                 ),
                             }
                         });
+                    }
+                    if was_disconnected {
+                        on_remote_change(None);
                     }
                     let connected_at = std::time::Instant::now();
 
@@ -1288,6 +1362,7 @@ pub fn connect_websocket(
                 }
             }
 
+            was_disconnected = true;
             // Exponential backoff, max 60 seconds
             log::info!("[WebSocket] Reconnecting in {} seconds...", retry_backoff);
             tokio::time::sleep(std::time::Duration::from_secs(retry_backoff)).await;
@@ -1699,7 +1774,8 @@ async fn reencrypt_attachment(
     e2ee_post(
         settings,
         &format!("/attachments/{}/rekey/confirm", id),
-        serde_json::json!({}),
+        // Another device may have proposed a version of its own by now, with another key.
+        serde_json::json!({ "proposalId": proposal["proposalId"] }),
     )
     .await?;
     Ok(true)

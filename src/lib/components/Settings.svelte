@@ -781,6 +781,13 @@
                         {/if}
                       </span>
                     </div>
+                  {:else if syncDisplay.current === "success" && syncStatusDetail}
+                    <!-- It went through, and something in the cloud is still not here. -->
+                    <div class="pl-3 text-amber-600 dark:text-amber-500">
+                      {$_(syncStatusDetail.key, {
+                        values: syncStatusDetail.values,
+                      })}
+                    </div>
                   {/if}
 
                   <!-- Storage usage. Only meaningful with a subscription: without one

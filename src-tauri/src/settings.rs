@@ -744,6 +744,15 @@ fn keep_backend_fields(incoming: &mut Settings, current: &Settings) {
 /// logout needs its own command that erases it explicitly.
 #[tauri::command]
 pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), UiError> {
+    // While there still is a token to ask with. Without this a copy of it, in a backup say,
+    // went on working for weeks after signing out here.
+    if let Err(e) = crate::sync::revoke_this_installation(&state).await {
+        log::warn!(
+            "Could not end this installation's session on the server: {}",
+            e
+        );
+    }
+
     // Clear under the lock, then release it before touching the credential store. The
     // lock used to be held across a blocking delete and a full settings write, so every
     // other command that reads settings blocked its own worker waiting on it.

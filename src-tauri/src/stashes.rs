@@ -61,15 +61,7 @@ pub async fn update_stash(
         return Ok(());
     }
     run_blocking(move || {
-        let cache = cache_dir();
-        for path in unused {
-            if !stash_ops::is_inside(&cache, &path) {
-                continue;
-            }
-            if let Err(e) = fs::remove_file(&path) {
-                log::warn!("Could not remove {}: {}", path.display(), e);
-            }
-        }
+        stash_ops::delete_files(&cache_dir(), &unused);
         Ok(())
     })
     .await

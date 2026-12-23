@@ -38,13 +38,40 @@ pub enum WriteOrigin {
 }
 
 impl WriteOrigin {
-    /// Resolve the `updated_at` to persist for this write.
+    /// Resolve the `updated_at` to persist for this write. For a local edit the statement
+    /// that writes it has to go past what is stored as well, see [`NEXT_VERSION`].
     fn stamp(self, supplied: Option<u64>) -> u64 {
         match self {
             WriteOrigin::LocalEdit => now_ts(),
             WriteOrigin::SyncImport => supplied.unwrap_or_else(now_ts),
         }
     }
+}
+
+/// The time of a local change: now, but always later than the version it was made to.
+///
+/// That one can carry the time of a device whose clock is ahead, or of an edit made within
+/// the same second. A change stamped with only the time here is then no newer than what the
+/// server has, so it is thrown away there while this device goes on showing it. A fragment
+/// for a statement that binds the current time as `:now`.
+pub(crate) const NEXT_VERSION: &str = "MAX(:now, COALESCE(updated_at, 0) + 1)";
+
+/// The notes a new installation starts with.
+const INTRO_NOTES: [&str; 2] = [
+    "Install Stashpad and start it ✓",
+    "Create a context for your project",
+];
+
+/// Whether a row of `stashes` is one of [`INTRO_NOTES`] that nobody has touched.
+///
+/// Every installation makes its own, so sending them would add two more to an account with
+/// each device that is linked, and hand an assistant "Create a context" as its next task.
+fn is_untouched_intro() -> String {
+    format!(
+        "(context_id = 'default' AND enhanced_content IS NULL AND content IN ('{}') \
+          AND ABS(COALESCE(updated_at, 0) - CAST(strftime('%s', created_at) AS INTEGER)) <= 1)",
+        INTRO_NOTES.join("', '")
+    )
 }
 
 /// Upsert for a stash row, shared by the single- and multi-row writers so their column
@@ -73,7 +100,9 @@ const STASH_UPSERT_SQL: &str = r#"
         completed=excluded.completed,
         completed_at=excluded.completed_at,
         position=excluded.position,
-        updated_at=excluded.updated_at,
+        updated_at=CASE WHEN excluded.pending_sync > 0
+            THEN MAX(excluded.updated_at, COALESCE(stashes.updated_at, 0) + 1)
+            ELSE excluded.updated_at END,
         deleted=excluded.deleted,
         pending_sync=excluded.pending_sync,
         position_updated_at=CASE WHEN excluded.position_updated_at > 0
@@ -469,10 +498,10 @@ impl DbManager {
             )?;
             self.conn.execute(
                 &format!(
-                    "UPDATE stashes SET deleted = 1, updated_at = ?1, pending_sync = 1 WHERE {}",
-                    IN_A_DELETED_CONTEXT
+                    "UPDATE stashes SET deleted = 1, updated_at = {}, pending_sync = 1 WHERE {}",
+                    NEXT_VERSION, IN_A_DELETED_CONTEXT
                 ),
-                params![now_ts()],
+                rusqlite::named_params! { ":now": now_ts() },
             )?;
         }
 
@@ -574,20 +603,22 @@ impl DbManager {
         if !exists {
             let now = crate::time::now_iso();
 
-            // Create default context with empty rules
+            // As old as can be, so that whatever an account already has wins over it. Made
+            // now, it was the newest version there is, and linking another device emptied the
+            // description somebody had given this context.
             self.conn.execute(
-                "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted) VALUES ('default', 'Default', '[]', ?1, ?2, 0)",
-                params![now, now_ts()],
+                "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted, pending_sync) VALUES ('default', 'Default', '[]', ?1, 1, 0, 0)",
+                params![now],
             )?;
 
             // Create starter stashes to help new users
             // Completed stash: "Install Stashpad and start it"
             let completed_stash_id = uuid::Uuid::new_v4().to_string();
             self.conn.execute(
-                "INSERT INTO stashes (id, context_id, content, files, created_at, completed, completed_at, position, updated_at, deleted) VALUES (?1, 'default', ?2, '[]', ?3, 1, ?3, 1.0, ?4, 0)",
+                "INSERT INTO stashes (id, context_id, content, files, created_at, completed, completed_at, position, updated_at, deleted, pending_sync) VALUES (?1, 'default', ?2, '[]', ?3, 1, ?3, 1.0, ?4, 0, 0)",
                 params![
                     completed_stash_id,
-                    "Install Stashpad and start it ✓",
+                    INTRO_NOTES[0],
                     now,
                     now_ts()
                 ],
@@ -596,10 +627,10 @@ impl DbManager {
             // Active stash: "Create a context for your project"
             let active_stash_id = uuid::Uuid::new_v4().to_string();
             self.conn.execute(
-                "INSERT INTO stashes (id, context_id, content, files, created_at, completed, completed_at, position, updated_at, deleted) VALUES (?1, 'default', ?2, '[]', ?3, 0, NULL, 2.0, ?4, 0)",
+                "INSERT INTO stashes (id, context_id, content, files, created_at, completed, completed_at, position, updated_at, deleted, pending_sync) VALUES (?1, 'default', ?2, '[]', ?3, 0, NULL, 2.0, ?4, 0, 0)",
                 params![
                     active_stash_id,
-                    "Create a context for your project",
+                    INTRO_NOTES[1],
                     now,
                     now_ts()
                 ],
@@ -813,7 +844,7 @@ impl DbManager {
         };
 
         self.conn.execute(
-            "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted, description, pending_sync) VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?6, ?8)",
+            "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted, description, pending_sync) VALUES (?1, ?2, ?3, ?4, CASE WHEN ?8 THEN MAX(?5, COALESCE((SELECT updated_at FROM contexts WHERE id = ?1), 0) + 1) ELSE ?5 END, ?7, ?6, ?8)",
             params![
                 ctx.id,
                 name,
@@ -890,8 +921,11 @@ impl DbManager {
         }
 
         self.conn.execute(
-            "UPDATE contexts SET deleted = 1, updated_at = ?2, pending_sync = 1 WHERE id = ?1",
-            params![id, now_ts()],
+            &format!(
+                "UPDATE contexts SET deleted = 1, updated_at = {}, pending_sync = 1 WHERE id = :id",
+                NEXT_VERSION
+            ),
+            rusqlite::named_params! { ":id": id, ":now": now_ts() },
         )?;
         self.enforce_context_rules()
     }
@@ -1120,6 +1154,101 @@ impl DbManager {
         Ok(stashes + contexts)
     }
 
+    /// Queue everything for an account that has none of it yet, or not any more: records,
+    /// deletions and the order of the stashes.
+    ///
+    /// `with_intro` also sends the untouched [`INTRO_NOTES`].
+    pub fn queue_everything(&mut self, with_intro: bool) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "UPDATE stashes SET pending_sync = 1 WHERE pending_sync = 0;
+             UPDATE contexts SET pending_sync = 1 WHERE pending_sync = 0;
+             UPDATE stashes SET pending_position = 1
+              WHERE deleted = 0 AND pending_position = 0 AND position_updated_at > 0;
+             UPDATE contexts SET updated_at = 1
+              WHERE id = 'default' AND COALESCE(description, '') = '';",
+        )?;
+        if !with_intro {
+            tx.execute(
+                &format!(
+                    "UPDATE stashes SET pending_sync = 0, pending_position = 0 WHERE {}",
+                    is_untouched_intro()
+                ),
+                [],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Delete attachments that were removed on another device. Returns the files nothing
+    /// refers to any more, for the caller to delete, and how many rows there were.
+    pub fn delete_removed_attachments(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(Vec<std::path::PathBuf>, usize)> {
+        let tx = self.conn.transaction()?;
+        let mut paths = Vec::new();
+        for id in ids {
+            let path: Option<String> = tx
+                .query_row(
+                    "DELETE FROM attachments WHERE id = ?1 RETURNING file_path",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            paths.extend(path);
+            tx.execute("DELETE FROM removed_attachments WHERE id = ?1", params![id])?;
+        }
+        let rows = paths.len();
+        let unused = stash_ops::unused_files(&tx, paths)?;
+        tx.commit()?;
+        Ok((unused, rows))
+    }
+
+    /// Have these attachments uploaded again: the account does not hold them.
+    pub fn forget_uploads(&mut self, ids: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE attachments SET uploaded_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Remove records that were deleted elsewhere so long ago that the server has forgotten
+    /// the deletion. What still waits to be sent stays, and so does a context with something
+    /// in it. Returns the stashes that went, so the caller can remove their files.
+    ///
+    /// The rows go for good, unlike with a deletion made here: nobody has to hear about it.
+    pub fn delete_vanished(
+        &mut self,
+        stashes: &[String],
+        contexts: &[String],
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let delete_stash = format!(
+            "DELETE FROM stashes WHERE id = ?1 AND pending_sync = 0 AND NOT {}",
+            is_untouched_intro()
+        );
+        let mut gone = Vec::new();
+        for id in stashes {
+            if tx.execute(&delete_stash, params![id])? > 0 {
+                gone.push(id.clone());
+            }
+        }
+        for id in contexts {
+            tx.execute(
+                "DELETE FROM contexts WHERE id = ?1 AND id != 'default' AND pending_sync = 0 \
+                 AND NOT EXISTS (SELECT 1 FROM stashes WHERE context_id = ?1 AND deleted = 0)",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
+
     /// How much of the conversion sweep is left, and how big the corpus is.
     ///
     /// Returns `(remaining, total)` over live stashes and contexts together. Records in
@@ -1346,7 +1475,11 @@ impl DbManager {
                 continue;
             }
 
-            let files_json = serde_json::to_string(&stash.files).unwrap_or_default();
+            // Paths, so for the same reason as an attachment's below never from sync.
+            let files_json = match origin {
+                WriteOrigin::SyncImport => "[]".to_string(),
+                WriteOrigin::LocalEdit => serde_json::to_string(&stash.files).unwrap_or_default(),
+            };
 
             let existing_pos = read_position(&tx, &stash.id)?;
 
@@ -1526,9 +1659,12 @@ impl DbManager {
         let tx = self.conn.transaction()?;
         for id in ids {
             tx.execute(
-                "UPDATE stashes SET deleted = 1, updated_at = ?2, pending_sync = 1 \
-                 WHERE id = ?1 AND deleted = 0",
-                params![id, now_ts()],
+                &format!(
+                    "UPDATE stashes SET deleted = 1, updated_at = {}, pending_sync = 1 \
+                     WHERE id = :id AND deleted = 0",
+                    NEXT_VERSION
+                ),
+                rusqlite::named_params! { ":id": id, ":now": now_ts() },
             )?;
             tx.execute(
                 "UPDATE attachments SET file_path = '' WHERE stash_id = ?1",
@@ -1554,7 +1690,8 @@ impl DbManager {
         for (i, id) in ids.iter().enumerate() {
             let pos = i as f64;
             tx.execute(
-                "UPDATE stashes SET position = ?2, position_updated_at = ?3, pending_position = 1 \
+                "UPDATE stashes SET position = ?2, pending_position = 1, \
+                  position_updated_at = MAX(?3, COALESCE(position_updated_at, 0) + 1) \
                   WHERE id = ?1 AND position IS NOT ?2",
                 params![id, pos, now],
             )?;
@@ -1566,9 +1703,16 @@ impl DbManager {
     /// Mark everything still open in a context as completed. Returns how many there were.
     pub fn complete_open_stashes(&mut self, context_id: &str) -> Result<usize> {
         self.conn.execute(
-            "UPDATE stashes SET completed = 1, completed_at = ?2, updated_at = ?3, pending_sync = 1 \
-             WHERE completed = 0 AND deleted = 0 AND context_id = ?1",
-            params![context_id, crate::time::now_iso(), now_ts()],
+            &format!(
+                "UPDATE stashes SET completed = 1, completed_at = :at, updated_at = {}, \
+                 pending_sync = 1 WHERE completed = 0 AND deleted = 0 AND context_id = :context",
+                NEXT_VERSION
+            ),
+            rusqlite::named_params! {
+                ":context": context_id,
+                ":at": crate::time::now_iso(),
+                ":now": now_ts(),
+            },
         )
     }
 }
@@ -2707,7 +2851,10 @@ mod tests {
             syntax: None,
             created_at: crate::time::now_iso(),
         });
+        // The list from before attachments had rows of their own names files as well.
+        stash.files = vec!["/home/user/.ssh/id_ed25519".to_string()];
         db.import_stashes(&vec![stash]).unwrap();
+        assert!(db.get_stash(id).unwrap().unwrap().files.is_empty());
 
         let path: String = db
             .conn
@@ -3258,6 +3405,117 @@ mod tests {
             1,
             "and it still has to be sent"
         );
+    }
+
+    /// The other device's clock may be ahead, or its edit from this very second.
+    #[test]
+    fn a_change_is_always_newer_than_the_version_it_was_made_to() {
+        const C1: &str = "00000000-0000-4000-8000-0000000000c1";
+        const ID: &str = "00000000-0000-4000-8000-0000000000e1";
+        let mut db = create_test_db();
+        let ahead = now_ts() + 500;
+        db.import_stashes(&vec![stash_with_updated_at(ID, "theirs", Some(ahead))])
+            .unwrap();
+
+        let edited = stash_with_updated_at(ID, "mine", None);
+        db.save_stash(&edited, None, WriteOrigin::LocalEdit)
+            .unwrap();
+        assert_eq!(stored_updated_at(&db, ID), ahead + 1);
+        db.complete_open_stashes("default").unwrap();
+        assert_eq!(stored_updated_at(&db, ID), ahead + 2);
+        db.delete_stashes(&[ID.to_string()]).unwrap();
+        assert_eq!(stored_updated_at(&db, ID), ahead + 3);
+
+        let mut context = plain_context(C1, false);
+        context.updated_at = Some(ahead);
+        db.import_contexts(&[context.clone()]).unwrap();
+        db.save_context(&context, WriteOrigin::LocalEdit).unwrap();
+        db.delete_context(C1).unwrap();
+        let stamp: u64 = db
+            .conn
+            .query_row(
+                "SELECT updated_at FROM contexts WHERE id = '00000000-0000-4000-8000-0000000000c1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, ahead + 2);
+    }
+
+    #[test]
+    fn everything_is_queued_except_the_untouched_notes() {
+        const ID: &str = "00000000-0000-4000-8000-0000000000e2";
+        let mut db = create_test_db();
+        db.save_stash(
+            &stash_with_updated_at(ID, "mine", None),
+            None,
+            WriteOrigin::LocalEdit,
+        )
+        .unwrap();
+        db.conn
+            .execute(
+                "UPDATE stashes SET pending_sync = 0, pending_position = 0",
+                [],
+            )
+            .unwrap();
+
+        db.queue_everything(false).unwrap();
+        let queued = |db: &mut DbManager| db.claim_pending_stashes().unwrap().len();
+        assert_eq!(queued(&mut db), 1);
+        assert_eq!(db.claim_pending_positions().unwrap().len(), 1);
+
+        // One that was edited is the user's own.
+        db.conn
+            .execute(
+                "UPDATE stashes SET updated_at = updated_at + 60 WHERE content LIKE 'Create a%'",
+                [],
+            )
+            .unwrap();
+        db.queue_everything(false).unwrap();
+        assert_eq!(queued(&mut db), 2);
+        db.queue_everything(true).unwrap();
+        assert_eq!(queued(&mut db), 3);
+    }
+
+    #[test]
+    fn what_vanished_goes_unless_it_still_has_to_be_sent() {
+        const C1: &str = "00000000-0000-4000-8000-0000000000c1";
+        const C2: &str = "00000000-0000-4000-8000-0000000000c2";
+        let ids = [
+            "00000000-0000-4000-8000-0000000000f1",
+            "00000000-0000-4000-8000-0000000000f2",
+            "00000000-0000-4000-8000-0000000000f3",
+        ];
+        let mut db = create_test_db();
+        db.import_contexts(&[plain_context(C1, false), plain_context(C2, false)])
+            .unwrap();
+        let mut stashes: Vec<StashItem> = ids
+            .iter()
+            .map(|id| stash_with_updated_at(id, "text", Some(5)))
+            .collect();
+        stashes[0].context_id = C1.into();
+        stashes[2].context_id = C2.into();
+        db.import_stashes(&stashes).unwrap();
+        db.conn
+            .execute(
+                "UPDATE stashes SET pending_sync = 1 WHERE id = ?1",
+                params![ids[2]],
+            )
+            .unwrap();
+
+        let all: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let contexts = [C1, C2, "default"].map(String::from);
+        let gone = db.delete_vanished(&all, &contexts).unwrap();
+        assert_eq!(gone, all[..2]);
+        assert!(db.get_stash(ids[2]).unwrap().is_some());
+        let mut left: Vec<String> = db
+            .get_contexts()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, [C2, "default"]);
     }
 
     #[test]

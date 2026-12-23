@@ -35,7 +35,7 @@
 //! is lost for good rather than temporarily. So an unopenable record is dropped from the
 //! merge and reported, never substituted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -64,23 +64,130 @@ struct HeldKey {
 /// The content key, once something has unwrapped it.
 static HELD: Mutex<Option<HeldKey>> = Mutex::new(None);
 
-/// The account the server has said finished converting.
+/// What this installation has seen of an account's encryption, kept across restarts.
 ///
-/// While an account is `migrating`, plaintext and sealed records legitimately coexist, so
-/// a plaintext field is left as it is. Once it is `sealed` nothing plaintext should ever
-/// arrive again, and one that does is either a bug or a server injecting content it was
-/// never able to seal - accepting it would let the server write into an encrypted account
-/// at will. So an account only ever goes one way within a session, and signing out does not
-/// undo it: a sync that is still running must not fall back to sending plaintext.
-static SEALED: Mutex<Option<String>> = Mutex::new(None);
+/// The first two only ever become true. Encryption cannot be switched off again, so a server
+/// that says otherwise is not to be believed: it would be asking for everything in the clear.
+/// Nothing in here is secret, and it has to be readable while the credential store is not, so
+/// the file is an ordinary one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct AccountMark {
+    /// The account has a content key, whether or not this installation has it too. From then
+    /// on nothing leaves here unsealed.
+    encrypted: bool,
+    /// The account has finished converting. Until then plaintext and sealed records
+    /// legitimately coexist, so a plaintext field is left as it is. Afterwards one that
+    /// arrives is either a bug or a server injecting content it was never able to seal, and
+    /// accepting it would let the server write into an encrypted account at will.
+    sealed: bool,
+    /// Records of the cloud that did not open here.
+    unreadable: BTreeSet<String>,
+    /// The key they did not open with, by its fingerprint.
+    unreadable_with: Option<String>,
+}
+
+/// The marks by user id. `None` until they are read.
+static MARKS: Mutex<Option<HashMap<String, AccountMark>>> = Mutex::new(None);
+
+fn marks_path() -> PathBuf {
+    get_app_dir().join("account_marks.json")
+}
+
+/// Run `body` on an account's mark, and write the marks down if it changed anything.
+fn with_mark<T>(user_id: &str, body: impl FnOnce(&mut AccountMark) -> T) -> T {
+    let mut marks = lock_or_recover(&MARKS);
+    let marks = marks.get_or_insert_with(|| {
+        let stored = if cfg!(test) {
+            None
+        } else {
+            fs::read(marks_path()).ok()
+        };
+        stored
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default()
+    });
+    let mut mark = marks.get(user_id).cloned().unwrap_or_default();
+    let result = body(&mut mark);
+    if marks.get(user_id).unwrap_or(&AccountMark::default()) != &mark {
+        marks.insert(user_id.to_string(), mark);
+        if !cfg!(test) {
+            let saved = serde_json::to_vec(marks)
+                .map_err(|e| e.to_string())
+                .and_then(|text| write_private(&marks_path(), &text).map_err(|e| e.to_string()));
+            if let Err(e) = saved {
+                log::warn!("Could not remember the account's encryption state: {}", e);
+            }
+        }
+    }
+    result
+}
+
+/// Record that this account is encrypted.
+pub fn mark_encrypted(user_id: &str) {
+    with_mark(user_id, |mark| mark.encrypted = true);
+}
 
 /// Record that this account is fully sealed.
 pub fn mark_sealed(user_id: &str) {
-    *lock_or_recover(&SEALED) = Some(user_id.to_string());
+    with_mark(user_id, |mark| {
+        mark.encrypted = true;
+        mark.sealed = true;
+    });
 }
 
 fn is_sealed(user_id: &str) -> bool {
-    lock_or_recover(&SEALED).as_deref() == Some(user_id)
+    with_mark(user_id, |mark| mark.sealed)
+}
+
+/// Whether this account is known to be encrypted, even if this installation is locked.
+pub fn is_encrypted(user_id: &str) -> bool {
+    with_mark(user_id, |mark| mark.encrypted) || known_key(user_id).is_some()
+}
+
+/// The fingerprint of the key held for this account.
+fn held_fingerprint(user_id: &str) -> Option<String> {
+    let held = lock_or_recover(&HELD);
+    held.as_ref()
+        .filter(|held| held.user_id == user_id)
+        .map(|held| KnownKey::of(&held.key, held.epoch).fingerprint)
+}
+
+/// Keep track of which records of the cloud do not open here, and return how many there are.
+///
+/// The server sends a record once. Without this, one that did not open was only ever noticed
+/// by the sync it arrived with, and every later one reported a success. `everything` says
+/// that these are all the account's records rather than some that changed.
+pub fn note_records(
+    user_id: &str,
+    unreadable: &[String],
+    readable: &[String],
+    everything: bool,
+) -> usize {
+    let key = held_fingerprint(user_id);
+    with_mark(user_id, |mark| {
+        if everything {
+            mark.unreadable.clear();
+        }
+        for id in readable {
+            mark.unreadable.remove(id);
+        }
+        mark.unreadable.extend(unreadable.iter().cloned());
+        if mark.unreadable.is_empty() {
+            mark.unreadable_with = None;
+        } else if everything || !unreadable.is_empty() {
+            mark.unreadable_with = key;
+        }
+        mark.unreadable.len()
+    })
+}
+
+/// Whether there is another key now than the one some records did not open with.
+pub fn may_open_more(user_id: &str) -> bool {
+    let key = held_fingerprint(user_id);
+    with_mark(user_id, |mark| {
+        !mark.unreadable.is_empty() && key.is_some() && mark.unreadable_with != key
+    })
 }
 
 /// The key to seal this account's data with. `None` for an account without encryption.
@@ -91,7 +198,7 @@ fn key_to_seal<'a>(
     match held {
         Some(held) if held.user_id == user_id => Ok(Some(held)),
         Some(_) => Err("The key on this device belongs to another account".into()),
-        None if is_sealed(user_id) || known_key(user_id).is_some() => Err(UiError::new(
+        None if is_encrypted(user_id) => Err(UiError::new(
             "e2ee.locked",
             "This installation cannot read this encrypted account yet",
         )),
@@ -334,8 +441,8 @@ pub struct UnreadableRecord {
 
 /// Seal a stash-sync payload on its way out, and stamp the format version.
 ///
-/// A no-op when this installation holds no content key, which is every account that has not
-/// turned encryption on.
+/// A no-op for an account that has not turned encryption on. For one that has, and that this
+/// installation holds no key of, it fails, and nothing may be sent.
 pub fn seal_stash_payload(payload: &mut serde_json::Value, user_id: &str) -> Result<(), UiError> {
     let guard = lock_or_recover(&HELD);
     let Some(held) = key_to_seal(&guard, user_id)? else {
@@ -516,7 +623,8 @@ pub fn open_context_response(body: &mut serde_json::Value, user_id: &str) -> Vec
             }
         }
 
-        // The sealed-rules case: a one-element array holding an envelope.
+        // The sealed-rules case: a one-element array holding an envelope. A sealed account
+        // has no other, apart from an empty one: see `AccountMark::sealed`.
         let sealed_rules = ctx["rules"].as_array().and_then(|r| match r.as_slice() {
             [serde_json::Value::String(s)] if envelope::is_envelope(s) => Some(s.clone()),
             _ => None,
@@ -537,6 +645,13 @@ pub fn open_context_response(body: &mut serde_json::Value, user_id: &str) -> Vec
                     return false;
                 }
             }
+        } else if is_sealed(user_id) && ctx["rules"].as_array().is_some_and(|r| !r.is_empty()) {
+            log::warn!("Dropping context {} from this sync: readable rules", id);
+            unreadable.push(UnreadableRecord {
+                id: id.clone(),
+                reason: "plaintext on an encrypted account".into(),
+            });
+            return false;
         }
         true
     });
@@ -594,7 +709,7 @@ fn open_field(
     };
     if !envelope::is_envelope(value) {
         if is_sealed(user_id) && !value.is_empty() {
-            // See `SEALED`: dropped like a record that will not open.
+            // See `AccountMark::sealed`: dropped like a record that will not open.
             return Err("plaintext on an encrypted account".into());
         }
         // Plaintext, from an account part-way through converting. Leave it alone.
@@ -724,7 +839,7 @@ pub fn open_attachment_metadata(
 
     if !envelope::is_envelope(sealed) {
         if is_sealed(user_id) {
-            // See `SEALED`.
+            // See `AccountMark::sealed`.
             return Err("plaintext attachment details on an encrypted account".into());
         }
         // Plaintext, from before this account was converted. Nothing to open.
@@ -850,6 +965,7 @@ fn check_verifier(key: &ContentKey, verifier: &str) -> Result<(), UiError> {
 /// Use an account's key from now on, and know it again after a restart.
 pub fn hold(key: ContentKey, epoch: u32, user_id: &str) {
     remember_key(user_id, &key, epoch);
+    mark_encrypted(user_id);
     set_content_key(key, epoch, user_id);
 }
 
@@ -1049,7 +1165,15 @@ mod tests {
                 "a tombstone has no text"
             );
             assert!(open_attachment_metadata("plain.txt", "a", USER).is_err());
-            *lock_or_recover(&SEALED) = None;
+
+            let mut contexts = serde_json::json!({ "synced": [
+                { "id": "a", "name": "", "rules": [{ "ruleType": "process", "value": "x" }] },
+                { "id": "b", "name": "", "rules": [] },
+            ] });
+            let unreadable = open_context_response(&mut contexts, USER);
+            assert_eq!(unreadable.len(), 1, "readable rules are made up as well");
+            assert_eq!(contexts["synced"][0]["id"], "b");
+            forget_everything();
         });
     }
 
@@ -1095,9 +1219,48 @@ mod tests {
         mark_sealed(USER);
         let refused = seal_stash_payload(&mut stash_payload(), USER).unwrap_err();
         let other_account = seal_stash_payload(&mut stash_payload(), OTHER);
-        *lock_or_recover(&SEALED) = None;
+        forget_everything();
         assert_eq!(refused.code, "e2ee.locked");
         assert!(other_account.is_ok());
+    }
+
+    /// A device that was never approved has not held a key and still must not send anything.
+    #[test]
+    fn an_encrypted_account_without_a_key_here_sends_nothing() {
+        let _guard = lock_or_recover(&TEST_LOCK);
+        forget_everything();
+        mark_encrypted(USER);
+        let refused = [
+            seal_stash_payload(&mut stash_payload(), USER).unwrap_err(),
+            seal_context_payload(&mut serde_json::json!({ "contexts": [] }), USER).unwrap_err(),
+            seal_attachment(b"x", "a.txt", None, None, "a", USER)
+                .err()
+                .unwrap(),
+        ];
+        assert!(refused.iter().all(|e| e.code == "e2ee.locked"));
+
+        // Half converted, plaintext from another device is still fine to read.
+        let mut body = serde_json::json!({ "synced": [{ "id": "a", "content": "old" }] });
+        assert!(open_stash_response(&mut body, USER).is_empty());
+        forget_everything();
+    }
+
+    #[test]
+    fn records_that_do_not_open_are_remembered_until_they_do() {
+        let _guard = lock_or_recover(&TEST_LOCK);
+        forget_everything();
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        set_content_key(e2ee::new_content_key(), 1, USER);
+        assert_eq!(note_records(USER, &ids(&["a", "b"]), &[], false), 2);
+        assert_eq!(note_records(USER, &[], &ids(&["c"]), false), 2);
+        assert_eq!(note_records(USER, &[], &ids(&["a"]), false), 1);
+        assert!(!may_open_more(USER), "it is still the same key");
+
+        set_content_key(e2ee::new_content_key(), 1, USER);
+        assert!(may_open_more(USER));
+        assert_eq!(note_records(USER, &[], &ids(&["c"]), true), 0);
+        assert!(!may_open_more(USER));
+        forget_everything();
     }
 
     /// The rule that matters most: a record this installation cannot open is dropped from
@@ -1226,6 +1389,7 @@ mod tests {
     fn forget_everything() {
         clear_content_key();
         *lock_or_recover(&KNOWN) = None;
+        *lock_or_recover(&MARKS) = None;
     }
 
     /// Protection that opens only what it sealed itself.

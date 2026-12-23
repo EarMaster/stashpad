@@ -37,6 +37,9 @@ struct World {
     stash_reply: Reply,
     context_reply: Reply,
     upload: Result<bool, UiError>,
+    /// The cloud data is gone: any cursor is answered with that.
+    erased: bool,
+    may_open_more: bool,
     positions_moved: usize,
     /// How long a request takes.
     latency: Duration,
@@ -51,6 +54,11 @@ struct World {
     synced_positions: Vec<Vec<String>>,
     forgotten_removals: Vec<String>,
     uploads: Vec<String>,
+    queued: usize,
+    dropped: Vec<String>,
+    forgotten_uploads: Vec<String>,
+    vanished: Vec<(Vec<String>, Vec<String>)>,
+    unreadable: HashSet<String>,
     missing: Vec<Vec<String>>,
     statuses: Vec<StatusUpdate>,
     connects: usize,
@@ -92,6 +100,38 @@ impl SyncBackend for Fake {
     }
     async fn device_name(&self) -> String {
         "test-device".into()
+    }
+    fn queue_everything(&self) -> Result<(), UiError> {
+        let mut world = self.at();
+        world.queued += 1;
+        world.changed_stashes = None;
+        world.changed_contexts = None;
+        Ok(())
+    }
+    fn drop_attachments(&self, ids: &[String]) -> Result<usize, UiError> {
+        self.at().dropped.extend(ids.to_vec());
+        Ok(ids.len())
+    }
+    fn forget_uploads(&self, ids: &[String]) -> Result<(), UiError> {
+        self.at().forgotten_uploads.extend(ids.to_vec());
+        Ok(())
+    }
+    fn delete_vanished(&self, stashes: &[String], contexts: &[String]) -> Result<usize, UiError> {
+        let mut world = self.at();
+        world.vanished.push((stashes.to_vec(), contexts.to_vec()));
+        Ok(stashes.len())
+    }
+    fn may_open_more(&self) -> bool {
+        self.at().may_open_more
+    }
+    fn note_records(&self, unreadable: &[String], readable: &[String], everything: bool) -> usize {
+        let mut world = self.at();
+        if everything {
+            world.unreadable.clear();
+        }
+        world.unreadable.retain(|id| !readable.contains(id));
+        world.unreadable.extend(unreadable.iter().cloned());
+        world.unreadable.len()
     }
     fn load_stashes(&self) -> Result<Vec<StashItem>, UiError> {
         self.at().stashes.clone()
@@ -155,8 +195,14 @@ impl SyncBackend for Fake {
         self.at().stash_reply.clone()
     }
     async fn push_contexts(&self, payload: Value) -> Reply {
-        self.at().pushed_contexts.push(payload);
-        self.at().context_reply.clone()
+        let mut world = self.at();
+        let has_cursor = !payload["lastSyncAt"].is_null();
+        world.pushed_contexts.push(payload);
+        let mut answer = world.context_reply.clone()?;
+        if world.erased && has_cursor {
+            answer["fullResync"] = json!("erased");
+        }
+        Ok(answer)
     }
     async fn upload_attachment(&self, id: String) -> Result<bool, UiError> {
         let mut world = self.at();
@@ -208,6 +254,8 @@ impl Setup {
             stash_reply: Ok(reply(json!([]))),
             context_reply: Ok(reply(json!([]))),
             upload: Ok(false),
+            erased: false,
+            may_open_more: false,
             positions_moved: 0,
             latency: Duration::ZERO,
             pushed_stashes: vec![],
@@ -220,6 +268,11 @@ impl Setup {
             synced_positions: vec![],
             forgotten_removals: vec![],
             uploads: vec![],
+            queued: 0,
+            dropped: vec![],
+            forgotten_uploads: vec![],
+            vanished: vec![],
+            unreadable: HashSet::new(),
             missing: vec![],
             statuses: vec![],
             connects: 0,
@@ -583,6 +636,44 @@ async fn a_refused_record_stays_queued() {
     let status = setup.engine.status();
     assert_eq!(status.status, SyncStatus::Error, "it is not in the cloud");
     assert_eq!(status.code, "cloud.changes_refused");
+    let detail = status.detail.unwrap();
+    assert_eq!(detail.key, "settings.cloudSync.auth.changesRefused");
+    assert_eq!(detail.values.count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_that_do_not_open_are_not_passed_over() {
+    let setup = Setup::started(|w| {
+        let mut answer = reply(json!([]));
+        answer["unreadable"] =
+            json!([{ "id": "s1", "reason": "x" }, { "id": "s2", "reason": "x" }]);
+        w.stash_reply = Ok(answer);
+    })
+    .await;
+    let status = setup.engine.status();
+    assert_eq!(status.status, SyncStatus::Error);
+    assert_eq!(status.detail.unwrap().values.count, 2);
+
+    // The server sends them once. Later syncs work, and still say that something is missing.
+    setup.at().stash_reply = Ok(reply(json!([])));
+    setup.engine.sync().await;
+    let status = setup.engine.status();
+    assert_eq!(status.status, SyncStatus::Success);
+    assert_eq!(status.detail.unwrap().values.count, 2);
+
+    // With another key they are asked for again, without sending everything as well.
+    setup.at().may_open_more = true;
+    let readable = json!([
+        remote("s1", "", &iso(AT), json!([])),
+        remote("s2", "", &iso(AT), json!([])),
+    ]);
+    setup.at().stash_reply = Ok(reply(readable));
+    let queued = setup.at().queued;
+    setup.engine.sync().await;
+    let last = setup.at().pushed_stashes.last().cloned().unwrap();
+    assert_eq!(last["lastSyncAt"], Value::Null);
+    assert_eq!(setup.at().queued, queued);
+    assert_eq!(setup.engine.status().detail, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -625,6 +716,130 @@ async fn an_unconfirmed_recovery_code_is_named_as_the_reason() {
     .await;
     assert_eq!(setup.status(), SyncStatus::Error);
     assert_eq!(setup.engine.status().code, "cloud.recovery_unconfirmed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_push_goes_out_in_packets() {
+    // In one request it was refused for its size, and sent again as it was with every sync.
+    let setup = Setup::started(|w| {
+        with_cursor(w);
+        let text = "x".repeat(300 * 1024);
+        let many = (0..8).map(|i| stash(&format!("s{}", i), &text, AT));
+        w.stashes = Ok(many.collect());
+        w.positions = serde_json::from_value(
+            json!([{ "id": "s1", "position": 3.0, "positionUpdatedAt": AT }]),
+        )
+        .unwrap();
+    })
+    .await;
+    let world = setup.at();
+    let pushed = &world.pushed_stashes;
+    assert_eq!(pushed.len(), 3);
+    for (i, packet) in pushed.iter().enumerate() {
+        let last = i == 2;
+        assert!(packet["stashes"].to_string().len() <= PACKET_BYTES + 16);
+        assert_eq!(packet["lastSyncAt"], CURSOR);
+        assert_eq!(packet["more"].is_null(), last);
+        assert_eq!(packet["positions"].is_null(), !last);
+    }
+    let sent: Vec<String> = world.synced_stashes.concat();
+    assert_eq!(sent, ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]);
+}
+
+#[test]
+fn a_record_larger_than_a_packet_travels_alone() {
+    let record = |size: usize| json!({ "id": "x", "content": "x".repeat(size) });
+    let packets = packets(vec![record(10), record(PACKET_BYTES * 2), record(10)]);
+    let sizes: Vec<_> = packets.iter().map(|(p, last)| (p.len(), *last)).collect();
+    assert_eq!(sizes, [(1, false), (1, false), (1, true)]);
+    assert_eq!(
+        super::packets(vec![]).len(),
+        1,
+        "asking takes a request too"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_sync_that_breaks_off_goes_on_instead_of_starting_over() {
+    let setup = Setup::started(|w| {
+        w.stashes = Ok(vec![stash("s1", "", AT)]);
+        w.stash_reply = Err("502 Bad Gateway".into());
+    })
+    .await;
+    setup.engine.sync().await;
+    assert_eq!(setup.at().queued, 1);
+
+    setup.at().stash_reply = Ok(reply(json!([])));
+    assert!(setup.engine.sync().await);
+    assert!(setup.engine.sync().await);
+    assert_eq!(setup.at().queued, 1, "a cursor means it is all there");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_erased_account_gets_everything_again() {
+    let setup = Setup::started(|w| {
+        with_cursor(w);
+        w.erased = true;
+        w.stashes = Ok(vec![stash("s1", "still here", AT)]);
+        w.changed_stashes = Some(vec![]);
+    })
+    .await;
+    let world = setup.at();
+    assert_eq!(world.queued, 1);
+    assert!(world.vanished.is_empty(), "these are the last copies");
+    assert_eq!(world.pushed_stashes.len(), 1);
+    assert_eq!(world.pushed_stashes[0]["lastSyncAt"], Value::Null);
+    assert_eq!(world.pushed_stashes[0]["stashes"][0]["id"], "s1");
+    drop(world);
+    assert_eq!(setup.status(), SyncStatus::Success);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_deleted_long_ago_goes_once_the_server_says_so() {
+    let setup = Setup::started(|w| {
+        with_cursor(w);
+        let mut deleted = stash("deleted", "", AT);
+        deleted.deleted = true;
+        w.stashes = Ok(vec![
+            stash("kept", "", AT),
+            stash("long-gone", "", AT),
+            stash("unreadable", "", AT),
+            deleted,
+        ]);
+        w.changed_stashes = Some(vec![]);
+        w.contexts = vec![context("c1", "Gone", AT)];
+        w.changed_contexts = Some(vec![]);
+        let mut contexts = reply(json!([]));
+        contexts["fullResync"] = json!("expired");
+        w.context_reply = Ok(contexts);
+        let mut stashes = reply(json!([remote("kept", "", &iso(AT), json!([]))]));
+        stashes["fullResync"] = json!("expired");
+        stashes["unreadable"] = json!([{ "id": "unreadable", "reason": "locked" }]);
+        w.stash_reply = Ok(stashes);
+    })
+    .await;
+    let expected = (vec!["long-gone".to_string()], vec!["c1".to_string()]);
+    assert_eq!(setup.at().vanished, [expected]);
+
+    // An ordinary answer lists what changed, and what is missing from it is nothing special.
+    setup.at().context_reply = Ok(reply(json!([])));
+    setup.at().stash_reply = Ok(reply(json!([])));
+    setup.engine.sync().await;
+    assert_eq!(setup.at().vanished.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_sync_is_tried_again_soon() {
+    let setup = Setup::started(|w| w.stash_reply = Err("network unreachable".into())).await;
+    sleep(SYNC_RETRY_BASE + TICK).await;
+    assert_eq!(setup.syncs(), 2);
+    sleep(SYNC_RETRY_BASE + TICK).await;
+    assert_eq!(setup.syncs(), 2, "each time a little later");
+    setup.at().stash_reply = Ok(reply(json!([])));
+    sleep(SYNC_RETRY_BASE + TICK).await;
+    assert_eq!(setup.syncs(), 3);
+    sleep(SYNC_RETRY_BASE * 10).await;
+    assert_eq!(setup.syncs(), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -709,6 +924,24 @@ async fn a_fraction_of_a_second_is_not_newer() {
     .await;
     assert!(setup.at().imported_stashes.is_empty());
     assert_eq!(setup.reloads(), [false], "nothing to reload for");
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_two_versions_from_the_same_second_the_servers_stays() {
+    // Each device kept its own, and both reported success.
+    let setup = Setup::started(|w| {
+        w.stashes = Ok(vec![stash("s1", "mine", AT)]);
+        w.contexts = vec![context("c1", "Mine", AT)];
+        w.stash_reply = Ok(reply(json!([remote("s1", "theirs", &iso(AT), json!([]))])));
+        w.context_reply = Ok(reply(json!([
+            { "id": "c1", "name": "Theirs", "description": null, "rules": [],
+              "lastUsed": null, "updatedAt": iso(AT), "deletedAt": null },
+        ])));
+    })
+    .await;
+    let world = setup.at();
+    assert_eq!(world.imported_stashes[0][0].content, "theirs");
+    assert_eq!(world.imported_contexts[0][0].name, "Theirs");
 }
 
 #[tokio::test(start_paused = true)]
@@ -854,17 +1087,76 @@ async fn files_already_uploaded_cost_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_upload_is_followed_by_a_sync_that_tells_the_others() {
+async fn an_upload_needs_no_second_sync() {
+    // The server tells the others once the upload is confirmed.
     let setup = Setup::started(|w| {
         w.stashes = Ok(many_files(1));
         w.upload = Ok(true);
     })
     .await;
-    setup.at().upload = Ok(false);
-    sleep(DEBOUNCE_DELAY + TICK).await;
-    assert_eq!(setup.syncs(), 2);
     sleep(DEBOUNCE_DELAY * 3).await;
-    assert_eq!(setup.syncs(), 2, "and that is the end of it");
+    assert_eq!(setup.syncs(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attachment_removed_elsewhere_goes_here_too() {
+    // Both devices kept what the other one had taken out, and the next edit brought it back.
+    let setup = Setup::started(|w| {
+        with_cursor(w);
+        w.changed_stashes = Some(vec![]);
+        let files = vec![
+            attachment("a1", "/cache/a1.png"),
+            attachment("a2", "/cache/a2.png"),
+        ];
+        w.stashes = Ok(vec![with_files(stash("s1", "note", AT), files)]);
+        let mut theirs = remote("s1", "note, edited", &iso(AT + 5), json!([]));
+        theirs["removedAttachments"] = json!(["a1", "never-had-it"]);
+        w.stash_reply = Ok(reply(json!([theirs])));
+    })
+    .await;
+    let world = setup.at();
+    assert_eq!(world.dropped, ["a1"]);
+    let kept: Vec<_> = world.imported_stashes[0][0].attachments.iter().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, "a2");
+    assert_eq!(world.uploads, ["a2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_of_a_removed_attachment_is_not_a_failure() {
+    let setup = Setup::started(|w| {
+        w.stashes = Ok(many_files(1));
+        w.upload = Err(UiError::new("cloud.attachment_removed", "removed"));
+    })
+    .await;
+    assert_eq!(setup.at().dropped, ["a0"]);
+    assert_eq!(setup.status(), SyncStatus::Success);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_without_our_files_gets_them() {
+    // They had been uploaded, but to the account that was linked before.
+    let setup = Setup::started(|w| {
+        let files = vec![
+            attachment("there", "/cache/a.png"),
+            attachment("not-there", "/cache/b.png"),
+            attachment("not-here", ""),
+        ];
+        w.stashes = Ok(vec![with_files(stash("s1", "", AT), files)]);
+        w.stash_reply = Ok(reply(json!([remote(
+            "s1",
+            "",
+            &iso(AT),
+            remote_file("there")
+        )])));
+    })
+    .await;
+    assert_eq!(setup.at().forgotten_uploads, ["not-there"]);
+
+    // With a cursor the server lists only what is confirmed, and that says nothing.
+    setup.at().forgotten_uploads.clear();
+    setup.engine.sync().await;
+    assert!(setup.at().forgotten_uploads.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1124,6 +1416,24 @@ impl SyncBackend for Device {
     async fn device_name(&self) -> String {
         self.name.into()
     }
+    fn queue_everything(&self) -> Result<(), UiError> {
+        sql(self.db.lock().unwrap().queue_everything(false))
+    }
+    fn drop_attachments(&self, ids: &[String]) -> Result<usize, UiError> {
+        sql(self.db.lock().unwrap().delete_removed_attachments(ids)).map(|(_, rows)| rows)
+    }
+    fn forget_uploads(&self, ids: &[String]) -> Result<(), UiError> {
+        sql(self.db.lock().unwrap().forget_uploads(ids))
+    }
+    fn delete_vanished(&self, stashes: &[String], contexts: &[String]) -> Result<usize, UiError> {
+        sql(self.db.lock().unwrap().delete_vanished(stashes, contexts)).map(|gone| gone.len())
+    }
+    fn may_open_more(&self) -> bool {
+        false
+    }
+    fn note_records(&self, unreadable: &[String], _: &[String], _: bool) -> usize {
+        unreadable.len()
+    }
     fn load_stashes(&self) -> Result<Vec<StashItem>, UiError> {
         sql(self.db.lock().unwrap().get_stashes_for_sync())
     }
@@ -1213,18 +1523,37 @@ async fn two_devices_end_up_with_the_same_stash() {
         .unwrap()
         .delete_stashes(&[NOTE.to_string()])
         .unwrap();
-    // The deletion has to be newer than the edit, and both happened just now.
-    let later = "UPDATE stashes SET updated_at = updated_at + 5 WHERE id = ?1";
-    b.backend
-        .db
-        .lock()
-        .unwrap()
-        .conn
-        .execute(later, [NOTE])
-        .unwrap();
+    // Within the same second as the edit, and still newer than it.
     b.sync().await;
     a.sync().await;
     assert_eq!(a.backend.read(NOTE), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_device_changes_nothing_by_being_linked() {
+    // It sent its own empty default context as the newest there is, and its two notes.
+    let cloud = Arc::new(Mutex::new(Cloud::default()));
+    let a = Device::engine("a", &cloud);
+    let described = |device: &Device| {
+        let contexts = device.db.lock().unwrap().get_contexts().unwrap();
+        let default = contexts.into_iter().find(|c| c.id == "default").unwrap();
+        default.description
+    };
+    {
+        let mut db = a.backend.db.lock().unwrap();
+        let mut context = db.get_contexts().unwrap().remove(0);
+        context.description = Some("Read this first".into());
+        db.save_context(&context, crate::db::WriteOrigin::LocalEdit)
+            .unwrap();
+    }
+    a.start(None).await;
+
+    let b = Device::engine("b", &cloud);
+    b.start(None).await;
+    assert!(cloud.lock().unwrap().stashes.is_empty());
+    assert_eq!(described(&b.backend).as_deref(), Some("Read this first"));
+    a.sync().await;
+    assert_eq!(described(&a.backend).as_deref(), Some("Read this first"));
 }
 
 #[tokio::test(start_paused = true)]

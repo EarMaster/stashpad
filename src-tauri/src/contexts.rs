@@ -222,7 +222,10 @@ mod tests {
         synced(&db);
         let edited = read(&db, &made.id).updated_at;
         db.conn
-            .execute("UPDATE contexts SET updated_at = updated_at - 60", [])
+            .execute(
+                "UPDATE contexts SET updated_at = updated_at - 60 WHERE id = ?1",
+                params![made.id],
+            )
             .unwrap();
         let when = mark_used(&db, &made.id).unwrap();
         let saved = read(&db, &made.id);

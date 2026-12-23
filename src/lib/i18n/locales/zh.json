@@ -255,6 +255,8 @@
         "syncError": "同步失败",
         "attachmentUploadFailed": "无法上传 {fileName}，将在 {minutes} 分钟后重试",
         "attachmentUploadFailedMany": "无法上传 {fileName} 及另外 {count} 个文件，将在 {minutes} 分钟后重试",
+        "changesRefused": "服务器未接受 {count} 项更改，它们只保存在此设备上",
+        "recordsUnreadable": "云端有 {count} 项内容无法在此设备上解密",
         "sessionExpired": "会话已过期",
         "loginAgain": "重新登录",
         "logoutConfirm": {
@@ -400,6 +402,7 @@
       "confirmImport": "确认导入",
       "fileFilter": "Stashpad 导出文件",
       "readFailed": "无法读取此文件。",
+      "projectFolder": "将此上下文关联到项目文件夹 {path}",
       "importFailed": "导入失败，未导入任何内容。",
       "missingAttachments": "此文件链接的 {count} 个附件不在文件中，将被跳过：{names}"
     },
@@ -677,6 +680,7 @@
       "subscription_required": "云同步需要订阅。你可以在设置中升级。",
       "recovery_unconfirmed": "在你确认恢复码之前不会同步任何内容。请前往设置中的“加密”。",
       "changes_refused": "服务器未接受你的部分更改，它们只保存在这台设备上。",
+      "attachment_removed": "此附件已在另一台设备上移除。",
       "storage_full": "你的云存储空间已满。请删除一些附件，或升级以获得更多空间。"
     }
   },

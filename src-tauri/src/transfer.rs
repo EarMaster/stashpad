@@ -239,18 +239,9 @@ struct ArchivedFile {
 /// one file written. The name is kept after the id so someone looking for a particular
 /// file in the archive can still find it by name.
 fn archive_entry_name(key: &str, file_name: &str) -> String {
-    let name: String = file_name
-        .chars()
-        .map(|c| {
-            // Separators would make a directory of it, and the rest are refused by
-            // Windows when someone extracts the archive there.
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
+    // Separators would make a directory of it, and the rest are refused by Windows when
+    // someone extracts the archive there.
+    let name = crate::utils::portable_file_name(file_name);
     let name = if name.trim().is_empty() {
         "attachment".to_string()
     } else {

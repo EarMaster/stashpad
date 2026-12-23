@@ -72,6 +72,24 @@ popover, not for the person who wrote the commit.
   you changed reached the cloud while Stashpad reported success. You are now asked before leaving,
   can make a new code at any time until one is confirmed, and are told when the cloud refuses
   changes
+- **A large amount of changes no longer stops the sync for good.** Everything went out in one request,
+  and when that was too large the cloud refused it, every time anew. It is now sent in parts, so a
+  first sync that breaks off goes on where it stopped
+- **What you delete on one device stays deleted.** A device that had been away for longer than the
+  cloud remembers deletions kept the stash, and brought it back everywhere with the next edit. The
+  same went for an attachment you had taken out. Both now disappear there as well, and only what
+  that device has not sent yet is kept
+- **After you erase your cloud data, your devices send everything again.** They believed it was still
+  there, so the cloud stayed empty except for what you changed afterwards. Files are also uploaded to
+  an account you link later, which only got the stashes before
+- **Two edits within the same second no longer leave your devices with different texts.** Each kept
+  its own version and reported success. The one in the cloud now counts for all of them, and an edit
+  is always newer than the version you made it to, even if the clock of another device is ahead
+- **You are told when something in the cloud cannot be decrypted.** Such an entry was mentioned once
+  and then never again. The settings now keep saying how many there are, and Stashpad fetches them
+  again as soon as it has the right key. They also say how many changes the cloud refused
+- **A sync that failed is tried again soon.** After a short interruption it took up to 15 minutes until
+  you saw what had changed on another device
 - **Switching to a context no longer undoes changes made to it elsewhere.** The switch counted as an
   edit, so an older name, description or set of rules replaced what another device or an agent had
   just written, and a deleted context came back empty. When a context was last used now stays on
@@ -120,7 +138,10 @@ popover, not for the person who wrote the commit.
 - The window for moving a stash has its title in your language
 - A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
   instead of failing with the same error every few minutes
-- The first sync on a new device no longer sends everything twice
+- The first sync on a new device no longer sends everything twice, and no longer adds the two
+  introductory notes to an account that already has stashes
+- An attachment with a very long name, or one that Windows does not allow, can be saved and exported
+- When another device has changed an attachment, the old file stays usable until the new one is here
 
 ### Security
 
@@ -132,6 +153,14 @@ popover, not for the person who wrote the commit.
   could have given it one of their own and read what you wrote from then on. It now remembers the key
   and refuses any other. Only the first time, when you approve a new installation, does it still have
   to believe the server
+- **Nothing is sent unencrypted from a device that is still waiting for approval.** On an encrypted
+  account, an installation without the key could send its stashes in plain text. It now waits for the
+  key, and remembers that the account is encrypted even if the server claims otherwise
+- **Signing out also signs the device out in the cloud.** Its access stayed valid until you removed the
+  device on the account page. Without a connection you still have to do that yourself
+- **An import tells you which project folder it links.** A file from somebody else could connect the
+  context to any folder on your computer without a word. The folder is now shown before you import,
+  and folders on the network are left out
 - **On Linux, other users of the computer cannot read your Stashpad folder.** It could be open to them,
   depending on the system. That is corrected at the next start
 - **On a Mac, an image dragged from a browser can only become an image.** The server it came from

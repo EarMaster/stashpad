@@ -255,6 +255,8 @@
         "syncError": "Synchronisierung fehlgeschlagen",
         "attachmentUploadFailed": "{fileName} konnte nicht hochgeladen werden — neuer Versuch in {minutes} Min.",
         "attachmentUploadFailedMany": "{fileName} und {count} weitere konnten nicht hochgeladen werden — neuer Versuch in {minutes} Min.",
+        "changesRefused": "Der Server hat {count, plural, one {# Änderung nicht angenommen, sie ist} other {# Änderungen nicht angenommen, sie sind}} nur auf diesem Gerät",
+        "recordsUnreadable": "{count, plural, one {# Eintrag in der Cloud lässt} other {# Einträge in der Cloud lassen}} sich auf diesem Gerät nicht entschlüsseln",
         "sessionExpired": "Sitzung abgelaufen",
         "loginAgain": "Erneut Anmelden",
         "logoutConfirm": {
@@ -400,6 +402,7 @@
       "confirmImport": "Import bestätigen",
       "fileFilter": "Stashpad-Export",
       "readFailed": "Diese Datei konnte nicht gelesen werden.",
+      "projectFolder": "Verknüpft diesen Kontext mit dem Projektordner {path}",
       "importFailed": "Der Import ist fehlgeschlagen. Es wurde nichts importiert.",
       "missingAttachments": "{count} Anhang/Anhänge, auf die diese Datei verweist, fehlen darin und werden übersprungen: {names}"
     },
@@ -677,6 +680,7 @@
       "subscription_required": "Für die Cloud-Synchronisierung brauchst du ein Abo. Du kannst es in den Einstellungen abschließen.",
       "recovery_unconfirmed": "Es wird nichts synchronisiert, bis du deinen Wiederherstellungscode bestätigst. Öffne dafür die Verschlüsselung in den Einstellungen.",
       "changes_refused": "Der Server hat einige deiner Änderungen nicht angenommen, sie sind nur auf diesem Gerät.",
+      "attachment_removed": "Dieser Anhang wurde auf einem anderen Gerät entfernt.",
       "storage_full": "Dein Cloud-Speicher ist voll. Entferne Anhänge oder erweitere dein Abo, um mehr hinzuzufügen."
     }
   },

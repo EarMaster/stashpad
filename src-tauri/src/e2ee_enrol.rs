@@ -129,6 +129,9 @@ async fn fetch_state(
     .await?;
     let state: ServerState = serde_json::from_value(body)
         .map_err(|e| format!("Could not read the account's encryption state: {}", e))?;
+    if state.epoch > 0 {
+        e2ee_session::mark_encrypted(&user_id);
+    }
     if state.state == "sealed" {
         e2ee_session::mark_sealed(&user_id);
     }

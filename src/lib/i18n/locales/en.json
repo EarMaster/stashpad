@@ -255,6 +255,8 @@
         "syncError": "Sync failed",
         "attachmentUploadFailed": "Could not upload {fileName} — trying again in {minutes} min",
         "attachmentUploadFailedMany": "Could not upload {fileName} and {count} more — trying again in {minutes} min",
+        "changesRefused": "The server did not accept {count, plural, one {# change, which is} other {# changes, which are}} only on this device",
+        "recordsUnreadable": "{count, plural, one {# entry} other {# entries}} in the cloud cannot be decrypted on this device",
         "sessionExpired": "Session expired",
         "loginAgain": "Log In Again",
         "logoutConfirm": {
@@ -400,6 +402,7 @@
       "confirmImport": "Confirm Import",
       "fileFilter": "Stashpad export",
       "readFailed": "This file could not be read.",
+      "projectFolder": "Links this context to the project folder {path}",
       "importFailed": "The import failed. Nothing was imported.",
       "missingAttachments": "{count} attachment(s) this file links to are not in it and will be skipped: {names}"
     },
@@ -677,6 +680,7 @@
       "subscription_required": "Cloud Sync needs a subscription. You can upgrade under Settings.",
       "recovery_unconfirmed": "Nothing is synced until you confirm your recovery code. Go to Encryption in the settings.",
       "changes_refused": "The server did not accept some of your changes, so they are only on this device.",
+      "attachment_removed": "This attachment was removed on another device.",
       "storage_full": "Your cloud storage is full. Remove attachments or upgrade to add more."
     }
   },

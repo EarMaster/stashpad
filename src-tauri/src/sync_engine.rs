@@ -60,6 +60,16 @@ const DEBOUNCE_DELAY: Duration = Duration::from_secs(2);
 /// being able to do it again.
 const REMOTE_SYNC_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How much text goes into one request.
+///
+/// The server refuses a request that is too large, and one that was refused used to be sent
+/// again as it was with every sync. A single record may still be larger than this.
+const PACKET_BYTES: usize = 1024 * 1024;
+
+/// First delay before a failed sync is tried again; doubles with each failure, up to the
+/// interval of the regular poll.
+const SYNC_RETRY_BASE: Duration = Duration::from_secs(30);
+
 /// First retry delay after a failed attachment upload; doubles with each failure.
 const UPLOAD_RETRY_BASE: Duration = Duration::from_secs(60);
 
@@ -192,6 +202,22 @@ pub trait SyncBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String, UiError>> + Send;
     fn device_name(&self) -> impl Future<Output = String> + Send;
 
+    /// Flag everything as changed, for an account that has none of it.
+    fn queue_everything(&self) -> Result<(), UiError>;
+    /// Delete attachments that were removed on another device, with their files. Returns how
+    /// many there were.
+    fn drop_attachments(&self, ids: &[String]) -> Result<usize, UiError>;
+    /// Have attachments uploaded again.
+    fn forget_uploads(&self, ids: &[String]) -> Result<(), UiError>;
+    /// Remove records that no longer exist in the cloud, except what still waits to be sent.
+    /// Returns how many stashes went.
+    fn delete_vanished(&self, stashes: &[String], contexts: &[String]) -> Result<usize, UiError>;
+    /// Whether records that did not open may do so now, because there is another key.
+    fn may_open_more(&self) -> bool;
+    /// Remember which records did not open and which did, and return how many of the account's
+    /// do not. `everything` says that these are all it has.
+    fn note_records(&self, unreadable: &[String], readable: &[String], everything: bool) -> usize;
+
     fn load_stashes(&self) -> Result<Vec<StashItem>, UiError>;
     fn load_contexts(&self) -> Result<Vec<Context>, UiError>;
     /// Records changed locally, marked in flight so a concurrent edit stays queued.
@@ -242,6 +268,11 @@ struct EngineState {
     upload_failures: HashMap<String, u32>,
     /// Earliest time a failed upload may be retried.
     upload_retry_after: HashMap<String, Instant>,
+    /// The account everything was queued for, until a sync with it has succeeded.
+    queued_for: Option<Option<String>>,
+    /// Syncs that failed in a row, and the next attempt.
+    failures: u32,
+    retry: Option<JoinHandle<()>>,
 }
 
 pub struct SyncEngine<B: SyncBackend> {
@@ -262,12 +293,71 @@ impl Drop for SyncingGuard<'_> {
     }
 }
 
-/// How the attachment phase went.
+/// Since when a sync asks for changes.
+enum Since {
+    Cursor(String),
+    /// This device has never synced with the account, or the account has lost everything. Goes
+    /// with sending everything.
+    Never,
+    /// Everything once more, because some of it did not open the first time.
+    Reread,
+}
+
+enum Exchange {
+    /// Whether the sync went through.
+    Finished(bool),
+    /// The cloud data was erased since the last sync, so there is nothing to merge with.
+    Erased,
+}
+
+/// What the database held when the sync began.
+struct Local {
+    stashes: Vec<StashItem>,
+    contexts: Vec<Context>,
+    /// Attachments taken out here that the server has not heard of, by stash.
+    removed: HashMap<String, Vec<String>>,
+}
+
+/// What came of a sync.
 #[derive(Default)]
-struct Uploads {
-    /// Bytes were sent, so other devices have something new to hear about.
-    sent: bool,
-    failure: Option<(String, StatusDetail)>,
+struct Outcome {
+    /// Whether the server gave us something to write, so the interface can skip its full
+    /// reload when it did not.
+    applied: bool,
+    stashes: Side,
+    contexts: Side,
+    /// Why the server refused what it refused.
+    refused: Vec<String>,
+    unreadable: Vec<String>,
+    readable: Vec<String>,
+    /// Attachments that do not exist any more.
+    gone: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Side {
+    received: usize,
+    /// Every id the account has, when what is missing from it is to be removed here.
+    all: Option<HashSet<String>>,
+}
+
+impl Outcome {
+    /// Take down how the server answered to one packet. Returns what it accepted.
+    fn note(
+        &mut self,
+        kind: &str,
+        sent: &[String],
+        response: &Value,
+        synced: &[Value],
+    ) -> Vec<String> {
+        let refused = response["rejected"].as_array().into_iter().flatten();
+        self.refused
+            .extend(refused.map(|r| r["reason"].as_str().unwrap_or_default().to_string()));
+        self.unreadable.extend(record_ids(&response["unreadable"]));
+        self.readable
+            .extend(synced.iter().filter_map(|r| Some(r["id"].as_str()?.into())));
+        accepted_ids(kind, sent.iter(), response)
+    }
 }
 
 impl<B: SyncBackend> SyncEngine<B> {
@@ -297,6 +387,9 @@ impl<B: SyncBackend> SyncEngine<B> {
                 last_remote_sync: None,
                 upload_failures: HashMap::new(),
                 upload_retry_after: HashMap::new(),
+                queued_for: None,
+                failures: 0,
+                retry: None,
             }),
         })
     }
@@ -497,7 +590,10 @@ impl<B: SyncBackend> SyncEngine<B> {
             }
             // Drop any sync a notification had queued: the socket is going away, and on a
             // logout the deferred sync would otherwise fire against cleared credentials.
-            if let Some(task) = state.remote.take() {
+            for task in [state.remote.take(), state.retry.take()]
+                .into_iter()
+                .flatten()
+            {
                 task.abort();
             }
         }
@@ -604,7 +700,10 @@ impl<B: SyncBackend> SyncEngine<B> {
         self.report(SyncStatus::Syncing, None);
 
         match self.run(&config).await {
-            Ok(completed) => completed,
+            Ok(completed) => {
+                self.state().failures = 0;
+                completed
+            }
             Err(e) if e.code == "cloud.subscription_required" => {
                 // The server no longer counts this account as entitled - a subscription that
                 // lapsed while the device stayed linked. Re-read the tier so the gate stops
@@ -624,13 +723,67 @@ impl<B: SyncBackend> SyncEngine<B> {
                     SyncStatus::Error
                 };
                 self.set_status(status, Some(&e.message), &e.code, false, None);
+                if status == SyncStatus::Error {
+                    self.retry_later();
+                }
                 false
             }
         }
     }
 
+    /// Try a failed sync again before the next regular one.
+    ///
+    /// Most failures are over in a moment - the network was away, the service was being
+    /// updated - and what changed on other devices meanwhile was announced to nobody.
+    fn retry_later(&self) {
+        let mut state = self.state();
+        let delay = SYNC_RETRY_BASE.saturating_mul(2u32.saturating_pow(state.failures));
+        state.failures = state.failures.saturating_add(1);
+        if delay >= FALLBACK_SYNC_INTERVAL || state.periodic.is_none() {
+            return;
+        }
+        let me = self.me.clone();
+        let task = self.runtime.spawn(async move {
+            sleep(delay).await;
+            if let Some(engine) = me.upgrade() {
+                engine.sync_or_wait();
+            }
+        });
+        if let Some(previous) = state.retry.replace(task) {
+            previous.abort();
+        }
+    }
+
     async fn run(&self, config: &CloudConfig) -> Result<bool, UiError> {
-        let (device_id, device_name) = self.resolve_device(None).await;
+        let since = match config.last_sync_at.clone().filter(|c| !c.is_empty()) {
+            None => Since::Never,
+            Some(_) if self.backend.may_open_more() => Since::Reread,
+            Some(cursor) => Since::Cursor(cursor),
+        };
+        match self.exchange(config, since).await? {
+            Exchange::Finished(completed) => Ok(completed),
+            Exchange::Erased => {
+                log::info!("[CloudSync] The cloud data was erased, sending everything again");
+                self.state().queued_for = None;
+                let again = self.exchange(config, Since::Never).await?;
+                Ok(matches!(again, Exchange::Finished(true)))
+            }
+        }
+    }
+
+    async fn exchange(&self, config: &CloudConfig, since: Since) -> Result<Exchange, UiError> {
+        let device = self.resolve_device(None).await;
+
+        // An account that has none of this yet gets all of it. Queued rather than sent on the
+        // side, so that what did not make it is still queued afterwards - and only once, or an
+        // attempt that broke off would start over instead of going on.
+        if matches!(since, Since::Never) {
+            let user = Some(config.user_id.clone());
+            if self.state().queued_for != user {
+                self.backend.queue_everything()?;
+                self.state().queued_for = user;
+            }
+        }
 
         // Claiming marks records in flight, so an edit made while the request is running
         // stays queued instead of being acknowledged away. Done before anything is loaded,
@@ -640,123 +793,73 @@ impl<B: SyncBackend> SyncEngine<B> {
 
         // An error here ends the sync. Carrying on with an empty list would make every
         // record from the server look new, and write it over local edits that are newer.
-        let local_stashes = self.backend.load_stashes()?;
-        let local_contexts = self.backend.load_contexts()?;
-
-        // Push only what changed. Without a cursor this device has never successfully
-        // synced, so send everything once to give the server a complete picture.
-        let cursor = config.last_sync_at.clone().filter(|c| !c.is_empty());
-        let (push_stashes, push_contexts) = match cursor {
-            None => (&local_stashes, &local_contexts),
-            Some(_) => (&changed_stashes, &changed_contexts),
+        let local = Local {
+            stashes: self.backend.load_stashes()?,
+            contexts: self.backend.load_contexts()?,
+            // Read after the stashes were claimed: a removal queues its stash again, so one
+            // made since then goes out with the next push at the latest.
+            removed: self.backend.removed_attachments()?,
         };
 
         // Orderings are claimed separately from the records: a reorder must not drag the
         // record's content along, or it can overwrite an edit made elsewhere.
-        let push_positions = self.backend.claim_positions()?;
-        // Read after the stashes were claimed: a removal queues its stash again, so one made
-        // since then goes out with the next push at the latest.
-        let removed = self.backend.removed_attachments()?;
+        let positions = self.backend.claim_positions()?;
 
-        let context_payload = json!({
-            "deviceId": device_id,
-            "deviceName": device_name,
-            "lastSyncAt": cursor,
-            "contexts": push_contexts.iter().map(context_payload).collect::<Vec<_>>(),
-        });
-        let stash_payload = json!({
-            "deviceId": device_id,
-            "deviceName": device_name,
-            "lastSyncAt": cursor,
-            "stashes": push_stashes.iter().map(|s| stash_payload(s, &removed)).collect::<Vec<_>>(),
-            "positions": push_positions,
-        });
+        let mut outcome = Outcome::default();
 
         // Contexts first, then stashes, then attachments: the server has foreign keys.
-        let mut auth_rejected = false;
-        let context_response = self.accepted(
-            "Context",
-            self.backend.push_contexts(context_payload).await,
-            &mut auth_rejected,
-        )?;
-        let stash_response = self.accepted(
-            "Stash",
-            self.backend.push_stashes(stash_payload).await,
-            &mut auth_rejected,
-        )?;
-
-        // Whether the server actually gave us something to write, so the interface can skip
-        // its full reload when it did not.
-        let mut applied = false;
-        let mut stash_count = 0;
-        let mut context_count = 0;
-
-        if let Some(response) = &context_response {
-            let synced = synced_records(response)?;
-            applied |= self.merge_contexts(synced, &local_contexts)?;
-            context_count = synced.len();
-            let sent = push_contexts.iter().map(|c| &c.id);
-            let accepted = accepted_ids("contexts", sent, response);
-            if !accepted.is_empty() {
-                if let Err(e) = self.backend.mark_contexts_synced(&accepted) {
-                    // Leaving the flags set only costs a redundant push next cycle.
-                    log::warn!("[CloudSync] Could not clear pending contexts: {}", e);
-                }
+        let contexts = changed_contexts.iter().map(context_payload).collect();
+        let mut cursor = String::new();
+        for (packet, last) in packets(contexts) {
+            let sent = ids_of(&packet);
+            let payload = request(&device, &since, "contexts", packet, last);
+            let result = self.backend.push_contexts(payload).await;
+            // Stop here if the server would not have us, so the auth error stands and the user
+            // gets a "log in again" prompt that stays put instead of blinking past behind a
+            // success. It also keeps a bad token from failing every attachment in turn and
+            // putting each one into a retry backoff it did not earn.
+            let Some(response) = self.accepted("Context", result)? else {
+                return Ok(Exchange::Finished(false));
+            };
+            if response["fullResync"] == "erased" {
+                return Ok(Exchange::Erased);
+            }
+            self.take_contexts(&response, &sent, &local, &mut outcome)?;
+            if last {
+                self.remove_vanished_later(&response, &mut outcome.contexts);
+                // The earlier of the two: what changes between the requests is in neither
+                // answer, and a cursor taken from the second one would skip it for good.
+                cursor = server_time(&response);
             }
         }
 
-        if let Some(response) = &stash_response {
-            let synced = synced_records(response)?;
-            applied |= self.merge_stashes(synced, &local_stashes)?;
-            stash_count = synced.len();
-            let sent = push_stashes.iter().map(|s| &s.id);
-            let accepted = accepted_ids("stashes", sent, response);
-            if !accepted.is_empty() {
-                if let Err(e) = self.backend.mark_stashes_synced(&accepted) {
-                    log::warn!("[CloudSync] Could not clear pending stashes: {}", e);
-                }
-                let gone: Vec<String> = accepted
-                    .iter()
-                    .filter_map(|id| removed.get(id))
-                    .flatten()
-                    .cloned()
-                    .collect();
-                if let Err(e) = self.backend.forget_removed_attachments(&gone) {
-                    log::warn!("[CloudSync] Could not clear removed attachments: {}", e);
-                }
+        let stashes = changed_stashes.iter();
+        let stashes = stashes.map(|s| stash_payload(s, &local.removed)).collect();
+        for (packet, last) in packets(stashes) {
+            let sent = ids_of(&packet);
+            let mut payload = request(&device, &since, "stashes", packet, last);
+            if last {
+                payload["positions"] = json!(positions);
             }
-
-            // Orderings the server accepted are cleared by id. Only rows still in flight are
-            // cleared, so a reorder made during the push stays queued.
-            let sent: Vec<String> = push_positions.iter().map(|p| p.id.clone()).collect();
-            if !sent.is_empty() {
-                self.backend.mark_positions_synced(&sent)?;
+            let result = self.backend.push_stashes(payload).await;
+            let Some(response) = self.accepted("Stash", result)? else {
+                return Ok(Exchange::Finished(false));
+            };
+            if response["fullResync"] == "erased" {
+                return Ok(Exchange::Erased);
             }
-
-            // Orderings from other devices, without the ones we just sent coming back. They
-            // count as a remote change: a sync that moved rows but changed no text still
-            // reorders what the user is looking at.
-            let incoming = response["positions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|p| !sent.iter().any(|id| p["id"].as_str() == Some(id)))
-                .map(|p| parse::<StashPosition>(p.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
-            if !incoming.is_empty() {
-                applied |= self.backend.import_positions(incoming)? > 0;
+            self.take_stashes(&response, &sent, &local, &mut outcome)?;
+            if last {
+                self.remove_vanished_later(&response, &mut outcome.stashes);
+                self.take_positions(&response, &positions, &mut outcome)?;
+                if matches!(since, Since::Never) {
+                    self.upload_what_is_not_there(&response, &local.stashes, &outcome)?;
+                }
             }
         }
+        self.remove_vanished(&local, &mut outcome)?;
 
-        // Stop here if the server would not have us, so the auth error stands and the user
-        // gets a "log in again" prompt that stays put instead of blinking past behind a
-        // success. It also keeps a bad token from failing every attachment in turn and
-        // putting each one into a retry backoff it did not earn.
-        if auth_rejected {
-            return Ok(false);
-        }
-
-        let uploads = self.upload_pending(&local_stashes).await;
+        let uploads = self.upload_pending(&local.stashes, &outcome.gone).await;
 
         // Never allowed to fail the sync: the stashes it carried are fine either way, and
         // the pass simply resumes next time.
@@ -764,64 +867,93 @@ impl<B: SyncBackend> SyncEngine<B> {
             log::warn!("[CloudSync] Could not re-encrypt older attachments: {}", e);
         }
 
-        let server_time = [&stash_response, &context_response]
-            .into_iter()
-            .flatten()
-            .filter_map(|response| response["serverTime"].as_str())
-            .find(|time| !time.is_empty())
-            .map_or_else(crate::time::now_iso, str::to_string);
         self.backend
-            .save_cursor(config.user_id.clone(), server_time)
+            .save_cursor(config.user_id.clone(), cursor)
             .await;
+        self.state().queued_for = None;
 
-        let summary = format!("Synced {} stashes, {} contexts", stash_count, context_count);
+        let everything = !matches!(since, Since::Cursor(_))
+            || (outcome.stashes.all.is_some() && outcome.contexts.all.is_some());
+        let still_unreadable =
+            self.backend
+                .note_records(&outcome.unreadable, &outcome.readable, everything);
+        self.report_outcome(&outcome, uploads, still_unreadable);
+        Ok(Exchange::Finished(true))
+    }
+
+    fn report_outcome(
+        &self,
+        outcome: &Outcome,
+        upload_failure: Option<(String, StatusDetail)>,
+        still_unreadable: usize,
+    ) {
+        let summary = format!(
+            "Synced {} stashes, {} contexts",
+            outcome.stashes.received, outcome.contexts.received
+        );
         log::info!("[CloudSync] {}", summary);
-        let refusal = refusal([&context_response, &stash_response].into_iter().flatten());
-        match uploads.failure {
+        let applied = outcome.applied;
+        let counted = |key, count| {
+            Some(StatusDetail {
+                key,
+                values: DetailValues {
+                    file_name: String::new(),
+                    count,
+                    minutes: 0,
+                },
+            })
+        };
+        let unreadable = |count| counted("settings.cloudSync.auth.recordsUnreadable", count);
+
+        if let Some((code, message)) = refusal(&outcome.refused) {
             // What the server would not take is on no other device, whatever else went well.
-            _ if refusal.is_some() => {
-                let (code, message) = refusal.unwrap_or_default();
-                self.set_status(SyncStatus::Error, Some(message), code, applied, None);
-            }
+            let detail = (code == CHANGES_REFUSED)
+                .then(|| {
+                    counted(
+                        "settings.cloudSync.auth.changesRefused",
+                        outcome.refused.len(),
+                    )
+                })
+                .flatten();
+            self.set_status(SyncStatus::Error, Some(message), code, applied, detail);
+        } else if !outcome.unreadable.is_empty() {
+            self.set_status(
+                SyncStatus::Error,
+                Some("Some records from the cloud could not be decrypted"),
+                "",
+                applied,
+                unreadable(still_unreadable),
+            );
+        } else if let Some((message, detail)) = upload_failure {
             // Stashes syncing while attachments silently fail is not a success. What was
             // pulled *down* is still reported: omitting it left new stashes invisible until
             // something else happened to reload the queue.
-            Some((message, detail)) => self.set_status(
+            self.set_status(
                 SyncStatus::Error,
                 Some(&format!("Attachments could not be uploaded: {}", message)),
                 "",
                 applied,
                 Some(detail),
-            ),
-            None => self.set_status(SyncStatus::Success, Some(&summary), "", applied, None),
+            );
+        } else {
+            let detail = (still_unreadable > 0)
+                .then(|| unreadable(still_unreadable))
+                .flatten();
+            self.set_status(SyncStatus::Success, Some(&summary), "", applied, detail);
         }
-
-        // Confirming an upload publishes the file server-side but emits no notification of
-        // its own, so other devices would not hear about it until their next fallback poll.
-        // One more pass makes the stash endpoint broadcast. This terminates: the second pass
-        // uploads nothing, so it does not re-arm.
-        if uploads.sent {
-            log::info!("[CloudSync] Attachments uploaded - notifying other devices");
-            self.trigger();
-        }
-        Ok(true)
     }
 
-    /// The response, or `None` when the server refused the credentials.
-    ///
-    /// The refusal is reported here and remembered in `auth_rejected`; any other failure
-    /// ends the sync.
+    /// The response, or `None` when the server refused the credentials, which is reported here.
+    /// Any other failure ends the sync.
     fn accepted(
         &self,
         kind: &str,
         result: Result<Value, UiError>,
-        auth_rejected: &mut bool,
     ) -> Result<Option<Value>, UiError> {
         match result {
             Ok(response) => Ok(Some(response)),
             Err(e) if is_auth_error(&e.message) => {
                 log::warn!("[CloudSync] {} sync rejected the credentials: {}", kind, e);
-                *auth_rejected = true;
                 self.report(SyncStatus::AuthError, Some(AUTH_EXPIRED));
                 Ok(None)
             }
@@ -832,8 +964,181 @@ impl<B: SyncBackend> SyncEngine<B> {
         }
     }
 
+    /// Take in the answer to one packet of contexts.
+    ///
+    /// Acknowledged first and written second. Where both sides hold a version of the same
+    /// second, the server's is the one all devices end up with, and it is only written over a
+    /// row that has nothing left to send.
+    fn take_contexts(
+        &self,
+        response: &Value,
+        sent: &[String],
+        local: &Local,
+        outcome: &mut Outcome,
+    ) -> Result<(), UiError> {
+        let synced = synced_records(response)?;
+        let accepted = outcome.note("contexts", sent, response, synced);
+        if !accepted.is_empty() {
+            if let Err(e) = self.backend.mark_contexts_synced(&accepted) {
+                // Leaving the flags set only costs a redundant push next cycle.
+                log::warn!("[CloudSync] Could not clear pending contexts: {}", e);
+            }
+        }
+        outcome.contexts.received += synced.len();
+        outcome.applied |= self.merge_contexts(synced, &local.contexts)?;
+        Ok(())
+    }
+
+    /// Take in the answer to one packet of stashes. See [`take_contexts`](Self::take_contexts).
+    fn take_stashes(
+        &self,
+        response: &Value,
+        sent: &[String],
+        local: &Local,
+        outcome: &mut Outcome,
+    ) -> Result<(), UiError> {
+        let synced = synced_records(response)?;
+        let accepted = outcome.note("stashes", sent, response, synced);
+        if !accepted.is_empty() {
+            if let Err(e) = self.backend.mark_stashes_synced(&accepted) {
+                log::warn!("[CloudSync] Could not clear pending stashes: {}", e);
+            }
+            let told: Vec<String> = accepted
+                .iter()
+                .filter_map(|id| local.removed.get(id))
+                .flatten()
+                .cloned()
+                .collect();
+            if let Err(e) = self.backend.forget_removed_attachments(&told) {
+                log::warn!("[CloudSync] Could not clear removed attachments: {}", e);
+            }
+        }
+        outcome.stashes.received += synced.len();
+
+        // Before the merge, which keeps every attachment this device has, and before the
+        // uploads, which would offer the file again.
+        let removed = removed_elsewhere(synced, &local.stashes);
+        if !removed.is_empty() {
+            outcome.applied |= self.backend.drop_attachments(&removed)? > 0;
+            outcome.gone.extend(removed);
+        }
+        outcome.applied |= self.merge_stashes(synced, &local.stashes, &outcome.gone)?;
+        Ok(())
+    }
+
+    fn take_positions(
+        &self,
+        response: &Value,
+        pushed: &[StashPosition],
+        outcome: &mut Outcome,
+    ) -> Result<(), UiError> {
+        // Orderings the server accepted are cleared by id. Only rows still in flight are
+        // cleared, so a reorder made during the push stays queued.
+        let sent: Vec<String> = pushed.iter().map(|p| p.id.clone()).collect();
+        if !sent.is_empty() {
+            self.backend.mark_positions_synced(&sent)?;
+        }
+
+        // Orderings from other devices, without the ones we just sent coming back. They
+        // count as a remote change: a sync that moved rows but changed no text still
+        // reorders what the user is looking at.
+        let incoming = response["positions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| !sent.iter().any(|id| p["id"].as_str() == Some(id)))
+            .map(|p| parse::<StashPosition>(p.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !incoming.is_empty() {
+            outcome.applied |= self.backend.import_positions(incoming)? > 0;
+        }
+        Ok(())
+    }
+
+    /// Have the files uploaded that this account does not hold.
+    ///
+    /// Each attachment remembers that it was uploaded, but not to which account. After linking
+    /// another one, or after the cloud data was erased, none of the files ever went there.
+    fn upload_what_is_not_there(
+        &self,
+        response: &Value,
+        local: &[StashItem],
+        outcome: &Outcome,
+    ) -> Result<(), UiError> {
+        let by_id: HashMap<&str, &StashItem> = local.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut absent = Vec::new();
+        for record in synced_records(response)?.iter().filter(|r| !is_deleted(r)) {
+            let Some(mine) = record["id"].as_str().and_then(|id| by_id.get(id)) else {
+                continue;
+            };
+            let there: HashSet<&str> = attachment_ids(record).collect();
+            absent.extend(
+                mine.attachments
+                    .iter()
+                    .filter(|a| !a.file_path.trim().is_empty())
+                    .filter(|a| !there.contains(a.id.as_str()) && !outcome.gone.contains(&a.id))
+                    .map(|a| a.id.clone()),
+            );
+        }
+        if absent.is_empty() {
+            return Ok(());
+        }
+        self.backend.forget_uploads(&absent)
+    }
+
+    /// Note what the account still has, if the answer says that deletions may be missing from
+    /// it. This device had not synced for longer than the server remembers them.
+    fn remove_vanished_later(&self, response: &Value, side: &mut Side) {
+        if response["fullResync"] == "expired" {
+            side.all = Some(HashSet::new());
+        }
+        if let Some(all) = &mut side.all {
+            all.extend(record_ids(&response["synced"]));
+            // It is there, it just does not open.
+            all.extend(record_ids(&response["unreadable"]));
+        }
+    }
+
+    /// Remove what was deleted on another device while this one was away for that long. Kept,
+    /// it stayed here for good, and came back everywhere with the next edit made to it.
+    fn remove_vanished(&self, local: &Local, outcome: &mut Outcome) -> Result<(), UiError> {
+        let missing = |all: &Option<HashSet<String>>, id: &String, deleted: bool| {
+            !deleted && all.as_ref().is_some_and(|all| !all.contains(id))
+        };
+        let stashes = local.stashes.iter();
+        let stashes: Vec<String> = stashes
+            .filter(|s| missing(&outcome.stashes.all, &s.id, s.deleted))
+            .map(|s| s.id.clone())
+            .collect();
+        let contexts = local.contexts.iter();
+        let contexts: Vec<String> = contexts
+            .filter(|c| missing(&outcome.contexts.all, &c.id, c.deleted))
+            .map(|c| c.id.clone())
+            .collect();
+        if stashes.is_empty() && contexts.is_empty() {
+            return Ok(());
+        }
+        let count = self.backend.delete_vanished(&stashes, &contexts)?;
+        log::info!(
+            "[CloudSync] Removed {} stash(es) that were deleted elsewhere",
+            count
+        );
+        outcome.applied = true;
+        for stash in local.stashes.iter().filter(|s| stashes.contains(&s.id)) {
+            let files = stash.attachments.iter().map(|a| a.id.clone());
+            outcome.gone.extend(files);
+        }
+        Ok(())
+    }
+
     /// Merge server stashes with local data. Returns whether anything was written locally.
-    fn merge_stashes(&self, server: &[Value], local: &[StashItem]) -> Result<bool, UiError> {
+    /// `gone` are attachments that are not to be kept.
+    fn merge_stashes(
+        &self,
+        server: &[Value],
+        local: &[StashItem],
+        gone: &HashSet<String>,
+    ) -> Result<bool, UiError> {
         let by_id: HashMap<&str, &StashItem> = local.iter().map(|s| (s.id.as_str(), s)).collect();
         let mut to_save = Vec::new();
 
@@ -846,15 +1151,18 @@ impl<B: SyncBackend> SyncEngine<B> {
                 // the server-side cursor, never the client clock that last-write-wins
                 // compares. Without the second condition the receiving device rejects the
                 // record as "not newer" and the attachment never arrives.
-                Some(mine)
-                    if server_seconds(record, "createdAt") > stash_seconds(mine)
-                        || has_unknown_attachments(record, mine) =>
-                {
+                Some(mine) => {
                     let mut stash = server_stash(record)?;
-                    stash.attachments = merge_attachments(&mine.attachments, stash.attachments);
-                    to_save.push(stash);
+                    let (theirs, ours) = (stash_seconds(&stash), stash_seconds(mine));
+                    if theirs > ours
+                        || (theirs == ours && !same_stash(&stash, mine))
+                        || has_unknown_attachments(record, mine)
+                    {
+                        stash.attachments = merge_attachments(&mine.attachments, stash.attachments);
+                        stash.attachments.retain(|a| !gone.contains(&a.id));
+                        to_save.push(stash);
+                    }
                 }
-                Some(_) => {}
             }
         }
 
@@ -873,7 +1181,8 @@ impl<B: SyncBackend> SyncEngine<B> {
         for stash in local.iter() {
             for attachment in &stash.attachments {
                 let is_blank = attachment.file_path.trim().is_empty();
-                if seen.insert(attachment.id.as_str()) && is_blank && !stash.deleted {
+                let is_wanted = !stash.deleted && !gone.contains(&attachment.id);
+                if seen.insert(attachment.id.as_str()) && is_blank && is_wanted {
                     missing.push(attachment.id.clone());
                 }
             }
@@ -900,10 +1209,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             let id: String = parse(record["id"].clone())?;
             let mine = by_id.get(id.as_str()).copied();
             let seconds = server_seconds(record, "lastUsed");
-            if mine.is_some_and(|mine| seconds <= context_seconds(mine)) {
-                continue;
-            }
-            to_save.push(Context {
+            let theirs = Context {
                 name: parse(record["name"].clone())?,
                 // Fall back to the local value: an older server record that predates
                 // description syncing must not blank out what this device already has.
@@ -916,7 +1222,15 @@ impl<B: SyncBackend> SyncEngine<B> {
                 updated_at: Some(seconds),
                 deleted: is_deleted(record),
                 id,
+            };
+            let is_news = mine.map_or(true, |mine| match seconds.cmp(&context_seconds(mine)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => !same_context(&theirs, mine),
+                std::cmp::Ordering::Less => false,
             });
+            if is_news {
+                to_save.push(theirs);
+            }
         }
 
         if to_save.is_empty() {
@@ -930,7 +1244,13 @@ impl<B: SyncBackend> SyncEngine<B> {
     ///
     /// The upload is idempotent: it returns immediately for attachments already there, and
     /// for metadata-only rows whose file has not been downloaded yet.
-    async fn upload_pending(&self, stashes: &[StashItem]) -> Uploads {
+    ///
+    /// Returns the first failure. Other devices hear of a finished upload from the server.
+    async fn upload_pending(
+        &self,
+        stashes: &[StashItem],
+        gone: &HashSet<String>,
+    ) -> Option<(String, StatusDetail)> {
         // Only attachments this device holds bytes for, belonging to stashes that still
         // exist. A deleted stash's files are still on disk, so nothing ever marks them done
         // and each cycle re-sent megabytes for records the user had thrown away.
@@ -938,9 +1258,8 @@ impl<B: SyncBackend> SyncEngine<B> {
             .iter()
             .filter(|s| !s.deleted)
             .flat_map(|s| &s.attachments)
-            .filter(|a| !a.file_path.trim().is_empty());
+            .filter(|a| !a.file_path.trim().is_empty() && !gone.contains(&a.id));
 
-        let mut uploads = Uploads::default();
         let mut failures: Vec<(&Attachment, String, Instant)> = Vec::new();
         let begun = Instant::now();
         let deadline = begun + ATTACHMENT_PHASE_BUDGET;
@@ -967,12 +1286,18 @@ impl<B: SyncBackend> SyncEngine<B> {
                     // budget deferred the same remainder every cycle and re-triggered a sync
                     // 2 s later, forever.
                     if sent {
-                        uploads.sent = true;
                         attempted += 1;
                     }
                     let mut state = self.state();
                     state.upload_failures.remove(&attachment.id);
                     state.upload_retry_after.remove(&attachment.id);
+                }
+                // Taken out on another device while this one was about to send it.
+                Err(e) if e.code == "cloud.attachment_removed" => {
+                    let id = std::slice::from_ref(&attachment.id);
+                    if let Err(e) = self.backend.drop_attachments(id) {
+                        log::warn!("[CloudSync] Could not remove an attachment: {}", e);
+                    }
                 }
                 Err(e) => {
                     // A failed transfer cost the same bandwidth as a successful one.
@@ -1003,7 +1328,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             self.trigger();
         }
 
-        if let Some((first, message, retry_at)) = failures.first() {
+        failures.first().map(|(first, message, retry_at)| {
             log::error!(
                 "[CloudSync] {} attachment upload(s) failed. First error: {}",
                 failures.len(),
@@ -1012,7 +1337,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             // Rounded up and floored at one minute: "in 0 min" reads as though nothing is
             // scheduled, which is the impression this is here to correct.
             let left = retry_at.saturating_duration_since(Instant::now());
-            uploads.failure = Some((
+            (
                 message.clone(),
                 StatusDetail {
                     key: if failures.len() > 1 {
@@ -1026,9 +1351,8 @@ impl<B: SyncBackend> SyncEngine<B> {
                         minutes: (left.as_millis() as u64).div_ceil(60_000).max(1),
                     },
                 },
-            ));
-        }
-        uploads
+            )
+        })
     }
 }
 
@@ -1086,10 +1410,6 @@ fn stash_payload(stash: &StashItem, removed: &HashMap<String, Vec<String>>) -> V
 }
 
 fn context_payload(context: &Context) -> Value {
-    let updated_at = match context_seconds(context) {
-        0 => crate::time::now_iso(),
-        seconds => iso_from_seconds(seconds),
-    };
     json!({
         "id": context.id,
         "name": context.name,
@@ -1098,9 +1418,106 @@ fn context_payload(context: &Context) -> Value {
         "description": or_null(&context.description),
         "rules": context.rules,
         "lastUsed": or_null(&context.last_used),
-        "updatedAt": updated_at,
+        // One without a time was never edited since times are kept, so any other version wins.
+        "updatedAt": iso_from_seconds(context_seconds(context).max(1)),
         "deleted": context.deleted,
     })
+}
+
+/// One request of a push.
+fn request(
+    (device_id, device_name): &(String, String),
+    since: &Since,
+    field: &str,
+    records: Vec<Value>,
+    last: bool,
+) -> Value {
+    let cursor = match since {
+        Since::Cursor(cursor) => Some(cursor),
+        Since::Never | Since::Reread => None,
+    };
+    let mut payload = json!({
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "lastSyncAt": cursor,
+    });
+    payload[field] = json!(records);
+    if !last {
+        // The answer to the last one holds everything there is to know, so the others can do
+        // without. A server that does not know this sends it every time.
+        payload["more"] = json!(true);
+    }
+    payload
+}
+
+/// Split records into requests of about [`PACKET_BYTES`], each with whether it is the last.
+/// There is always one, because asking for changes takes a request as well.
+fn packets(records: Vec<Value>) -> Vec<(Vec<Value>, bool)> {
+    let mut packets = vec![Vec::new()];
+    let mut size = 0;
+    for record in records {
+        let length = record.to_string().len();
+        if size > 0 && size + length > PACKET_BYTES {
+            packets.push(Vec::new());
+            size = 0;
+        }
+        size += length;
+        if let Some(packet) = packets.last_mut() {
+            packet.push(record);
+        }
+    }
+    let count = packets.len();
+    let numbered = packets.into_iter().enumerate();
+    numbered.map(|(i, p)| (p, i + 1 == count)).collect()
+}
+
+fn record_ids(list: &Value) -> impl Iterator<Item = String> + '_ {
+    let records = list.as_array().into_iter().flatten();
+    records.filter_map(|r| r["id"].as_str().map(str::to_string))
+}
+
+fn ids_of(records: &[Value]) -> Vec<String> {
+    let ids = records.iter().filter_map(|r| r["id"].as_str());
+    ids.map(str::to_string).collect()
+}
+
+fn server_time(response: &Value) -> String {
+    text(response, "serverTime").map_or_else(crate::time::now_iso, str::to_string)
+}
+
+/// Attachments this device has and the server says were taken out of their stash.
+fn removed_elsewhere(server: &[Value], local: &[StashItem]) -> Vec<String> {
+    let removed: HashSet<&str> = server
+        .iter()
+        .flat_map(|r| r["removedAttachments"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    let mine = local.iter().flat_map(|s| &s.attachments);
+    mine.filter(|a| removed.contains(a.id.as_str()))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// Whether two versions of a stash say the same. Neither says anything once it is deleted.
+fn same_stash(a: &StashItem, b: &StashItem) -> bool {
+    a.deleted == b.deleted
+        && (a.deleted
+            || (a.content == b.content
+                && or_null(&a.enhanced_content) == or_null(&b.enhanced_content)
+                && a.completed == b.completed
+                && a.context_id == b.context_id))
+}
+
+fn same_context(a: &Context, b: &Context) -> bool {
+    a.deleted == b.deleted
+        && (a.deleted
+            || (a.name == b.name
+                && or_null(&a.description) == or_null(&b.description)
+                && json!(a.rules) == json!(b.rules)))
 }
 
 /// A non-empty string field of a server record.
@@ -1190,14 +1607,12 @@ fn accepted_ids<'a>(
         .collect()
 }
 
+/// The code for changes the server refused, whatever the reason.
+const CHANGES_REFUSED: &str = "cloud.changes_refused";
+
 /// What to tell the user when the server did not take everything it was sent: the code to look
 /// the text up by, and the text in English.
-fn refusal<'a>(responses: impl Iterator<Item = &'a Value>) -> Option<(&'static str, &'static str)> {
-    let reasons: Vec<&str> = responses
-        .filter_map(|response| response["rejected"].as_array())
-        .flatten()
-        .map(|record| record["reason"].as_str().unwrap_or_default())
-        .collect();
+fn refusal(reasons: &[String]) -> Option<(&'static str, &'static str)> {
     if reasons.is_empty() {
         return None;
     }
@@ -1212,7 +1627,7 @@ fn refusal<'a>(responses: impl Iterator<Item = &'a Value>) -> Option<(&'static s
         ));
     }
     Some((
-        "cloud.changes_refused",
+        CHANGES_REFUSED,
         "The server did not accept some of your changes",
     ))
 }
