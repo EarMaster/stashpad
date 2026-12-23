@@ -18,7 +18,6 @@
     StashChange,
     StashItem,
     FilePreviewData,
-    Attachment,
     AIConfig,
     Context,
   } from "$lib/types";
@@ -77,6 +76,7 @@
   import TagBadge from "./TagBadge.svelte";
   import ColorBadge from "./ColorBadge.svelte";
   import { isStashHovered } from "$lib/stores/drag-state.svelte";
+  import { editDrafts, type EditDraft } from "$lib/stores/edit-drafts.svelte";
   import {
     aiService,
     type AIEnhanceContext,
@@ -145,9 +145,9 @@
 
   const adapter = new DesktopStorageAdapter();
   let copied = $state(false);
-  let isEditing = $state(false);
-  let editContent = $state("");
-  let editFiles = $state<Attachment[]>([]);
+  let isEditing = $derived(editDrafts.get(item.id) !== undefined);
+  // Only an edit that was just started takes the focus, not one that is back on screen.
+  let focusEditor = $state(false);
   let cardRef = $state<HTMLElement>();
   let stashHeight = $state<number | undefined>(undefined);
   let clickTimeout: ReturnType<typeof setTimeout> | undefined = undefined; // State for click debounce
@@ -357,13 +357,14 @@
   let stashColors = $derived(() => stashData.colors);
 
   $effect(() => {
-    if (isEditing) {
-      editContent = item.content;
-      editFiles = [...item.attachments];
-    } else {
-      stashHeight = undefined;
-    }
+    if (!isEditing) stashHeight = undefined;
   });
+
+  /** Write to the open edit. The editor clears its lists after the edit has ended, too. */
+  function changeDraft(change: Partial<EditDraft>) {
+    const draft = editDrafts.get(item.id);
+    if (draft) Object.assign(draft, change);
+  }
 
   /** Copy what the card shows. `invert` flips the setting about keeping tags. */
   async function handleCopy(invert = false) {
@@ -390,11 +391,11 @@
     if (content.trim() !== item.content || removedAttachments.length > 0 || added) {
       await onUpdate({ content, removedAttachments });
     }
-    isEditing = false;
+    editDrafts.end(item.id);
   }
 
   function cancelEdit() {
-    isEditing = false;
+    editDrafts.end(item.id);
   }
 
   /**
@@ -549,11 +550,12 @@
   }
 
   function startEditing() {
-    if (item.completed) return;
+    if (item.completed || isEditing) return;
     if (cardRef) {
       stashHeight = Math.max(200, cardRef.offsetHeight);
     }
-    isEditing = true;
+    focusEditor = true;
+    editDrafts.start(item);
   }
 
 
@@ -636,13 +638,27 @@
           <Editor
             currentContextId={item.contextId}
             existingStashId={item.id}
-            content={editContent}
-            files={editFiles}
+            bind:content={
+              () => editDrafts.get(item.id)?.content ?? "",
+              (content) => changeDraft({ content })
+            }
+            bind:files={
+              () => editDrafts.get(item.id)?.files ?? [],
+              (files) => changeDraft({ files })
+            }
+            bind:addedAssets={
+              () => editDrafts.get(item.id)?.added ?? [],
+              (added) => changeDraft({ added })
+            }
+            bind:removedAssets={
+              () => editDrafts.get(item.id)?.removed ?? [],
+              (removed) => changeDraft({ removed })
+            }
             initialFiles={item.attachments}
             onSave={saveEdit}
             onCancel={cancelEdit}
             saveLabel={$_("common.save")}
-            autoFocus={true}
+            autoFocus={focusEditor}
             {availableTags}
             {refCandidates}
             minHeight={stashHeight}

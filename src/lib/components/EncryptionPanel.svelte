@@ -36,6 +36,14 @@ See the GNU Affero General Public License for more details.
     import DeviceKeyPrompt from "./DeviceKeyPrompt.svelte";
     import { errorText } from "$lib/errors";
 
+    let {
+        unconfirmedCode = $bindable(false),
+    }: {
+        /// Whether a recovery code is on screen that nobody has confirmed yet. It is gone for
+        /// good once this panel is.
+        unconfirmedCode?: boolean;
+    } = $props();
+
     const adapter = new DesktopStorageAdapter();
 
     /// What the panel is polling for, when it is polling at all.
@@ -99,6 +107,16 @@ See the GNU Affero General Public License for more details.
     /// The last group of the code, which is what the type-back asks for. Enough to show the
     /// user actually has it in front of them without making them retype fifty characters.
     const expectedGroup = $derived(freshCode.split("-").pop() ?? "");
+
+    /// Nothing is encrypted, and so nothing is synced, before the code is confirmed. Without
+    /// one on screen the only way on is a new one.
+    const needsNewCode = $derived(
+        status?.state === "migrating" && status.unlocked && !status.recoveryAcknowledged,
+    );
+
+    $effect(() => {
+        unconfirmedCode = freshCode !== "";
+    });
 
     onMount(refresh);
 
@@ -213,6 +231,12 @@ See the GNU Affero General Public License for more details.
         await run(async () => {
             const result = await adapter.e2eeEnable();
             freshCode = result.recoveryCode;
+        });
+    }
+
+    async function reissueCode() {
+        await run(async () => {
+            freshCode = await adapter.e2eeReissueRecovery();
         });
     }
 
@@ -380,7 +404,20 @@ See the GNU Affero General Public License for more details.
 
     {:else}
         <!-- Converting or sealed. -->
-        {#if status.state === "migrating"}
+        {#if needsNewCode}
+            <div class="space-y-3 rounded-lg border border-primary/40 bg-card p-3">
+                <p class="text-xs">{$_("encryption.codeUnconfirmed")}</p>
+                <button
+                    type="button"
+                    class="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50"
+                    disabled={busy}
+                    onclick={reissueCode}
+                >
+                    {#if busy}<Loader2 size={12} class="animate-spin" aria-hidden="true" />{/if}
+                    {$_("encryption.newCode")}
+                </button>
+            </div>
+        {:else if status.state === "migrating"}
             <div class="space-y-2">
                 <p class="text-xs text-muted-foreground">
                     {#if remaining > 0}

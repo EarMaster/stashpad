@@ -32,6 +32,8 @@ struct World {
     changed_stashes: Option<Vec<StashItem>>,
     changed_contexts: Option<Vec<Context>>,
     positions: Vec<StashPosition>,
+    /// Attachments taken out of their stash, by stash.
+    removed: HashMap<String, Vec<String>>,
     stash_reply: Reply,
     context_reply: Reply,
     upload: Result<bool, UiError>,
@@ -47,6 +49,7 @@ struct World {
     synced_stashes: Vec<Vec<String>>,
     synced_contexts: Vec<Vec<String>>,
     synced_positions: Vec<Vec<String>>,
+    forgotten_removals: Vec<String>,
     uploads: Vec<String>,
     missing: Vec<Vec<String>>,
     statuses: Vec<StatusUpdate>,
@@ -112,6 +115,13 @@ impl SyncBackend for Fake {
     }
     fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError> {
         Ok(self.at().positions.clone())
+    }
+    fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>, UiError> {
+        Ok(self.at().removed.clone())
+    }
+    fn forget_removed_attachments(&self, ids: &[String]) -> Result<(), UiError> {
+        self.at().forgotten_removals.extend(ids.to_vec());
+        Ok(())
     }
     fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError> {
         self.at().synced_stashes.push(ids.to_vec());
@@ -194,6 +204,7 @@ impl Setup {
             changed_stashes: None,
             changed_contexts: None,
             positions: vec![],
+            removed: HashMap::new(),
             stash_reply: Ok(reply(json!([]))),
             context_reply: Ok(reply(json!([]))),
             upload: Ok(false),
@@ -207,6 +218,7 @@ impl Setup {
             synced_stashes: vec![],
             synced_contexts: vec![],
             synced_positions: vec![],
+            forgotten_removals: vec![],
             uploads: vec![],
             missing: vec![],
             statuses: vec![],
@@ -568,6 +580,51 @@ async fn a_refused_record_stays_queued() {
     })
     .await;
     assert_eq!(setup.at().synced_stashes, [["fine"]]);
+    let status = setup.engine.status();
+    assert_eq!(status.status, SyncStatus::Error, "it is not in the cloud");
+    assert_eq!(status.code, "cloud.changes_refused");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_attachment_is_named_until_the_server_took_it() {
+    let removed = |w: &mut World| {
+        w.stashes = Ok(vec![stash("s1", "", AT), stash("odd", "", AT)]);
+        w.removed = HashMap::from([
+            ("s1".to_string(), vec!["gone".to_string()]),
+            ("odd".to_string(), vec!["still-there".to_string()]),
+        ]);
+        w.stash_reply = Ok(json!({
+            "synced": [],
+            "serverTime": "2026-08-18T12:00:00Z",
+            "rejected": [{ "id": "odd", "reason": "unparseable createdAt" }],
+        }));
+    };
+    let setup = Setup::started(removed).await;
+    let world = setup.at();
+    assert_eq!(
+        world.pushed_stashes[0]["stashes"][0]["attachments"],
+        json!([{ "id": "gone", "deleted": true }])
+    );
+    assert_eq!(world.forgotten_removals, ["gone"]);
+}
+
+/// Leaving the encryption settings too early used to end syncing for good, with every sync
+/// still reported as a success.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_recovery_code_is_named_as_the_reason() {
+    let setup = Setup::started(|w| {
+        w.contexts = vec![context("c1", "Work", AT)];
+        w.context_reply = Ok(json!({
+            "synced": [],
+            "serverTime": "2026-08-18T12:00:00Z",
+            "rejected": [
+                { "id": "c1", "reason": "write down the recovery code before encrypting" },
+            ],
+        }));
+    })
+    .await;
+    assert_eq!(setup.status(), SyncStatus::Error);
+    assert_eq!(setup.engine.status().code, "cloud.recovery_unconfirmed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1081,6 +1138,12 @@ impl SyncBackend for Device {
     }
     fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError> {
         sql(self.db.lock().unwrap().claim_pending_positions())
+    }
+    fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>, UiError> {
+        sql(self.db.lock().unwrap().removed_attachments())
+    }
+    fn forget_removed_attachments(&self, ids: &[String]) -> Result<(), UiError> {
+        sql(self.db.lock().unwrap().forget_removed_attachments(ids))
     }
     fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError> {
         sql(self.db.lock().unwrap().mark_synced("stashes", ids))

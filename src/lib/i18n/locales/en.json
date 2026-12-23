@@ -303,6 +303,11 @@
     "typeBackLabel": "Type the last group ({group}) to confirm you have it",
     "typeBackMismatch": "That is not the last group of the code. Check what you wrote down.",
     "confirmWrittenDown": "I have written it down",
+    "codeUnconfirmed": "You have not confirmed your recovery code yet, and nothing is synced until you do. The code from last time cannot be shown again, so make a new one. It replaces the old one.",
+    "newCode": "Make a new recovery code",
+    "leaveTitle": "Leave without confirming the code?",
+    "leaveDescription": "The recovery code disappears when you leave, and nothing is synced until you confirm one. You can make a new one here later.",
+    "leaveConfirm": "Leave",
     "converting": "Encrypting your stashes. {count} still to go — you can keep working, and it carries on where it left off if you close the app.",
     "convertingDone": "Everything is encrypted. Finish to seal the account.",
     "progressLabel": "Encryption progress",
@@ -637,6 +642,7 @@
       "device_key_wrong_size": "That installation published a key of the wrong size, so it was not approved.",
       "fingerprint_mismatch": "The codes do not match. That installation shows {shown}, so do not approve it.",
       "not_encrypted": "This account is not encrypted.",
+      "locked": "This installation cannot read your encrypted stashes yet, so it does not sync. Approve it from one that can, or use your recovery code.",
       "attachment_truncated": "This file is incomplete and cannot be opened.",
       "attachment_undecryptable": "This file could not be decrypted.",
       "wrong_account_key": "That key does not belong to this account.",
@@ -664,6 +670,8 @@
     },
     "cloud": {
       "subscription_required": "Cloud Sync needs a subscription. You can upgrade under Settings.",
+      "recovery_unconfirmed": "Nothing is synced until you confirm your recovery code. Go to Encryption in the settings.",
+      "changes_refused": "The server did not accept some of your changes, so they are only on this device.",
       "storage_full": "Your cloud storage is full. Remove attachments or upgrade to add more."
     }
   },

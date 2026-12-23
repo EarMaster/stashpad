@@ -14,6 +14,7 @@
 //! Plugs the sync engine into the app: its database, its settings, its network calls, and
 //! the webview it reports to. The decisions are all in [`crate::sync_engine`].
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
@@ -143,6 +144,14 @@ impl SyncBackend for Host {
 
     fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError> {
         db(self.db.lock_db().claim_pending_positions())
+    }
+
+    fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>, UiError> {
+        db(self.db.lock_db().removed_attachments())
+    }
+
+    fn forget_removed_attachments(&self, ids: &[String]) -> Result<(), UiError> {
+        db(self.db.lock_db().forget_removed_attachments(ids))
     }
 
     fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError> {

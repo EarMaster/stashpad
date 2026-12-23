@@ -566,6 +566,7 @@ pub fn run() {
             e2ee_enrol::e2ee_status,
             e2ee_enrol::e2ee_register_device,
             e2ee_enrol::e2ee_enable,
+            e2ee_enrol::e2ee_reissue_recovery,
             e2ee_enrol::e2ee_approve_device,
             e2ee_enrol::e2ee_recover,
             e2ee_enrol::e2ee_acknowledge_recovery,

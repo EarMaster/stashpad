@@ -515,6 +515,20 @@
     await handleCloudLogout();
   }
 
+  // The recovery code is on screen once. Leaving takes it away, so that is asked about first.
+  let unconfirmedCode = $state(false);
+  let leaveDialogOpen = $state(false);
+  let leaveTo: (() => void) | null = null;
+
+  function leave(go: () => void) {
+    if (!unconfirmedCode) {
+      go();
+      return;
+    }
+    leaveTo = go;
+    leaveDialogOpen = true;
+  }
+
   /** Clears all cloud auth data, erases the stored token, and disables sync. */
   async function handleCloudLogout() {
     // Must go through the backend command: save_settings deliberately restores a
@@ -573,13 +587,14 @@
   <ViewHeader
     title={$_("settings.title")}
     backLabel={$_("settings.backToStash")}
-    onBack={() => {
-      // Only trigger cleanup for "after-n-days" strategy (not "on-close" which should only run on restart)
-      if (settings.clearCompletedStrategy === "after-n-days") {
-        adapter.triggerAutoCleanup();
-      }
-      onBack();
-    }}
+    onBack={() =>
+      leave(() => {
+        // Only trigger cleanup for "after-n-days" strategy (not "on-close" which should only run on restart)
+        if (settings.clearCompletedStrategy === "after-n-days") {
+          adapter.triggerAutoCleanup();
+        }
+        onBack();
+      })}
   />
 
   <div class="flex-1 overflow-y-auto p-4 scrollbar-hide">
@@ -646,7 +661,7 @@
 
         <button
           class="w-full flex items-center justify-between p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition-colors group"
-          onclick={onOpenContexts}
+          onclick={() => leave(onOpenContexts)}
         >
           <div class="flex flex-col items-start gap-1">
             <span class="text-sm font-medium"
@@ -945,7 +960,7 @@
                rendered for nobody at all. -->
           {#if settings.cloudConfig.enabled && settings.cloudConfig.userId}
             <div class="p-3 rounded-lg border border-border bg-card">
-              <EncryptionPanel />
+              <EncryptionPanel bind:unconfirmedCode />
             </div>
           {/if}
         {/if}
@@ -1879,6 +1894,15 @@
     <span>{$_("settings.cloudSync.auth.logoutConfirm.keepFolders")}</span>
   </label>
 </ConfirmationDialog>
+
+<ConfirmationDialog
+  bind:open={leaveDialogOpen}
+  title={$_("encryption.leaveTitle")}
+  description={$_("encryption.leaveDescription")}
+  confirmText={$_("encryption.leaveConfirm")}
+  variant="destructive"
+  onConfirm={() => leaveTo?.()}
+/>
 
 <CloudAuthModal
   bind:open={showAuthModal}

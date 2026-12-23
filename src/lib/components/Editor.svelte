@@ -71,6 +71,7 @@
   import { onMount, onDestroy, untrack, tick } from "svelte";
 
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
+  import type { AddedAsset } from "$lib/stores/edit-drafts.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
   import {
     checkAttachmentSizeLimits,
@@ -90,6 +91,8 @@
     existingStashId,
     content = $bindable(""),
     files = $bindable([]),
+    addedAssets = $bindable([]),
+    removedAssets = $bindable([]),
     initialFiles = [],
     onSave,
     onCancel,
@@ -108,6 +111,16 @@
     existingStashId?: string;
     content?: string;
     files?: Attachment[];
+    /**
+     * Files added and removed since the edit began: the added ones are deleted when it is
+     * cancelled, the removed ones when it is saved.
+     *
+     * By id, not by path. Two attachments of one name used to share a path, so an
+     * `indexOf(filePath)` lookup found whichever came first - which meant removing the
+     * second one un-tracked the first, and the survivor's file was then deleted on save.
+     */
+    addedAssets?: AddedAsset[];
+    removedAssets?: string[];
     /** Original attachments when editing - used for tracking adds/removes */
     initialFiles?: Attachment[];
     /**
@@ -200,16 +213,11 @@
   let pasteChoiceDialogOpen = $state(false);
   let pendingPasteText = $state<string | null>(null);
 
-  // Track files added/removed during edit session for deferred file operations
-  // Added files should be deleted on cancel, removed files should be deleted on save
-  // Tracked by id, not by path. Two attachments of one name used to share a path, so an
-  // `indexOf(filePath)` lookup found whichever came first - which meant removing the
-  // second one un-tracked the first, and the survivor's file was then deleted on save.
-  // Whatever a draft already holds when it is picked up again was added to it as well.
-  let addedAssets = $state<{ id: string; filePath: string }[]>(
-    untrack(() => (existingStashId ? [] : [...files])),
-  );
-  let removedAssets = $state<string[]>([]);
+  // Whatever the draft of a new stash already holds when it is picked up again was added
+  // to it as well.
+  untrack(() => {
+    if (!existingStashId) addedAssets = [...files];
+  });
 
   // Attachments that could not be added, shown as a warning chip next to the file list.
   // Not a dialog: a failed drop must not block typing, and the chip waits until it is
@@ -1050,12 +1058,12 @@
     // Check if this file was added during this edit session. Matched on the attachment
     // id: with two same-named attachments the path is not unique, and matching on it
     // un-tracked the wrong one - so the file the user meant to keep was deleted instead.
-    const addedIndex = addedAssets.findIndex((a) =>
+    const addedIndex = addedAssets.findIndex((a: AddedAsset) =>
       a.id && attachment.id ? a.id === attachment.id : a.filePath === attachment.filePath
     );
     if (addedIndex !== -1) {
       // Added during this session and stored already, so it goes right away
-      addedAssets = addedAssets.filter((_, i) => i !== addedIndex);
+      addedAssets = addedAssets.filter((_: AddedAsset, i: number) => i !== addedIndex);
       adapter.deleteAsset(attachment.id, attachment.filePath).catch((err) => {
         log.error("Failed to delete a file that was taken out again:", err);
       });

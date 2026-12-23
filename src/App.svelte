@@ -34,6 +34,7 @@
    import { fly } from "svelte/transition";
    import { Sparkles } from "lucide-svelte";
    import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { editDrafts } from "$lib/stores/edit-drafts.svelte";
    import { watchFullscreen } from "$lib/stores/window-frame.svelte";
    import { listen } from "@tauri-apps/api/event";
    import { check } from "@tauri-apps/plugin-updater";
@@ -204,7 +205,11 @@
       });
       const stopWatchingFullscreen = watchFullscreen();
       const unlisten = appWindow.onCloseRequested(async (event) => {
-         if (editorDraft.trim() || editorFiles.length > 0) {
+         if (
+            editorDraft.trim() ||
+            editorFiles.length > 0 ||
+            editDrafts.hasChanges()
+         ) {
             event.preventDefault();
             showExitConfirmation = true;
          }
@@ -854,9 +859,14 @@
          description={$_("exitDialog.description")}
          confirmText={$_("exitDialog.discardAndExit")}
          variant="destructive"
-         onConfirm={() => {
+         onConfirm={async () => {
             editorDraft = "";
             editorFiles = [];
+            for (const { id, filePath } of editDrafts.discardAll()) {
+               await adapter
+                  .deleteAsset(id, filePath)
+                  .catch((e) => log.error("Could not delete a file of a discarded edit:", e));
+            }
             appWindow.close();
          }}
       />

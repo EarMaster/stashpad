@@ -250,19 +250,19 @@ fn open(
         _ => return Err(format!("unknown field {}/{}", kind, field).into()),
     };
 
-    let key = e2ee_session::content_key_bytes()
+    let (key, epoch) = e2ee_session::content_key(user_id)
         .ok_or("This installation does not hold the key for this export")?;
 
     crate::envelope::open(
         &key,
-        e2ee_session::epoch(),
+        epoch,
         value,
         &crate::envelope::Binding {
             user_id,
             kind: binding.0,
             record_id,
             field: binding.1,
-            epoch: e2ee_session::epoch(),
+            epoch,
         },
     )
     .map_err(|e| format!("{:?}", e))

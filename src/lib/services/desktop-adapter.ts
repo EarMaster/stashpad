@@ -450,6 +450,10 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('e2ee_enable');
     }
 
+    async e2eeReissueRecovery(): Promise<string> {
+        return await invoke('e2ee_reissue_recovery');
+    }
+
     async e2eeApproveDevice(deviceId: string, expectedFingerprint: string): Promise<void> {
         await invoke('e2ee_approve_device', { deviceId, expectedFingerprint });
     }

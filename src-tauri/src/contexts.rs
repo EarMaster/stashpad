@@ -57,12 +57,13 @@ pub async fn update_context(
 }
 
 /// Note that a context has just been switched to. Returns when, for the interface to show.
+///
+/// Not a change to sync: see [`mark_used`].
 #[tauri::command]
 pub async fn mark_context_used(
     state: State<'_, Arc<DbState>>,
     id: String,
 ) -> Result<String, UiError> {
-    let _sync = crate::sync_host::SyncAfter;
     mark_used(&state.lock_db(), &id)
 }
 
@@ -138,14 +139,20 @@ fn update(db: &mut DbManager, id: &str, change: ContextChange) -> Result<(), UiE
         .map_err(failed)
 }
 
+/// Switching to a context is not an edit of it. Counting it as one sent this device's copy of
+/// the name, description and rules as the newest there is, over changes from elsewhere that it
+/// had not fetched yet.
+///
+/// A row from before `updated_at` existed gets one here, because without it the sync takes
+/// `last_used` for the time of the last edit.
 fn mark_used(db: &DbManager, id: &str) -> Result<String, UiError> {
     let now = crate::time::now_iso();
     let changed = db
         .conn
         .execute(
-            "UPDATE contexts SET last_used = ?2, updated_at = ?3, pending_sync = 1 \
+            "UPDATE contexts SET last_used = ?2, updated_at = COALESCE(updated_at, 0) \
              WHERE id = ?1 AND COALESCE(deleted, 0) = 0",
-            params![id, now, crate::time::now_ts()],
+            params![id, now],
         )
         .map_err(failed)?;
     if changed == 0 {
@@ -213,11 +220,39 @@ mod tests {
         let made = create(&mut db, "Work".into()).unwrap();
         update(&mut db, &made.id, change("Play")).unwrap();
         synced(&db);
+        let edited = read(&db, &made.id).updated_at;
+        db.conn
+            .execute("UPDATE contexts SET updated_at = updated_at - 60", [])
+            .unwrap();
         let when = mark_used(&db, &made.id).unwrap();
         let saved = read(&db, &made.id);
         assert_eq!(saved.name, "Play");
         assert_eq!(saved.last_used, Some(when));
-        assert!(pending(&db, &made.id));
+        assert_eq!(saved.updated_at, edited.map(|at| at - 60));
+        assert!(!pending(&db, &made.id), "switching to it is not an edit");
+    }
+
+    /// Switching used to count as an edit, so the stale copy won over a change made elsewhere.
+    #[test]
+    fn a_change_from_elsewhere_survives_switching_to_the_context() {
+        let mut db = db();
+        let made = create(&mut db, "Work".into()).unwrap();
+        synced(&db);
+        let changed_elsewhere = Context {
+            name: "Renamed".into(),
+            last_used: None,
+            updated_at: made_at(&db, &made.id).map(|at| at + 1),
+            ..made.clone()
+        };
+        let when = mark_used(&db, &made.id).unwrap();
+        db.import_contexts(&[changed_elsewhere]).unwrap();
+        let saved = read(&db, &made.id);
+        assert_eq!(saved.name, "Renamed");
+        assert_eq!(saved.last_used, Some(when), "it was used here all the same");
+    }
+
+    fn made_at(db: &DbManager, id: &str) -> Option<u64> {
+        read(db, id).updated_at
     }
 
     #[test]

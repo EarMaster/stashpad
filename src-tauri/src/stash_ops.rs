@@ -211,8 +211,7 @@ pub fn update(db: &mut DbManager, id: &str, change: &StashChange) -> Result<Vec<
             .optional()
             .map_err(failed)?;
         let Some(path) = path else { continue };
-        tx.execute("DELETE FROM attachments WHERE id = ?1", params![attachment])
-            .map_err(failed)?;
+        remove_attachment(&tx, attachment).map_err(failed)?;
         paths.push(path);
     }
 
@@ -225,6 +224,34 @@ pub fn update(db: &mut DbManager, id: &str, change: &StashChange) -> Result<Vec<
     }
     tx.commit().map_err(failed)?;
     Ok(unused)
+}
+
+/// Take an attachment out of its stash, and have the next sync say so.
+///
+/// Run this in a transaction. Does nothing for an attachment that has no row yet.
+pub fn remove_attachment(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO removed_attachments (id, stash_id) \
+         SELECT id, stash_id FROM attachments WHERE id = ?1",
+        params![id],
+    )?;
+    // The stash itself has to be sent, because that is what carries its attachments.
+    conn.execute(
+        "UPDATE stashes SET updated_at = ?2, pending_sync = 1 \
+         WHERE id = (SELECT stash_id FROM attachments WHERE id = ?1)",
+        params![id, now_ts()],
+    )?;
+    conn.execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Whether this attachment was taken out here and the server has not heard of it yet.
+pub fn was_removed(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_attachments WHERE id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )
 }
 
 /// Whether an attachment still refers to this file.
@@ -602,6 +629,25 @@ mod tests {
         let unused = update(&mut db, NOTE, &change).unwrap();
         assert_eq!(unused, [PathBuf::from(&made.attachments[0].file_path)]);
         assert!(live_stash(&db, NOTE).unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn a_removed_attachment_stays_removed_until_the_server_knows() {
+        let (mut db, cache) = setup();
+        let before = with_file(&mut db, cache.path());
+        all_synced(&db);
+        let tx = db.conn.transaction().unwrap();
+        remove_attachment(&tx, FILE).unwrap();
+        tx.commit().unwrap();
+        assert!(pending(&db, NOTE).0, "the stash has to be sent for it");
+        assert_eq!(db.removed_attachments().unwrap()[NOTE], [FILE]);
+
+        // An answer to a request from before the removal still lists it.
+        db.import_stashes(&vec![before]).unwrap();
+        assert!(live_stash(&db, NOTE).unwrap().attachments.is_empty());
+
+        db.forget_removed_attachments(&[FILE.into()]).unwrap();
+        assert!(db.removed_attachments().unwrap().is_empty());
     }
 
     #[test]

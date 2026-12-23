@@ -31,6 +31,26 @@ popover, not for the person who wrote the commit.
 
 ### Fixed
 
+- **Changing accounts no longer encrypts your stashes with the old account's key.** If you signed out
+  of an encrypted account and linked another one without restarting Stashpad, everything was sent to
+  the new account sealed with a key it does not have, and no device could open it there. The key is
+  now tied to its account and is dropped with it
+- **An edit you have not saved survives leaving the stash.** Switching the context, which also
+  happens by itself when another window matches a rule, opening the settings, searching or filtering
+  threw away what you had typed into a stash. It is now still there when you come back, and closing
+  the window asks first. It is kept until you quit Stashpad, not beyond that
+- **An edit on one device no longer deletes an attachment another device has just added.** A device
+  that had not heard of the file yet listed the stash without it, and the cloud took that for a
+  removal. Taking an attachment out is now sent as just that
+- **Turning on encryption can no longer leave you unable to sync.** If you left the settings before
+  confirming the recovery code, the code was gone, there was no way to get another one, and nothing
+  you changed reached the cloud while Stashpad reported success. You are now asked before leaving,
+  can make a new code at any time until one is confirmed, and are told when the cloud refuses
+  changes
+- **Switching to a context no longer undoes changes made to it elsewhere.** The switch counted as an
+  edit, so an older name, description or set of rules replaced what another device or an agent had
+  just written, and a deleted context came back empty. When a context was last used now stays on
+  each device
 - **A stash that could not be saved stays in the editor.** If writing it down failed, Stashpad
   emptied the editor as if all was well, and the text was gone. It now stays where it is and you are
   told why. Completing, moving, sorting and deleting also say so when they did not work
@@ -76,6 +96,12 @@ popover, not for the person who wrote the commit.
 - A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
   instead of failing with the same error every few minutes
 - The first sync on a new device no longer sends everything twice
+
+### Security
+
+- **On a Mac, an image dragged from a browser can only become an image.** The server it came from
+  could choose the ending of the file, and with a prepared one write a file of its choice into your
+  home folder. Only known image types are accepted now
 
 ## [1.12.3] - 2026-12-08
 

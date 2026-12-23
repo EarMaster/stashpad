@@ -364,6 +364,8 @@ export interface IStorageService {
     e2eeRegisterDevice(): Promise<string>;
     /** Returns the recovery code, shown once and never retrievable again. */
     e2eeEnable(): Promise<E2eeEnableResult>;
+    /** A new recovery code, as long as none has been confirmed. Shown once like the first. */
+    e2eeReissueRecovery(): Promise<string>;
     e2eeApproveDevice(deviceId: string, expectedFingerprint: string): Promise<void>;
     e2eeRecover(code: string): Promise<void>;
     e2eeAcknowledgeRecovery(): Promise<void>;

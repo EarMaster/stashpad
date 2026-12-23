@@ -303,6 +303,11 @@
     "typeBackLabel": "输入最后一组（{group}），以确认你已保存它",
     "typeBackMismatch": "这不是恢复码的最后一组。请检查你写下的内容。",
     "confirmWrittenDown": "我已经写下来了",
+    "codeUnconfirmed": "你还没有确认恢复码，在确认之前不会同步任何内容。上次的恢复码无法再次显示，请创建一个新的，它会取代旧的恢复码。",
+    "newCode": "创建新的恢复码",
+    "leaveTitle": "不确认恢复码就离开？",
+    "leaveDescription": "离开后恢复码会消失，并且在你确认恢复码之前不会同步任何内容。你之后可以在这里创建新的恢复码。",
+    "leaveConfirm": "离开",
     "converting": "正在加密你的暂存项，还剩 {count} 个。你可以继续工作；如果关闭应用，下次会从中断处继续。",
     "convertingDone": "所有内容均已加密。点击“完成”以封存该账户。",
     "progressLabel": "加密进度",
@@ -637,6 +642,7 @@
       "device_key_wrong_size": "该安装发布的密钥大小不正确，因此未予批准。",
       "fingerprint_mismatch": "代码不一致。该安装显示的是 {shown}，请不要批准它。",
       "not_encrypted": "此账户未加密。",
+      "locked": "此安装还无法读取你的加密暂存项，因此不会同步。请在已能读取它们的安装上批准此安装，或使用你的恢复码。",
       "attachment_truncated": "此文件不完整，无法打开。",
       "attachment_undecryptable": "无法解密此文件。",
       "wrong_account_key": "该密钥不属于此账户。",
@@ -664,6 +670,8 @@
     },
     "cloud": {
       "subscription_required": "云同步需要订阅。你可以在设置中升级。",
+      "recovery_unconfirmed": "在你确认恢复码之前不会同步任何内容。请前往设置中的“加密”。",
+      "changes_refused": "服务器未接受你的部分更改，它们只保存在这台设备上。",
       "storage_full": "你的云存储空间已满。请删除一些附件，或升级以获得更多空间。"
     }
   },

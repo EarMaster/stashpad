@@ -22,6 +22,7 @@
    import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
    import type { StashItem, StashChange, Context, AIConfig } from "$lib/types";
    import { queueCache } from "$lib/stores/queue-cache";
+   import { editDrafts } from "$lib/stores/edit-drafts.svelte";
    import { _ } from "$lib/i18n";
    import { extractTagsAndColors } from "$lib/utils/tags";
    import StashCard from "./StashCard.svelte";
@@ -847,6 +848,7 @@
       if (result) {
          stashes = result;
          loaded = true;
+         editDrafts.keepOnly(result);
          syncLists();
          if (newStashId) {
             checkNewStashVisibility();

@@ -71,9 +71,35 @@ fn file_name(url: Option<&str>, ext: &str) -> String {
             _ => s,
         })
         .map(|s| s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"))
-        .filter(|s| !s.trim().is_empty())
+        // A name of nothing but dots is a folder, not a file.
+        .filter(|s| {
+            !s.trim_matches(|c: char| c == '.' || c.is_whitespace())
+                .is_empty()
+        })
         .unwrap_or_else(|| "dropped-image".to_string());
     format!("{}.{}", stem, ext)
+}
+
+/// The extension for a downloaded image, or nothing when this is no image we know.
+///
+/// The type comes from the server the image was dragged from, so what it says must not become
+/// part of a path: `image//../../.zshenv` once named a file in the home folder.
+#[cfg(any(target_os = "macos", test))]
+fn image_extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/png" | "image/apng" => "png",
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" | "image/x-ms-bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -87,7 +113,7 @@ mod macos {
 
     use std::path::PathBuf;
 
-    use super::{file_name, nothing_usable};
+    use super::{file_name, image_extension, nothing_usable};
     use crate::uierror::UiError;
 
     /// Scratch folder for the image of the latest browser drop. Emptied on every drop, so at
@@ -160,7 +186,7 @@ mod macos {
         let mut download_error = None;
         if let Some(url) = &contents.url {
             match download(url).await {
-                Ok((bytes, ext)) => return write_scratch(&file_name(Some(url), &ext), &bytes),
+                Ok((bytes, ext)) => return write_scratch(&file_name(Some(url), ext), &bytes),
                 Err(reason) => {
                     log::warn!("Could not download dropped image {}: {}", url, reason);
                     download_error = Some(reason);
@@ -189,7 +215,7 @@ mod macos {
     }
 
     /// Fetch the image behind a dropped URL, with its file extension.
-    async fn download(url: &str) -> Result<(Vec<u8>, String), String> {
+    async fn download(url: &str) -> Result<(Vec<u8>, &'static str), String> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
@@ -207,21 +233,16 @@ mod macos {
             .and_then(|v| v.split(';').next())
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        if !mime.starts_with("image/") {
+        let Some(ext) = image_extension(&mime) else {
             let shown = if mime.is_empty() {
                 "no content type"
             } else {
                 mime.as_str()
             };
-            return Err(format!("the address returned {}, not an image", shown));
-        }
-        let ext = match mime.as_str() {
-            // mime_guess lists "jpe" first for image/jpeg
-            "image/jpeg" => "jpg".to_string(),
-            _ => mime_guess::get_mime_extensions_str(&mime)
-                .and_then(|exts| exts.first())
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| mime.trim_start_matches("image/").to_string()),
+            return Err(format!(
+                "the address returned {}, not an image Stashpad knows",
+                shown
+            ));
         };
 
         if response
@@ -248,7 +269,7 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
-    use super::file_name;
+    use super::{file_name, image_extension};
 
     #[test]
     fn names_the_file_after_the_url() {
@@ -278,6 +299,32 @@ mod tests {
             file_name(Some("https://example.com/a/K%C3%A4se%3Akuchen.png"), "png"),
             "Käse_kuchen.png"
         );
+    }
+
+    #[test]
+    fn a_type_from_the_server_never_becomes_part_of_the_path() {
+        assert_eq!(image_extension("image/jpeg"), Some("jpg"));
+        for hostile in [
+            "image//../../.zshenv",
+            "image/../x",
+            "image/",
+            "image/sh",
+            "",
+        ] {
+            assert_eq!(image_extension(hostile), None, "{hostile}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_dots_is_no_name() {
+        for url in [
+            "https://example.com/..foo",
+            "https://example.com/...png",
+            "https://example.com/%2E%2E%2E",
+            "https://example.com/%20..%20.png",
+        ] {
+            assert_eq!(file_name(Some(url), "png"), "dropped-image.png", "{url}");
+        }
     }
 
     #[test]

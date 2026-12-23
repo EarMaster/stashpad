@@ -198,6 +198,9 @@ pub trait SyncBackend: Send + Sync + 'static {
     fn claim_stashes(&self) -> Result<Vec<StashItem>, UiError>;
     fn claim_contexts(&self) -> Result<Vec<Context>, UiError>;
     fn claim_positions(&self) -> Result<Vec<StashPosition>, UiError>;
+    /// Attachments taken out of each stash that the server has not heard of, by stash.
+    fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>, UiError>;
+    fn forget_removed_attachments(&self, ids: &[String]) -> Result<(), UiError>;
     fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError>;
     fn mark_contexts_synced(&self, ids: &[String]) -> Result<(), UiError>;
     fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError>;
@@ -651,6 +654,9 @@ impl<B: SyncBackend> SyncEngine<B> {
         // Orderings are claimed separately from the records: a reorder must not drag the
         // record's content along, or it can overwrite an edit made elsewhere.
         let push_positions = self.backend.claim_positions()?;
+        // Read after the stashes were claimed: a removal queues its stash again, so one made
+        // since then goes out with the next push at the latest.
+        let removed = self.backend.removed_attachments()?;
 
         let context_payload = json!({
             "deviceId": device_id,
@@ -662,7 +668,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             "deviceId": device_id,
             "deviceName": device_name,
             "lastSyncAt": cursor,
-            "stashes": push_stashes.iter().map(stash_payload).collect::<Vec<_>>(),
+            "stashes": push_stashes.iter().map(|s| stash_payload(s, &removed)).collect::<Vec<_>>(),
             "positions": push_positions,
         });
 
@@ -708,6 +714,15 @@ impl<B: SyncBackend> SyncEngine<B> {
             if !accepted.is_empty() {
                 if let Err(e) = self.backend.mark_stashes_synced(&accepted) {
                     log::warn!("[CloudSync] Could not clear pending stashes: {}", e);
+                }
+                let gone: Vec<String> = accepted
+                    .iter()
+                    .filter_map(|id| removed.get(id))
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if let Err(e) = self.backend.forget_removed_attachments(&gone) {
+                    log::warn!("[CloudSync] Could not clear removed attachments: {}", e);
                 }
             }
 
@@ -761,7 +776,13 @@ impl<B: SyncBackend> SyncEngine<B> {
 
         let summary = format!("Synced {} stashes, {} contexts", stash_count, context_count);
         log::info!("[CloudSync] {}", summary);
+        let refusal = refusal([&context_response, &stash_response].into_iter().flatten());
         match uploads.failure {
+            // What the server would not take is on no other device, whatever else went well.
+            _ if refusal.is_some() => {
+                let (code, message) = refusal.unwrap_or_default();
+                self.set_status(SyncStatus::Error, Some(message), code, applied, None);
+            }
             // Stashes syncing while attachments silently fail is not a success. What was
             // pulled *down* is still reported: omitting it left new stashes invisible until
             // something else happened to reload the queue.
@@ -1031,7 +1052,23 @@ fn or_null(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
-fn stash_payload(stash: &StashItem) -> Value {
+fn stash_payload(stash: &StashItem, removed: &HashMap<String, Vec<String>>) -> Value {
+    let present = stash.attachments.iter().map(|a| {
+        json!({
+            "id": a.id,
+            "fileName": a.file_name,
+            "fileSize": a.file_size,
+            "mimeType": or_null(&a.mime_type),
+            "syntax": or_null(&a.syntax),
+        })
+    });
+    // Named, not just left out: a push that merely does not list an attachment may come from
+    // a device that has not heard of it.
+    let gone = removed
+        .get(&stash.id)
+        .into_iter()
+        .flatten()
+        .map(|id| json!({ "id": id, "deleted": true }));
     json!({
         "id": stash.id,
         // Never empty: every stash belongs to a context, and the cloud files a missing one
@@ -1044,13 +1081,7 @@ fn stash_payload(stash: &StashItem) -> Value {
         "createdAt": stash.created_at,
         "updatedAt": iso_from_seconds(stash_seconds(stash)),
         "deleted": stash.deleted,
-        "attachments": stash.attachments.iter().map(|a| json!({
-            "id": a.id,
-            "fileName": a.file_name,
-            "fileSize": a.file_size,
-            "mimeType": or_null(&a.mime_type),
-            "syntax": or_null(&a.syntax),
-        })).collect::<Vec<_>>(),
+        "attachments": present.chain(gone).collect::<Vec<_>>(),
     })
 }
 
@@ -1157,6 +1188,33 @@ fn accepted_ids<'a>(
     sent.filter(|id| !refused.iter().any(|r| r["id"].as_str() == Some(id)))
         .cloned()
         .collect()
+}
+
+/// What to tell the user when the server did not take everything it was sent: the code to look
+/// the text up by, and the text in English.
+fn refusal<'a>(responses: impl Iterator<Item = &'a Value>) -> Option<(&'static str, &'static str)> {
+    let reasons: Vec<&str> = responses
+        .filter_map(|response| response["rejected"].as_array())
+        .flatten()
+        .map(|record| record["reason"].as_str().unwrap_or_default())
+        .collect();
+    if reasons.is_empty() {
+        return None;
+    }
+    // Worded in `cloud/src/routes/sync.rs`.
+    if reasons
+        .iter()
+        .any(|reason| reason.starts_with("write down the recovery code"))
+    {
+        return Some((
+            "cloud.recovery_unconfirmed",
+            "Nothing is synced until you confirm your recovery code in the settings",
+        ));
+    }
+    Some((
+        "cloud.changes_refused",
+        "The server did not accept some of your changes",
+    ))
 }
 
 /// Whole Unix seconds of a timestamp string; the local column stores no more than that.

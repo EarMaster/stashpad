@@ -297,6 +297,7 @@ pub async fn exchange_link_code_api(
         // sync cursor above all, with which this one would only ever be sent what changes
         // from now on, and never the stashes already here.
         if config.user_id != user_id_val {
+            crate::e2ee_session::clear_content_key();
             config.email = None;
             config.subscription_tier = None;
             config.subscription_status = None;
@@ -318,6 +319,25 @@ pub async fn exchange_link_code_api(
     let mut return_config = config;
     return_config.access_token = None;
     Ok(return_config)
+}
+
+/// The id of the linked account, or nothing.
+pub(crate) fn account_id(settings_state: &Arc<SettingsState>) -> String {
+    settings_state
+        .lock_settings()
+        .cloud_config
+        .as_ref()
+        .and_then(|config| config.user_id.clone())
+        .unwrap_or_default()
+}
+
+/// Fails when the key went away while a sync was waiting for its answer, which is what signing
+/// out does. Whatever could not be opened for that reason is not to be reported as received.
+fn still_unlocked(had_key: bool, user_id: &str) -> Result<(), UiError> {
+    if had_key && !crate::e2ee_session::is_unlocked(user_id) {
+        return Err("The account was unlinked during this sync".into());
+    }
+    Ok(())
 }
 
 /// Push local stashes and receive what other devices changed, sealing and opening them on the
@@ -351,13 +371,14 @@ pub async fn push_stashes(
     // Free once unlocked - the call returns without touching the network - so this costs
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
-    if !crate::e2ee_session::is_unlocked() {
+    if !crate::e2ee_session::is_unlocked(&user_id) {
         if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
 
     crate::e2ee_session::seal_stash_payload(&mut payload, &user_id)?;
+    let had_key = crate::e2ee_session::is_unlocked(&user_id);
 
     let client = api_client()?;
     let response = client
@@ -395,6 +416,7 @@ pub async fn push_stashes(
     // them. They must never reach a local row: stored as a placeholder and later edited,
     // an unopenable value is pushed back up as though it were the record.
     let unreadable = crate::e2ee_session::open_stash_response(&mut body, &user_id);
+    still_unlocked(had_key, &user_id)?;
     if !unreadable.is_empty() {
         log::warn!(
             "{} stash(es) in this sync could not be decrypted and were skipped",
@@ -1038,13 +1060,14 @@ pub async fn push_contexts(
     // Free once unlocked - the call returns without touching the network - so this costs
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
-    if !crate::e2ee_session::is_unlocked() {
+    if !crate::e2ee_session::is_unlocked(&user_id) {
         if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
 
     crate::e2ee_session::seal_context_payload(&mut payload, &user_id)?;
+    let had_key = crate::e2ee_session::is_unlocked(&user_id);
 
     let client = api_client()?;
     let response = client
@@ -1077,6 +1100,7 @@ pub async fn push_contexts(
         .map_err(|e| format!("Failed to parse sync response: {}", e))?;
 
     let unreadable = crate::e2ee_session::open_context_response(&mut body, &user_id);
+    still_unlocked(had_key, &user_id)?;
     if !unreadable.is_empty() {
         log::warn!(
             "{} context(s) in this sync could not be decrypted and were skipped",
@@ -1188,7 +1212,7 @@ pub fn connect_websocket(
                     // A no-op once unlocked: the call returns immediately without touching
                     // the network, so the ordinary reconnect costs nothing. Spawned so a slow
                     // response cannot hold up the read loop below.
-                    if !crate::e2ee_session::is_unlocked() {
+                    if !crate::e2ee_session::is_unlocked(&account_id(&task_settings)) {
                         let unlock_settings = task_settings.clone();
                         tauri::async_runtime::spawn(async move {
                             match crate::e2ee_enrol::unlock_this_installation(&unlock_settings)
@@ -1415,11 +1439,18 @@ mod tests {
 // Re-encrypting attachments written before encryption was switched on
 // ---------------------------------------------------------------------------------------
 
-/// Set once this session has done all the attachment conversion it can: everything is
-/// sealed, or what is left is nothing this installation can fix. Saves a listing request -
+/// The account for which this session has done all the attachment conversion it can: everything
+/// is sealed, or what is left is nothing this installation can fix. Saves a listing request -
 /// and a storage check per file on the server - on every later sync.
-static ATTACHMENTS_SETTLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ATTACHMENTS_SETTLED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn attachments_settled(user_id: &str) -> bool {
+    lock_or_recover(&ATTACHMENTS_SETTLED).as_deref() == Some(user_id)
+}
+
+fn settle_attachments(user_id: &str) {
+    *lock_or_recover(&ATTACHMENTS_SETTLED) = Some(user_id.to_string());
+}
 
 /// Most attachments re-encrypted in one sync cycle.
 ///
@@ -1483,21 +1514,11 @@ pub async fn convert_attachments_to_encrypted(
     state: &Arc<DbState>,
     settings: &Arc<SettingsState>,
 ) -> Result<AttachmentConversion, UiError> {
-    use std::sync::atomic::Ordering;
-
     let mut report = AttachmentConversion::default();
-    if ATTACHMENTS_SETTLED.load(Ordering::Relaxed) || !crate::e2ee_session::is_unlocked() {
+    let user_id = account_id(settings);
+    if attachments_settled(&user_id) || !crate::e2ee_session::is_unlocked(&user_id) {
         return Ok(report);
     }
-
-    let user_id = {
-        let settings = settings.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
 
     // Files this pass could not convert stay in the list, so the next page starts past them.
     let mut offset: i64 = 0;
@@ -1510,7 +1531,7 @@ pub async fn convert_attachments_to_encrypted(
         .await?;
 
         if !page["encrypted"].as_bool().unwrap_or(false) {
-            ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+            settle_attachments(&user_id);
             return Ok(report);
         }
         if first_page {
@@ -1524,7 +1545,7 @@ pub async fn convert_attachments_to_encrypted(
                 e2ee_post(settings, "/e2ee/attachments-done", serde_json::json!({})).await?;
                 log::info!("[Attachment] Every attachment on this account is encrypted");
             }
-            ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+            settle_attachments(&user_id);
             return Ok(report);
         }
 
@@ -1583,7 +1604,7 @@ pub async fn convert_attachments_to_encrypted(
 
     // Every page read, and what is left is nothing this installation can do more about.
     if report.converted == 0 {
-        ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+        settle_attachments(&user_id);
     }
     if report.unrecoverable > 0 {
         log::warn!(

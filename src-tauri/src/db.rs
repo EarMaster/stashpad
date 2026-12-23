@@ -12,9 +12,11 @@
 // See the GNU Affero General Public License for more details.
 
 use crate::models::{Attachment, Context, ContextRule, StashItem, StashPosition};
+use crate::stash_ops;
 pub use crate::time::now_ts;
 use crate::time::{canonical, canonical_opt};
 use rusqlite::{params, Connection, OptionalExtension, Result};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Which clock owns `updated_at` for a given write.
@@ -171,6 +173,18 @@ impl DbManager {
                 mime_type TEXT,
                 syntax TEXT,
                 created_at TEXT NOT NULL,
+                FOREIGN KEY(stash_id) REFERENCES stashes(id) ON DELETE CASCADE
+            )",
+            [],
+        )?;
+
+        // Attachments the user took out of a stash, until the server has heard of it. A push
+        // names them, because an attachment that is merely missing from it can also be one
+        // this device has not heard of yet.
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS removed_attachments (
+                id TEXT PRIMARY KEY,
+                stash_id TEXT NOT NULL,
                 FOREIGN KEY(stash_id) REFERENCES stashes(id) ON DELETE CASCADE
             )",
             [],
@@ -849,7 +863,9 @@ impl DbManager {
             };
 
             tx.execute(
-                "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted, description, pending_sync) VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?6, 0)",
+                // When it was last used here is not something another device knows, so the
+                // later of the two stays.
+                "INSERT OR REPLACE INTO contexts (id, name, rules, last_used, updated_at, deleted, description, pending_sync) VALUES (?1, ?2, ?3, NULLIF(MAX(COALESCE(?4, ''), COALESCE((SELECT last_used FROM contexts WHERE id = ?1), '')), ''), ?5, ?7, ?6, 0)",
                 params![
                     ctx.id,
                     name,
@@ -1176,6 +1192,30 @@ impl DbManager {
         Ok(())
     }
 
+    /// The attachments taken out of each stash that the server has not heard of yet.
+    pub fn removed_attachments(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT stash_id, id FROM removed_attachments ORDER BY id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut removed: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (stash_id, id): (String, String) = row?;
+            removed.entry(stash_id).or_default().push(id);
+        }
+        Ok(removed)
+    }
+
+    /// Forget removals the server accepted. By attachment, so that one made while the push
+    /// was running stays for the next.
+    pub fn forget_removed_attachments(&mut self, ids: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM removed_attachments WHERE id = ?1", params![id])?;
+        }
+        tx.commit()
+    }
+
     /// Orderings this device has changed and the server has not acknowledged.
     ///
     /// Uses the same three-state machine as `pending_sync` for the same reason: a reorder
@@ -1359,6 +1399,21 @@ impl DbManager {
                 {
                     log::warn!("Skipping an attachment with a malformed id");
                     continue;
+                }
+                match origin {
+                    // Taken out here while the request was running: the server does not know
+                    // yet, and its answer must not bring the attachment back.
+                    WriteOrigin::SyncImport => {
+                        if stash_ops::was_removed(&tx, &att.id)? {
+                            continue;
+                        }
+                    }
+                    WriteOrigin::LocalEdit => {
+                        tx.execute(
+                            "DELETE FROM removed_attachments WHERE id = ?1",
+                            params![att.id],
+                        )?;
+                    }
                 }
                 tx.execute(
                     // Never blank an existing local path: the server has no concept of a

@@ -566,6 +566,8 @@ pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), Ui
 
         settings.clone()
     };
+    // The next account must not find this one's key.
+    crate::e2ee_session::clear_content_key();
 
     let _ = tauri::async_runtime::spawn_blocking(|| {
         crate::keychain::delete_cloud_token_from_keychain();

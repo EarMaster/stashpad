@@ -465,6 +465,21 @@ fn attachment_path(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<St
     Ok(path.unwrap_or_default())
 }
 
+/// The attachments whose file is at this path.
+fn attachments_at(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM attachments WHERE file_path = ?1")?;
+    let ids = stmt.query_map(params![path], |row| row.get(0))?;
+    ids.collect()
+}
+
+fn remove_rows(conn: &mut rusqlite::Connection, ids: &[String]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for id in ids {
+        stash_ops::remove_attachment(&tx, id)?;
+    }
+    tx.commit()
+}
+
 /// Deletes an asset file from the cache directory, and the row that referenced it.
 ///
 /// Only deletes files that are within the cache directory structure
@@ -488,12 +503,10 @@ pub async fn delete_asset(
     // only the row to remove.
     let path = match id.as_deref() {
         Some(id) if path.trim().is_empty() => {
-            let db = state.lock_db();
+            let mut db = state.lock_db();
             let stored = attachment_path(&db.conn, id).map_err(|e| e.to_string())?;
             if stored.trim().is_empty() {
-                db.conn
-                    .execute("DELETE FROM attachments WHERE id = ?1", params![id])
-                    .map_err(|e| e.to_string())?;
+                remove_rows(&mut db.conn, &[id.to_string()]).map_err(|e| e.to_string())?;
                 return Ok(());
             }
             stored
@@ -512,19 +525,14 @@ pub async fn delete_asset(
     let path_str = file_path.to_string_lossy().into_owned();
 
     let still_used = {
-        let db = state.lock_db();
+        let mut db = state.lock_db();
         // A file in a stash that is still being written has no row yet, and then this
         // removes none.
-        let removed = match id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => db
-                .conn
-                .execute("DELETE FROM attachments WHERE id = ?1", params![id]),
-            None => db.conn.execute(
-                "DELETE FROM attachments WHERE file_path = ?1",
-                params![path_str],
-            ),
+        let ids = match id.filter(|id| !id.is_empty()) {
+            Some(id) => vec![id],
+            None => attachments_at(&db.conn, &path_str).map_err(|e| e.to_string())?,
         };
-        removed.map_err(|e| e.to_string())?;
+        remove_rows(&mut db.conn, &ids).map_err(|e| e.to_string())?;
         // Rows from before names were made unique can share a file.
         stash_ops::is_used(&db.conn, &path_str).map_err(|e| e.to_string())?
     };

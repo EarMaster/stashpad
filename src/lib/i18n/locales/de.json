@@ -303,6 +303,11 @@
     "typeBackLabel": "Tippe die letzte Gruppe ({group}) ab, um zu bestätigen, dass du ihn hast",
     "typeBackMismatch": "Das ist nicht die letzte Gruppe des Codes. Sieh noch einmal nach, was du aufgeschrieben hast.",
     "confirmWrittenDown": "Ich habe ihn aufgeschrieben",
+    "codeUnconfirmed": "Du hast deinen Wiederherstellungscode noch nicht bestätigt, und bis dahin wird nichts synchronisiert. Der Code vom letzten Mal lässt sich nicht noch einmal anzeigen, also erstelle einen neuen. Er ersetzt den alten.",
+    "newCode": "Neuen Wiederherstellungscode erstellen",
+    "leaveTitle": "Ohne Bestätigung verlassen?",
+    "leaveDescription": "Der Wiederherstellungscode verschwindet, wenn du die Seite verlässt, und bis du einen bestätigst, wird nichts synchronisiert. Du kannst hier später einen neuen erstellen.",
+    "leaveConfirm": "Verlassen",
     "converting": "Deine Stashes werden verschlüsselt. Noch {count} — du kannst weiterarbeiten, und es macht dort weiter, wo es aufgehört hat, wenn du die App schließt.",
     "convertingDone": "Alles ist verschlüsselt. Schließe ab, um das Konto zu versiegeln.",
     "progressLabel": "Fortschritt der Verschlüsselung",
@@ -637,6 +642,7 @@
       "device_key_wrong_size": "Diese Installation hat einen Schlüssel mit falscher Länge veröffentlicht und wurde nicht freigegeben.",
       "fingerprint_mismatch": "Die Codes stimmen nicht überein. Diese Installation zeigt {shown} – gib sie nicht frei.",
       "not_encrypted": "Dieses Konto ist nicht verschlüsselt.",
+      "locked": "Diese Installation kann deine verschlüsselten Stashes noch nicht lesen und synchronisiert deshalb nicht. Gib sie auf einer frei, die es kann, oder nimm deinen Wiederherstellungscode.",
       "attachment_truncated": "Diese Datei ist unvollständig und lässt sich nicht öffnen.",
       "attachment_undecryptable": "Diese Datei konnte nicht entschlüsselt werden.",
       "wrong_account_key": "Dieser Schlüssel gehört nicht zu diesem Konto.",
@@ -664,6 +670,8 @@
     },
     "cloud": {
       "subscription_required": "Für die Cloud-Synchronisierung brauchst du ein Abo. Du kannst es in den Einstellungen abschließen.",
+      "recovery_unconfirmed": "Es wird nichts synchronisiert, bis du deinen Wiederherstellungscode bestätigst. Öffne dafür die Verschlüsselung in den Einstellungen.",
+      "changes_refused": "Der Server hat einige deiner Änderungen nicht angenommen, sie sind nur auf diesem Gerät.",
       "storage_full": "Dein Cloud-Speicher ist voll. Entferne Anhänge oder erweitere dein Abo, um mehr hinzuzufügen."
     }
   },
