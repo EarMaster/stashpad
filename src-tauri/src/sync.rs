@@ -81,6 +81,17 @@ fn coded_refusal(status: reqwest::StatusCode, body: &str) -> Option<UiError> {
     }
 }
 
+/// What the cloud says about a request it refused, with the code to translate it by if it sent
+/// one.
+fn refusal_text(status: reqwest::StatusCode, body: &str) -> UiError {
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    match (json["error"].as_str(), json["code"].as_str()) {
+        (Some(message), Some(code)) => UiError::new(code, message),
+        (Some(message), None) => format!("{} ({})", message, status).into(),
+        _ => format!("{} ({})", error_snippet(body), status).into(),
+    }
+}
+
 fn error_snippet(body: &str) -> String {
     let snippet: String = body.chars().take(ERROR_SNIPPET_CHARS).collect();
     if body.chars().nth(ERROR_SNIPPET_CHARS).is_some() {
@@ -179,7 +190,7 @@ pub async fn refresh_cloud_account(
         .map_err(|e| format!("Failed to fetch account: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended());
     }
 
     if !response.status().is_success() {
@@ -346,7 +357,7 @@ pub(crate) async fn revoke_this_installation(
     let device_id = crate::utils::get_device_id(None).await?;
     let response = api_client()?
         .delete(format!(
-            "{}/account/devices/{}",
+            "{}/account/devices/{}?signOut=true",
             endpoint.trim_end_matches('/'),
             device_id
         ))
@@ -359,6 +370,15 @@ pub(crate) async fn revoke_this_installation(
         return Err(format!("the server answered {}", response.status()).into());
     }
     Ok(())
+}
+
+/// What a request reports that the server refused for its session.
+///
+/// The installation may have been removed from the account, so the content key goes as well.
+/// If only the session ran out, linking again brings it back.
+fn session_ended() -> UiError {
+    crate::e2ee_session::clear_content_key();
+    "Authentication expired. Please log in again.".into()
 }
 
 /// The id of the linked account, or nothing.
@@ -432,7 +452,7 @@ pub async fn push_stashes(
     // Match the wording push_contexts uses so the engine can detect an expired
     // session from either call and surface the "log in again" path.
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended());
     }
 
     if !response.status().is_success() {
@@ -497,7 +517,7 @@ pub async fn e2ee_get(
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("{} ({})", error_snippet(&body), status).into());
+        return Err(refusal_text(status, &body));
     }
 
     response
@@ -534,7 +554,7 @@ pub async fn e2ee_post(
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
-        return Err(format!("{} ({})", error_snippet(&text), status).into());
+        return Err(refusal_text(status, &text));
     }
 
     response
@@ -1146,7 +1166,7 @@ pub async fn push_contexts(
         .map_err(|e| format!("Failed to sync contexts: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended());
     }
 
     if !response.status().is_success() {
@@ -1420,7 +1440,7 @@ pub async fn fetch_cloud_usage(
         .map_err(|e| format!("Failed to fetch usage: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended());
     }
 
     if !response.status().is_success() {

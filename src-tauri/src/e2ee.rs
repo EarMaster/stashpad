@@ -484,11 +484,23 @@ pub fn check_verifier(content_key: &ContentKey, verifier: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What shows the server that this installation holds the content key.
+///
+/// The server keeps a hash of it and asks for it before a way into the account is replaced.
+/// It says nothing about the key: it is derived one way, under a label of its own.
+pub fn key_proof(content_key: &ContentKey) -> String {
+    STANDARD.encode(derive_from(content_key, b"stashpad/e2ee/v1/key-proof"))
+}
+
 fn verifier_key(content_key: &ContentKey) -> Zeroizing<[u8; 32]> {
+    derive_from(content_key, b"stashpad/e2ee/v1/verify")
+}
+
+fn derive_from(content_key: &ContentKey, label: &[u8]) -> Zeroizing<[u8; 32]> {
     use hkdf::Hkdf;
     let hk = Hkdf::<Sha256>::from_prk(content_key.as_slice()).expect("32-byte PRK");
     let mut key = Zeroizing::new([0u8; 32]);
-    hk.expand(b"stashpad/e2ee/v1/verify", key.as_mut())
+    hk.expand(label, key.as_mut())
         .expect("32 bytes is within the HKDF output limit");
     key
 }

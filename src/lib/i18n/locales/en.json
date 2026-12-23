@@ -654,6 +654,8 @@
       "attachment_truncated": "This file is incomplete and cannot be opened.",
       "attachment_undecryptable": "This file could not be decrypted.",
       "wrong_account_key": "That key does not belong to this account.",
+      "proof_required": "Only an app that can read this account may do this. Unlock this installation first.",
+      "device_key_changed": "That installation has another key now. Compare the codes again.",
       "recovery_code_malformed": "That does not look like a recovery code. One starts with SP1- and has thirteen groups after it.",
       "recovery_code_typo": "That recovery code has a typo in it. Check it and try again.",
       "recovery_code_length": "A recovery code has {expected} characters after SP1-, and this one has {actual}.",

@@ -654,6 +654,8 @@
       "attachment_truncated": "Diese Datei ist unvollständig und lässt sich nicht öffnen.",
       "attachment_undecryptable": "Diese Datei konnte nicht entschlüsselt werden.",
       "wrong_account_key": "Dieser Schlüssel gehört nicht zu diesem Konto.",
+      "proof_required": "Das darf nur eine App, die dieses Konto lesen kann. Entsperre zuerst diese Installation.",
+      "device_key_changed": "Diese Installation hat jetzt einen anderen Schlüssel. Vergleiche die Codes noch einmal.",
       "recovery_code_malformed": "Das sieht nicht nach einem Wiederherstellungscode aus. Einer beginnt mit SP1- und hat danach dreizehn Gruppen.",
       "recovery_code_typo": "In diesem Wiederherstellungscode steckt ein Tippfehler. Prüf ihn und versuch es noch einmal.",
       "recovery_code_length": "Ein Wiederherstellungscode hat nach SP1- {expected} Zeichen, dieser hat {actual}.",

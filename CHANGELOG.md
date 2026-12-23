@@ -54,6 +54,9 @@ popover, not for the person who wrote the commit.
 - **An installation whose key has been lost can be let back in.** When the key could no longer be
   opened, neither an approval from another device nor the recovery code helped. It now gets a new one
   and asks to be approved again
+- **The recovery code lets an installation in for good.** It only opened your stashes until you quit
+  Stashpad and was asked for again at every start. If your other computer was gone, you could never
+  approve a new installation again
 - **An attachment you add while editing belongs to the stash only when you save.** It was sent to your
   other devices straight away and stayed there when you discarded the edit
 - **Starting Stashpad a second time no longer clears your completed stashes.** With "clear on
@@ -156,6 +159,13 @@ popover, not for the person who wrote the commit.
 - **Nothing is sent unencrypted from a device that is still waiting for approval.** On an encrypted
   account, an installation without the key could send its stashes in plain text. It now waits for the
   key, and remembers that the account is encrypted even if the server claims otherwise
+- **A device you removed no longer gets your encrypted stashes back.** Linking it again was enough,
+  nobody had to approve it. It now starts like a new one, and forgets the key as soon as the cloud
+  turns it away
+- **Nobody can lock you out of your encrypted account with a stolen session.** Being signed in was
+  enough to replace the recovery code and the key of every device with something useless. That now
+  takes the account's key itself, and what you have keeps working until its replacement is approved.
+  You also get an email when your recovery code was used
 - **Signing out also signs the device out in the cloud.** Its access stayed valid until you removed the
   device on the account page. Without a connection you still have to do that yourself
 - **An import tells you which project folder it links.** A file from somebody else could connect the

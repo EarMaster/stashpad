@@ -654,6 +654,8 @@
       "attachment_truncated": "此文件不完整，无法打开。",
       "attachment_undecryptable": "无法解密此文件。",
       "wrong_account_key": "该密钥不属于此账户。",
+      "proof_required": "只有能够读取此账户的应用才能执行此操作。请先解锁此安装。",
+      "device_key_changed": "该安装现在使用另一个密钥。请重新比对代码。",
       "recovery_code_malformed": "这看起来不像恢复码。恢复码以 SP1- 开头，后面有十三组字符。",
       "recovery_code_typo": "此恢复码中有输入错误。请检查后重试。",
       "recovery_code_length": "恢复码在 SP1- 之后应有 {expected} 个字符，而此恢复码有 {actual} 个。",
