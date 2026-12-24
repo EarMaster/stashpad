@@ -260,6 +260,9 @@ popover, not for the person who wrote the commit.
 - The dialogs for the passphrase and for signing in have the focus from the start and keep it
 - Dates and sizes follow the language of the app, and a few texts that were always English or showed
   an internal name are translated
+- An umlaut or an accent typed into the recovery code is reported as a wrong code. In one place of
+  the code it stopped the check altogether, and the encryption settings stayed locked until you
+  opened them again
 
 ### Security
 

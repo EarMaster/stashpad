@@ -295,6 +295,15 @@ pub fn parse_recovery_code(input: &str) -> Result<Zeroizing<[u8; RECOVERY_SECRET
         .replace(['I', 'L'], "1")
         .replace('O', "0");
 
+    // Below, the length is in bytes and the text is cut at one of them, which must not be in the
+    // middle of an umlaut.
+    if !body.is_ascii() {
+        return Err(UiError::new(
+            "e2ee.recovery_code_malformed",
+            "this does not look like a recovery code",
+        ));
+    }
+
     let expected = RECOVERY_SECRET_BYTES * 8 / 5 + RECOVERY_CHECKSUM_CHARS;
     if body.len() != expected {
         return Err(UiError::with_values(
@@ -750,6 +759,15 @@ mod tests {
             Err(err) => assert_eq!(err.code, "e2ee.recovery_code_typo", "got {:?}", err),
             Ok(_) => panic!("a changed character must not pass the checksum"),
         }
+    }
+
+    #[test]
+    fn an_umlaut_in_a_recovery_code_is_an_error_and_not_a_crash() {
+        // 47 letters, one of two bytes and three more are the 52 bytes a code has, and the text
+        // is cut after 48: in the middle of the umlaut.
+        let typed = format!("SP1{}\u{fc}{}", "A".repeat(47), "A".repeat(3));
+        let err = parse_recovery_code(&typed).unwrap_err();
+        assert_eq!(err.code, "e2ee.recovery_code_malformed");
     }
 
     #[test]
