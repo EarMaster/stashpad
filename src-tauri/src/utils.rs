@@ -778,9 +778,19 @@ pub async fn show_in_folder(path: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || show_in_folder_blocking(path)).await;
 }
 
+/// Whether the file manager may be opened at `path`: a file Stashpad keeps, or one the user
+/// handed over. A path in a stash may have come from another device, and on Windows a
+/// network path is enough to send the user's sign-in to whoever is named in it.
+fn may_reveal(path: &Path) -> bool {
+    crate::handover::is_handed_over(path) || is_inside_cache(path)
+}
+
 fn show_in_folder_blocking(path: String) {
-    // Security: verify the path exists and canonicalize it before passing to OS commands
-    let file_path = std::path::Path::new(&path);
+    let file_path = Path::new(&path);
+    if !may_reveal(file_path) {
+        log::warn!("Refused to show a file that is not one of Stashpad's");
+        return;
+    }
     let canonical = match file_path.canonicalize() {
         Ok(p) => p,
         Err(_) => return, // Silently fail if path doesn't exist

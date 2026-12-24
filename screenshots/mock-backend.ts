@@ -31,6 +31,13 @@ import type { Attachment, Context, Settings, StashItem } from '../src/lib/types'
 import * as fixtures from './fixtures';
 import { toCanonical } from '../src/lib/utils/time';
 
+declare global {
+    interface Window {
+        /** What the app asked for and got no answer to, for `capture.mjs`. */
+        unansweredCommands?: string[];
+    }
+}
+
 /** Commands whose answer is "nothing happened, carry on". */
 const NO_OP = new Set([
     'save_settings',
@@ -52,7 +59,8 @@ const NO_OP = new Set([
     'cloud_sync_start',
     'cloud_sync_now',
     'cloud_sync_authenticated',
-    'log_frontend_error',
+    'log_frontend',
+    'save_drafts',
     'cloud_logout',
     'create_system_prompt_file',
     'open_system_prompt_file',
@@ -151,7 +159,7 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
             case 'get_device_id':
                 return 'device-demo';
             case 'get_installation_source':
-                return 'github';
+                return 'standalone';
             case 'is_windows_10':
                 return false;
             case 'get_autostart_enabled':
@@ -203,6 +211,14 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return { files: [], truncated: false };
             case 'get_system_prompt_path_str':
                 return '/home/dev/.stashpad/system-prompt.md';
+            case 'load_drafts':
+                return { content: '', files: [], edits: {} };
+            case 'local_key_status':
+                return 'notNeeded';
+            case 'local_key_is_remembered':
+                return false;
+            case 'global_shortcut_error':
+                return null;
             case 'e2ee_status':
                 // Encryption never turned on: the panel offers to turn it on, which is the
                 // state almost every account is in. Without an answer the panel renders its
@@ -219,6 +235,9 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 };
             default:
                 if (NO_OP.has(cmd)) return null;
+                // `capture.mjs` reads this and fails: a picture taken with a missing answer
+                // shows an app that does not exist.
+                (window.unansweredCommands ??= []).push(cmd);
                 console.warn(`[demo] unhandled command: ${cmd}`);
                 return null;
         }

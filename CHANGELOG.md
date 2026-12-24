@@ -308,6 +308,10 @@ popover, not for the person who wrote the commit.
   from a log and wrote underneath it had that stash sent in readable form, and it never synced
 - A small archive that unpacks to an enormous amount of data can no longer fill the disk while it is
   only being looked at
+- **An update has to be signed for the very version it announces.** Whoever could change the list of
+  updates, but not sign one, was able to offer an older Stashpad with a known flaw as the newest
+- "Show in folder" opens only at files Stashpad keeps or you gave it, and the window can no longer
+  have programs started for it
 
 ## [1.12.3] - 2026-12-08
 

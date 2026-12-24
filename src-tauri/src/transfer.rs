@@ -1695,6 +1695,26 @@ old
     }
 
     #[test]
+    fn a_reference_out_of_the_archive_brings_no_file() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(ATTACHMENTS_DIR)).unwrap();
+        let outside = folder.path().join("outside.txt");
+        fs::write(&outside, b"private").unwrap();
+
+        let mut note = stash("s1", "text", "2026-08-18T10:00:00Z", false);
+        note.files = vec![
+            "attachments/../outside.txt".to_string(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        let mut placed = Vec::new();
+        let ready = place_import_files(vec![note], "c1", folder.path(), &mut placed).unwrap();
+        assert!(placed.is_empty() && ready[0].attachments.is_empty());
+        // Nor does the path itself get into the database.
+        assert!(ready[0].files.is_empty());
+        assert_eq!(ready[0].context_id, "c1");
+    }
+
+    #[test]
     fn the_archive_holds_every_file_it_links() {
         let dir = std::env::temp_dir().join(format!("stashpad-export-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1870,6 +1890,28 @@ old
         assert!(safe_entry_path(base, "attachments/ok.png").is_some());
         assert!(safe_entry_path(base, "../../etc/passwd").is_none());
         assert!(safe_entry_path(base, "/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn unpacking_writes_nothing_outside_its_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.bin");
+        fs::write(&file, b"bytes").unwrap();
+        let archive = folder.path().join("export.zip");
+        let entry = |name: &str| (file.to_string_lossy().into_owned(), name.to_string());
+        let entries = [entry("../escaped.bin"), entry("attachments/kept.bin")];
+        write_zip(&archive, "# doc", &entries).unwrap();
+
+        let dest = folder.path().join("unpacked");
+        fs::create_dir(&dest).unwrap();
+        let limits = ExtractLimits {
+            entries: 10,
+            bytes: 1_000,
+            file: 1_000,
+        };
+        assert_eq!(extract_archive(&archive, &dest, &limits).unwrap(), "# doc");
+        assert!(dest.join("attachments/kept.bin").is_file());
+        assert!(!folder.path().join("escaped.bin").exists());
     }
 
     #[cfg(windows)]

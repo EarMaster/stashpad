@@ -1929,6 +1929,19 @@ mod conversion_tests {
         assert_eq!(known_attachment(&db.conn, "invented").unwrap(), None);
     }
 
+    /// The second download of a file: the first one put the real name into the row.
+    #[test]
+    fn the_key_of_a_file_comes_from_the_server_once_the_row_has_its_name() {
+        let sealed = "SPE1.1.AAAA.BBBB";
+        assert!(crate::envelope::is_envelope(sealed));
+        let get = |server, row, encrypted| file_descriptor(server, row, encrypted);
+        assert_eq!(get(Some(sealed), "photo.png", true).unwrap(), sealed);
+        assert_eq!(get(None, sealed, true).unwrap(), sealed);
+        assert_eq!(get(None, "photo.png", false).unwrap(), "photo.png");
+        let refused = get(None, "photo.png", true).unwrap_err();
+        assert_eq!(refused.code, "e2ee.attachment_undecryptable");
+    }
+
     #[test]
     fn what_was_tried_is_forgotten_with_the_account() {
         with_conversion("tried-by", |state| {

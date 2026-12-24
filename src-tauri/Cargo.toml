@@ -42,7 +42,6 @@ tauri-plugin-dialog = "2.8.4"
 rfd = { version = "0.17", default-features = false }
 window-vibrancy = "0.5"
 tauri-plugin-window-state = "2.4.1"
-tauri-plugin-shell = "2.3.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 mime_guess = "2.0.5"

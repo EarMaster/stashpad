@@ -77,11 +77,11 @@ src/lib/
 │   └── ...
 ├── services/
 │   ├── __tests__/
-│   │   └── desktop-adapter.test.ts
-│   └──desktop-adapter.ts
+│   │   └── ai-service.test.ts
+│   └── ai-service.svelte.ts
 └── components/
     ├── __tests__/
-    │   └── (component tests would go here)
+    │   └── Editor.test.ts
     └── ...
 ```
 
@@ -271,12 +271,8 @@ This generates a coverage report in:
 - Terminal output (text summary)
 - `coverage/index.html` (interactive HTML report)
 
-### Coverage Goals
-
-- **Utilities**: Aim for >90% coverage
-- **Services**: Aim for >80% coverage
-- **Components**: Aim for >70% coverage
-- **Overall**: Maintain >75% coverage
+There is no threshold. The report lists every file under `src/`, those without a single test
+included, and is there to find them.
 
 ### Ignoring Files from Coverage
 
@@ -289,44 +285,24 @@ Files automatically excluded (see `vitest.config.ts`):
 
 ## CI/CD Integration
 
-Tests run automatically on:
-- Every push to `main` branch
-- Every pull request
-- Manual workflow dispatch
+[`.github/workflows/test.yml`](.github/workflows/test.yml) is what runs, and the only place to
+look it up. It starts on every push to `develop`, on every pull request, by hand, and as the
+first step of `release.yml`, so nothing is built for a release that does not pass it. A push to
+`main` reaches it only that way.
 
-### GitHub Actions Workflow
+Besides both test suites it checks the types, the changelog, the lock files, the formatting and
+clippy. The same checks run here:
 
-Located at `.github/workflows/test.yml` (to be created):
-
-```yaml
-name: Tests
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-jobs:
-  frontend-tests:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-node@v3
-      - run: npm install
-      - run: npm run test:coverage
-      
-  backend-tests:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v3
-      - uses: actions-rs/toolchain@v1
-      - run: cd src-tauri && cargo test
+```powershell
+npm run check:types
+npm run check:temporal
+npm run check:changelog
+npm run check:lockfiles
+npm test
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
 ```
 
 ---
