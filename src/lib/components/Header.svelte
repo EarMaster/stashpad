@@ -195,14 +195,15 @@
   <div
     class="relative z-10 flex items-center gap-3 overflow-hidden pointer-events-none"
   >
-    <div
-      class="flex h-2 w-2 shrink-0 rounded-full transition-colors {settings.autoContextDetection
-        ? 'bg-primary dark:bg-[var(--amber)]'
-        : 'bg-[#27272a] dark:bg-[#d8d8d9]'}"
-      class:animate-pulse={settings.autoContextDetection}
-    ></div>
+    <!-- Only while there is no room for the logo in the middle. -->
+    <img
+      src={logoIcon}
+      alt=""
+      class="h-6 w-6 shrink-0 {systemWindowButtons ? 'md:hidden' : 'sm:hidden'}"
+    />
 
-    <div class="flex flex-col">
+    <!-- The name's line is taller than its letters, which leaves the pair looking too high. -->
+    <div class="flex flex-col pt-[3px]">
       <span
         class="text-[8px] font-semibold text-muted-foreground uppercase leading-none mb-0.5"
       >

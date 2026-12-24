@@ -11,6 +11,20 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-24
+
+### Changed
+
+- **The dot next to the context is gone.** It showed whether the context switches by itself, which
+  the line above the name says in words. In a narrow window the Stashpad icon is there instead
+
+### Fixed
+
+- **The title bar on a Mac is on one line.** The window buttons and the name of the context sat a
+  little higher than the symbols on the right. The name is level now on Windows and Linux as well
+- **The menu bar on a Mac says Stashpad with a capital S.** So do the entries for hiding the app and
+  for what it is about, which now also follow the language of the app
+
 ## [1.13.0] - 2026-12-24
 
 ### Added
