@@ -12,16 +12,13 @@
     "madeWith": "Erstellt mit Tauri und Svelte 5"
   },
   "common": {
-    "back": "Zurück",
     "save": "Speichern",
     "cancel": "Abbrechen",
     "delete": "Löschen",
     "edit": "Bearbeiten",
-    "copy": "Kopieren",
     "copied": "Kopiert!",
     "clear": "Leeren",
     "remove": "Entfernen",
-    "add": "Hinzufügen",
     "loading": "Lädt…",
     "active": "Aktiv",
     "default": "Standard",
@@ -30,7 +27,9 @@
     "minimize": "Minimieren",
     "current": "Aktuell",
     "imported": "Importiert",
-    "select": "Auswählen…"
+    "select": "Auswählen…",
+    "previous": "Vorherige",
+    "next": "Nächste"
   },
   "header": {
     "autoContext": "Automatischer Kontext",
@@ -43,7 +42,6 @@
   "settings": {
     "title": "Einstellungen",
     "backToStash": "Zurück zum Stash",
-    "loadingSettings": "Einstellungen werden geladen…",
     "contextManagement": {
       "title": "Kontextverwaltung",
       "manageContexts": "Kontexte verwalten",
@@ -61,8 +59,7 @@
       "language": {
         "label": "Sprache",
         "description": "Wähle deine bevorzugte Sprache",
-        "automatic": "Automatisch",
-        "automaticDescription": "Systemspracheinstellungen verwenden"
+        "automatic": "Automatisch"
       },
       "newStashPosition": {
         "label": "Position neuer Einträge",
@@ -124,14 +121,15 @@
       },
       "clickToSet": "Klicken zum Festlegen…",
       "pressShortcut": "Tastenkürzel drücken…",
-      "clearShortcut": "Tastenkürzel löschen"
+      "clearShortcut": "Tastenkürzel löschen",
+      "needsModifier": "Mit Strg oder Alt…"
     },
     "clearCompleted": {
       "label": "Erledigte automatisch löschen",
       "description": "Erledigte Stashes automatisch entfernen",
       "never": "Nie",
       "onClose": "Beim Neustart",
-      "afterNDays": "Nach {days} Tagen",
+      "afterNDays": "{days, plural, one {Nach # Tag} other {Nach # Tagen}}",
       "referencedHint": "Erledigte Stashes, auf die ein offener Stash noch verweist, bleiben erhalten, bis auch dieser erledigt ist."
     },
     "clearCompletedDays": {
@@ -140,9 +138,9 @@
       "unit": "Tage"
     },
     "aiEnhancement": {
-      "title": "Prompt Verbesserung",
+      "title": "Prompt-Verbesserung",
       "enable": {
-        "label": "Prompt Verbesserung aktivieren",
+        "label": "Prompt-Verbesserung aktivieren",
         "description": "Stash-Inhalte mit KI-Modellen verbessern"
       },
       "provider": {
@@ -159,18 +157,18 @@
         "description": "Dein API-Schlüssel (optional)",
         "show": "API-Schlüssel anzeigen",
         "hide": "API-Schlüssel verbergen",
-        "savedPlaceholder": "Gespeichert - zum Ersetzen eintippen"
+        "savedPlaceholder": "Gespeichert - zum Ersetzen eintippen",
+        "remove": "Gespeicherten API-Schlüssel entfernen"
       },
       "model": {
         "label": "Modellname",
-        "description": "Der Name des KI-Modells (z. B. gpt-4o-mini)."
+        "description": "Der Name des KI-Modells (z. B. gpt-4o-mini).",
+        "azure": "Der Name deiner eigenen Bereitstellung in Azure. Er muss nicht der des Modells sein."
       },
       "systemPrompt": {
         "label": "System-Prompt",
         "description": "Die Anweisungen für die KI-Optimierung. Diese sind in einer externen Datei gespeichert.",
         "edit": "Prompt-Datei bearbeiten",
-        "create": "Erstellen und öffnen",
-        "fallbackHint": "Es wird der Standard-Prompt verwendet. Erstelle die Datei, um die Anweisungen anzupassen.",
         "reloaded": "System-Prompt wurde von der Festplatte neu geladen"
       },
       "appleIntelligence": {
@@ -178,8 +176,7 @@
       },
       "testConnection": "Verbindung testen",
       "testSuccess": "Verbindung erfolgreich!",
-      "testFailed": "Verbindung fehlgeschlagen: {error}",
-      "corsHint": "(Prüfe, ob 'Cross-Origin (CORS)' in den LM-Studio-Einstellungen aktiviert ist)"
+      "testFailed": "Verbindung fehlgeschlagen: {error}"
     },
     "updates": {
       "checkForUpdates": "Nach Updates suchen…",
@@ -211,12 +208,16 @@
         "freeNote": "Cloud-Synchronisierung erfordert ein Abonnement",
         "free": "Kostenlos",
         "upgrade": "Upgrade",
-        "manage": "Verwalten"
+        "manage": "Verwalten",
+        "trialing": "Testphase",
+        "past_due": "Zahlung überfällig",
+        "paused": "Pausiert, es wird nichts synchronisiert",
+        "canceled": "Gekündigt"
       },
       "usage": {
-        "attachments": "{count} Anhänge",
+        "attachments": "{count, plural, one {# Anhang} other {# Anhänge}}",
         "records": "{stashes} Stashes, {contexts} Kontexte",
-        "overQuota": "Dein Speicherkontingent ist überschritten. Es wird nichts blockiert, bitte lösche aber nicht mehr benötigte Anhänge."
+        "overQuota": "Dein Speicherkontingent ist überschritten. Texte werden weiter abgeglichen, neue Anhänge nicht. Lösche nicht mehr benötigte Anhänge, um Platz zu schaffen."
       },
       "title": "Cloud-Synchronisierung",
       "beta": {
@@ -224,18 +225,9 @@
         "description": "Cloud-Sync befindet sich noch in einer geschlossenen Beta und wird bald verfügbar sein. Trage dich in die Warteliste ein, um früh dabei zu sein.",
         "waitlist": "Auf die Warteliste"
       },
-      "enable": {
-        "label": "Cloud-Sync aktivieren",
-        "description": "Synchronisiere deine Stashes und Kontexte geräteübergreifend"
-      },
-      "endpoint": {
-        "label": "API-Endpunkt",
-        "description": "Der Root-API-Endpunkt für den Cloud-Dienst"
-      },
       "auth": {
         "login": "Mit GitHub anmelden",
         "logout": "Abmelden",
-        "loggedInAs": "Angemeldet als {email}",
         "status": "Cloud-Sync",
         "authenticated": "Aktiv",
         "notAuthenticated": "Nicht aktiviert",
@@ -255,13 +247,18 @@
         "syncError": "Synchronisierung fehlgeschlagen",
         "attachmentUploadFailed": "{fileName} konnte nicht hochgeladen werden — neuer Versuch in {minutes} Min.",
         "attachmentUploadFailedMany": "{fileName} und {count} weitere konnten nicht hochgeladen werden — neuer Versuch in {minutes} Min.",
+        "changesRefused": "Der Server hat {count, plural, one {# Änderung nicht angenommen, sie ist} other {# Änderungen nicht angenommen, sie sind}} nur auf diesem Gerät",
+        "recordsUnreadable": "{count, plural, one {# Eintrag in der Cloud lässt} other {# Einträge in der Cloud lassen}} sich auf diesem Gerät nicht entschlüsseln",
         "sessionExpired": "Sitzung abgelaufen",
-        "loginAgain": "Erneut Anmelden",
+        "loginAgain": "Erneut anmelden",
         "logoutConfirm": {
           "title": "Abmelden?",
           "description": "Die Synchronisierung auf diesem Gerät stoppt. Deine Stashes bleiben hier.",
           "keepFolders": "Die mit deinen Kontexten verknüpften Projektordner auf diesem Gerät behalten"
-        }
+        },
+        "syncNow": "Jetzt synchronisieren",
+        "serverError": "Der Server hat nicht richtig geantwortet. Versuch es noch einmal oder gib den Code von Hand ein.",
+        "linkFailed": "Das Konto konnte nicht verknüpft werden"
       }
     }
   },
@@ -280,7 +277,12 @@
     "unlockAction": "Entsperren",
     "workLocally": "Ohne Passphrase lokal arbeiten",
     "rememberedNotice": "Passphrase auf diesem Rechner gemerkt — wiederherstellbar von jedem, der Zugriff auf dein Benutzerkonto hat.",
-    "forgetRemembered": "Beim Start wieder danach fragen"
+    "forgetRemembered": "Beim Start wieder danach fragen",
+    "lockedNotice": "Die Passphrase dieser Installation ist noch nicht eingegeben. Bis dahin fehlen Cloud-Sync und der Schlüssel deines KI-Anbieters.",
+    "forgotten": "Vergessen?",
+    "notNow": "Für jetzt ohne weiterarbeiten",
+    "forgetWarning": "Stashpad vergisst dann diese Passphrase und alles, was sie schützt: deine Cloud-Anmeldung, den Schlüssel deines KI-Anbieters und den Verschlüsselungsschlüssel dieser Installation. Deine Stashes bleiben, wo sie sind. Danach kannst du eine neue Passphrase festlegen und dich wieder anmelden. Ist dein Konto verschlüsselt, musst du diese Installation neu freigeben oder deinen Wiederherstellungscode nehmen.",
+    "forgetAction": "Ohne sie neu beginnen"
   },
   "encryption": {
     "title": "Verschlüsselung",
@@ -300,9 +302,14 @@
     "recoveryIntro": "Schreib ihn jetzt auf oder leg ihn in deinen Passwort-Manager. Er wird einmal angezeigt und lässt sich nicht noch einmal anzeigen.",
     "recoveryWarning": "Verlierst du alle Installationen und diesen Code, lassen sich deine Stashes nicht wiederherstellen — weder von dir noch von uns. Eine Ausnahme können wir nicht machen.",
     "copyCode": "Wiederherstellungscode kopieren",
-    "typeBackLabel": "Tippe die letzte Gruppe ({group}) ab, um zu bestätigen, dass du ihn hast",
-    "typeBackMismatch": "Das ist nicht die letzte Gruppe des Codes. Sieh noch einmal nach, was du aufgeschrieben hast.",
+    "typeBackLabel": "Tippe jetzt die markierte Gruppe aus dem ab, was du gesichert hast. Sie ist die Nummer {number} nach {prefix}.",
+    "typeBackMismatch": "Das ist nicht die gefragte Gruppe. Sieh noch einmal nach, was du aufgeschrieben hast.",
     "confirmWrittenDown": "Ich habe ihn aufgeschrieben",
+    "codeUnconfirmed": "Du hast deinen Wiederherstellungscode noch nicht bestätigt, und bis dahin wird nichts synchronisiert. Der Code vom letzten Mal lässt sich nicht noch einmal anzeigen, also erstelle einen neuen. Er ersetzt den alten.",
+    "newCode": "Neuen Wiederherstellungscode erstellen",
+    "leaveTitle": "Ohne Bestätigung verlassen?",
+    "leaveDescription": "Der Wiederherstellungscode verschwindet, wenn du die Seite verlässt, und bis du einen bestätigst, wird nichts synchronisiert. Du kannst hier später einen neuen erstellen.",
+    "leaveConfirm": "Verlassen",
     "converting": "Deine Stashes werden verschlüsselt. Noch {count} — du kannst weiterarbeiten, und es macht dort weiter, wo es aufgehört hat, wenn du die App schließt.",
     "convertingDone": "Alles ist verschlüsselt. Schließe ab, um das Konto zu versiegeln.",
     "progressLabel": "Fortschritt der Verschlüsselung",
@@ -319,9 +326,13 @@
     "confirmMatchHint": "Wenn sie sich unterscheiden, gib nicht frei — dann versucht möglicherweise jemand anderes hereinzukommen.",
     "approve": "Diese Installation freigeben",
     "thisInstallation": "Diese Installation",
-    "activeCount": "{count} Installation(en) können deine Stashes lesen."
+    "activeCount": "{count, plural, one {# Installation kann} other {# Installationen können}} deine Stashes lesen.",
+    "confirmCode": "Bestätigen",
+    "showCodeAgain": "Code noch einmal zeigen"
   },
   "contexts": {
+    "saveFailed": "Der Kontext konnte nicht gespeichert werden",
+    "deleteFailed": "Der Kontext konnte nicht gelöscht werden",
     "title": "Kontexte",
     "defaultContext": "Standard",
     "back": "Zurück",
@@ -339,7 +350,6 @@
     "deleteConfirmMany": "Seine {count} Stashes werden mit ihm gelöscht.",
     "autoSwitchRules": "Auto-Wechsel-Regeln",
     "noRules": "Keine Regeln definiert. Dieser Kontext wird nur bei manueller Auswahl aktiv.",
-    "noContexts": "Keine benutzerdefinierten Kontexte definiert. Stashes gehen zu \"Standard\".",
     "description": {
       "label": "Beschreibung",
       "placeholder": "Beschreibe das Projekt. Gib Informationen über dein Projekt, deinen Techstack, Konventionen usw. an. Dies ist besonders hilfreich, wenn du die KI-Verbesserung nutzt."
@@ -382,12 +392,12 @@
       "duplicateTooltip": "Dieser Stash existiert möglicherweise bereits in deiner Warteschlange",
       "duplicatesFound": "{count} mögliche Duplikate gefunden",
       "dropToImport": "oder Datei hier ablegen",
-      "selectedCount": "{count} Stashes ausgewählt",
       "conflictTitle": "Metadaten-Konflikt",
       "conflictDescription": "Der importierte Kontext hat andere Metadaten als dein aktueller Kontext. Wähle, welche Werte behalten werden sollen.",
       "confirmImport": "Import bestätigen",
       "fileFilter": "Stashpad-Export",
       "readFailed": "Diese Datei konnte nicht gelesen werden.",
+      "projectFolder": "Verknüpft diesen Kontext mit dem Projektordner {path}",
       "importFailed": "Der Import ist fehlgeschlagen. Es wurde nichts importiert.",
       "missingAttachments": "{count} Anhang/Anhänge, auf die diese Datei verweist, fehlen darin und werden übersprungen: {names}"
     },
@@ -405,7 +415,6 @@
     "stats": {
       "stash": "Stash",
       "stashes": "Stashes",
-      "storage": "Speicher verwendet",
       "used": "verwendet",
       "lastUsed": "zuletzt verwendet"
     },
@@ -435,6 +444,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "Der Stash konnte nicht kopiert werden",
+    "moveFailed": "Der Stash konnte nicht verschoben werden",
     "searchPlaceholder": "Kontexte suchen…",
     "selectContext": "Kontext auswählen",
     "switchContext": "Kontext wechseln",
@@ -496,10 +507,12 @@
     "sortNewest": "Sortieren: Neueste zuerst",
     "restoreOrder": "Manuelle Sortierung wiederherstellen",
     "completeAll": "Alle erledigen",
-    "completeAllConfirm": "Alle aktiven Stashes als erledigt markieren?",
-    "stashAdded": "Stash hinzugefügt"
+    "completeAllConfirm": "{count, plural, one {Den offenen Stash} other {Alle # offenen Stashes}} in „{name}“ als erledigt markieren?",
+    "stashAdded": "Stash hinzugefügt",
+    "clearCompletedConfirm": "{count, plural, one {Den erledigten Stash} other {Alle # erledigten Stashes}} in „{name}“ löschen?"
   },
   "stashCard": {
+    "saveFailed": "Die Änderung konnte nicht gespeichert werden",
     "showMore": "Mehr anzeigen",
     "showLess": "Weniger anzeigen",
     "emptyStash": "-- leer --",
@@ -508,9 +521,7 @@
     "attachments": "{count} Anhänge ({size})",
     "restoreToActive": "Zur aktiven Warteschlange wiederherstellen",
     "markAsCompleted": "Als erledigt markieren",
-    "dragToAIContext": "Zum KI-Kontext ziehen",
     "dragAllAttachments": "Alle Anhänge ziehen",
-    "editPlaceholder": "Stash-Inhalt bearbeiten…",
     "copyToClipboard": "In Zwischenablage kopieren",
     "editContent": "Inhalt bearbeiten",
     "moveToTop": "Nach oben verschieben",
@@ -520,9 +531,6 @@
     "deleteStashConfirm": "Diesen Stash löschen?",
     "shiftClickDelete": "Umschalt+Klick zum Überspringen der Bestätigung",
     "dragToReorder": "Zum Neuordnen ziehen",
-    "limitExceeded": "Limit überschritten",
-    "fileTooLarge": "Datei zu groß. Maximale Größe ist {limit}.",
-    "stashSizeExceeded": "Gesamtgröße des Stashes ({limit}) überschritten.",
     "enhanceWithAI": "Mit KI verbessern",
     "enhancing": "Wird verbessert…",
     "enhanceError": "Verbesserung fehlgeschlagen: {error}",
@@ -531,9 +539,16 @@
     "viewEnhanced": "Verbessert anzeigen",
     "regenerateEnhanced": "Neu generieren",
     "removeEnhanced": "Verbesserte Version entfernen",
-    "contentEdited": "Originalinhalt wurde bearbeitet. Verbesserte Version neu generieren?",
     "regenerate": "Neu generieren",
-    "keepEnhanced": "Beibehalten"
+    "conflict": {
+      "title": "Inzwischen geändert",
+      "description": "Während du ihn bearbeitet hast, wurde dieser Stash woanders geändert: auf einem anderen Gerät oder von einem Assistenten. Wenn du speicherst, ersetzt dein Text diesen hier. Willst du ihn behalten, geh zurück und brich die Bearbeitung ab.",
+      "overwrite": "Ersetzen",
+      "keepEditing": "Weiter bearbeiten"
+    },
+    "enhanced": "Verbessert",
+    "original": "Original",
+    "copyFailed": "Der Stash konnte nicht kopiert werden"
   },
   "stashRef": {
     "stateOpen": "Offen",
@@ -545,12 +560,14 @@
     "clearReferenced": "Auf einige davon verweisen noch andere Stashes."
   },
   "editor": {
+    "saveFailed": "Der Stash konnte nicht gespeichert werden",
     "referenceStash": "Auf einen Stash verweisen",
-    "placeholder": "Stash hier eingeben… (Cmd+Enter zum Speichern)",
+    "placeholder": "Stash hier eingeben… ({shortcut} zum Speichern)",
     "addStash": "Stashen",
     "saving": "Speichere…",
     "dropFiles": "Anhänge hier ablegen",
     "dragFilesHere": "oder hierher ziehen…",
+    "addingFiles": "{count, plural, one {# Anhang wird} other {# Anhänge werden}} hinzugefügt…",
     "addFile": "Anhänge hinzufügen",
     "selectFilesTitle": "Dateien zum Anhängen auswählen",
     "removeFile": "Datei entfernen",
@@ -598,11 +615,11 @@
   },
   "filePreview": {
     "clickToPreview": "Klicken für Anhang-Vorschau",
-    "dragOrClickToPreview": "Ziehen zum Exportieren, klicken für Vorschau",
     "openLocation": "Speicherort öffnen",
     "unsupportedType": "Vorschau für diesen Anhang-Typ nicht verfügbar",
     "videoNotSupported": "Dein Browser unterstützt keine Videowiedergabe",
-    "selectLanguage": "Sprache für Syntaxhervorhebung auswählen"
+    "selectLanguage": "Sprache für Syntaxhervorhebung auswählen",
+    "failed": "Diese Datei konnte nicht geöffnet werden"
   },
   "attachments": {
     "syncing": "{name} wird aus der Cloud geladen…",
@@ -620,23 +637,31 @@
     "updateExternally": "Diese Stashpad-Installation wird außerhalb der App verwaltet. Aktualisiere sie so, wie du sie installiert hast."
   },
   "errors": {
+    "stash": {
+      "gone": "Diesen Stash gibt es nicht mehr. Vielleicht wurde er auf einem anderen Gerät gelöscht.",
+      "context_gone": "Diesen Kontext gibt es nicht mehr. Vielleicht wurde er auf einem anderen Gerät gelöscht."
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad hat auf diesem Rechner keinen sicheren Ort für einen Verschlüsselungsschlüssel. Lege in den Einstellungen eine Passphrase für dieses Gerät fest oder nutze einen Rechner mit Systemschlüsselbund.",
       "device_key_unopenable": "Der Schlüssel dieser Installation lässt sich auf diesem Rechner nicht öffnen.",
-      "device_key_damaged": "Der Schlüssel dieser Installation ist beschädigt. Gib diesen Rechner von einem aus frei, der deine Stashes schon lesen kann, oder nutze deinen Wiederherstellungscode.",
+      "key_changed": "Der Server hat einen anderen Schlüssel geschickt als den, den dein Konto hat. Stashpad nimmt ihn nicht und synchronisiert deshalb nicht. Wenn du den Grund nicht kennst, melde dich bitte bei uns. Mit deinem Wiederherstellungscode kommt diese Installation auch wieder hinein.",
       "device_key_wrong_size": "Diese Installation hat einen Schlüssel mit falscher Länge veröffentlicht und wurde nicht freigegeben.",
       "fingerprint_mismatch": "Die Codes stimmen nicht überein. Diese Installation zeigt {shown} – gib sie nicht frei.",
       "not_encrypted": "Dieses Konto ist nicht verschlüsselt.",
+      "locked": "Diese Installation kann deine verschlüsselten Stashes noch nicht lesen und synchronisiert deshalb nicht. Gib sie auf einer frei, die es kann, oder nimm deinen Wiederherstellungscode.",
       "attachment_truncated": "Diese Datei ist unvollständig und lässt sich nicht öffnen.",
       "attachment_undecryptable": "Diese Datei konnte nicht entschlüsselt werden.",
       "wrong_account_key": "Dieser Schlüssel gehört nicht zu diesem Konto.",
+      "proof_required": "Das darf nur eine App, die dieses Konto lesen kann. Entsperre zuerst diese Installation.",
+      "device_key_changed": "Diese Installation hat jetzt einen anderen Schlüssel. Vergleiche die Codes noch einmal.",
       "recovery_code_malformed": "Das sieht nicht nach einem Wiederherstellungscode aus. Einer beginnt mit SP1- und hat danach dreizehn Gruppen.",
       "recovery_code_typo": "In diesem Wiederherstellungscode steckt ein Tippfehler. Prüf ihn und versuch es noch einmal.",
       "recovery_code_length": "Ein Wiederherstellungscode hat nach SP1- {expected} Zeichen, dieser hat {actual}.",
       "recovery_code_wrong_account": "Dieser Wiederherstellungscode gehört nicht zu diesem Konto."
     },
     "transfer": {
-      "attachments_missing": "{count} Anhang/Anhänge liegen nicht auf diesem Gerät und konnten nicht geladen werden: {names}"
+      "attachments_missing": "{count} Anhang/Anhänge liegen nicht auf diesem Gerät und konnten nicht geladen werden: {names}",
+      "archive_too_large": "Dieses Archiv enthält entpackt mehr, als Stashpad annimmt, und wurde nicht geöffnet."
     },
     "localkey": {
       "passphrase_empty": "Die Passphrase darf nicht leer sein.",
@@ -654,7 +679,21 @@
     },
     "cloud": {
       "subscription_required": "Für die Cloud-Synchronisierung brauchst du ein Abo. Du kannst es in den Einstellungen abschließen.",
-      "storage_full": "Dein Cloud-Speicher ist voll. Entferne Anhänge oder erweitere dein Abo, um mehr hinzuzufügen."
+      "recovery_unconfirmed": "Es wird nichts synchronisiert, bis du deinen Wiederherstellungscode bestätigst. Öffne dafür die Verschlüsselung in den Einstellungen.",
+      "changes_refused": "Der Server hat einige deiner Änderungen nicht angenommen, sie sind nur auf diesem Gerät.",
+      "unreachable": "Stashpad Cloud ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.",
+      "attachment_removed": "Dieser Anhang wurde auf einem anderen Gerät entfernt.",
+      "storage_full": "Dein Cloud-Speicher ist voll, neue Anhänge bleiben deshalb auf diesem Gerät. Texte werden weiter abgeglichen. Lösche nicht mehr benötigte Anhänge, um Platz zu schaffen."
+    },
+    "ai": {
+      "cut_off": "Der KI-Anbieter hat aufgehört, bevor der Text fertig war, weil er zu lang wurde. Es wurde nichts geändert."
+    },
+    "attachment": {
+      "too_large": "{name} ist zu groß. Eine Datei darf höchstens {limit} haben."
+    },
+    "settings": {
+      "not_saved": "Deine Änderung gilt jetzt, konnte aber nicht gespeichert werden und ist nach einem Neustart weg: {reason}",
+      "key_not_removed": "Der Schlüssel ließ sich nicht aus dem Schlüsselspeicher dieses Computers entfernen. Versuch es noch einmal."
     }
   },
   "fileRef": {

@@ -39,13 +39,8 @@
 //! can produce an envelope, because a user can decline updates or leave a second machine off
 //! for a month, and a client that meets a value it cannot parse must not write it back.
 
-// Nothing calls this module yet, and that is the point: read support ships a release ahead
-// of anything that can produce an envelope (see the note above). The allow comes off in the
-// change that wires sealing into the sync path, and the tests below exercise every item
-// meanwhile, so none of this is unverified.
-#![allow(dead_code)]
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use zeroize::Zeroizing;
 
 /// Format marker and version. Bump only when the layout itself changes.
 pub const MAGIC: &str = "SPE1";
@@ -231,14 +226,14 @@ pub fn parse(value: &str) -> Result<Envelope, EnvelopeError> {
 /// disclosure to serve, and a per-record key derived from the same content key limits no
 /// blast radius. The domain separation is kept because it is nearly free and leaves room to
 /// hand out one family's key later without minting a new epoch.
-pub fn field_key(content_key: &[u8; 32], kind: Kind, field: Field) -> [u8; 32] {
+pub fn field_key(content_key: &[u8; 32], kind: Kind, field: Field) -> Zeroizing<[u8; 32]> {
     use hkdf::Hkdf;
     use sha2::Sha256;
 
     let info = format!("stashpad/v1/{}/{}", kind.as_str(), field.as_str());
     let hk = Hkdf::<Sha256>::from_prk(content_key).expect("a 32-byte key is a valid PRK");
-    let mut key = [0u8; 32];
-    hk.expand(info.as_bytes(), &mut key)
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(info.as_bytes(), key.as_mut())
         .expect("32 bytes is within the HKDF output limit");
     key
 }
@@ -272,7 +267,7 @@ pub fn open(
     };
 
     let key = field_key(content_key, binding.kind, binding.field);
-    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
         .map_err(|_| EnvelopeError::Malformed("bad key length"))?;
 
     let aad = binding.aad();
@@ -305,7 +300,7 @@ pub fn seal(
     };
 
     let key = field_key(content_key, binding.kind, binding.field);
-    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
         .map_err(|_| EnvelopeError::Malformed("bad key length"))?;
 
     let nonce: [u8; NONCE_LEN] = rand::random();
@@ -542,6 +537,18 @@ mod tests {
         assert_eq!(
             open(&KEY, 1, &a, &binding()).unwrap(),
             open(&KEY, 1, &b, &binding()).unwrap()
+        );
+    }
+
+    /// Sealed by a version that is out there. The same value is opened in `cloud/` and
+    /// `website/`, so a change here that this test does not survive makes every stash
+    /// unreadable that is stored encrypted.
+    #[test]
+    fn a_value_from_a_released_version_still_opens() {
+        let sealed = "SPE1.1.Xz3-HmcE5EDDQC5kdbiqgGXP-vTkGOxW.ttJ5eCy8gUGFbxTMaMMtkg_v8FuS8t8GbBWQcVyk7TtyuXg";
+        assert_eq!(
+            open(&[7u8; 32], 1, sealed, &binding()).unwrap(),
+            "the quick brown fox"
         );
     }
 

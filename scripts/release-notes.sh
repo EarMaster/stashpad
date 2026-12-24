@@ -22,8 +22,9 @@
 # copy of the boilerplate, so an edit to the macOS block cannot apply to only half the
 # releases.
 #
-# The macOS quarantine block is emitted unless MAC_SIGNING_IDENTITY is set - the same
-# condition release.yml uses - so a body produced here matches the one CI produces.
+# The macOS quarantine block is emitted unless MAC_SIGNING_IDENTITY is set. release.yml does
+# not set it, as there is no Apple certificate, so a body produced here matches the one CI
+# produces.
 # Errors go to stderr; stdout stays clean enough to pipe straight into `gh`.
 
 set -euo pipefail

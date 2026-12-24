@@ -16,10 +16,8 @@
 <script lang="ts">
    import {
       DesktopStorageAdapter,
-      setLocalMutationListener,
    } from "$lib/services/desktop-adapter";
    import { CloudSyncService, type SyncStatus, type SyncStatusDetail } from "$lib/services/cloud-sync";
-   import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
    import { _ } from "$lib/i18n";
    import type { Settings, StashItem, Context, Attachment, LocalKeyStatus } from "$lib/types";
    import Header from "$lib/components/Header.svelte";
@@ -36,16 +34,22 @@
    import { fly } from "svelte/transition";
    import { Sparkles } from "lucide-svelte";
    import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { editDrafts } from "$lib/stores/edit-drafts.svelte";
+   import { DraftKeeper, type Drafts } from "$lib/stores/draft-keeper";
+   import { watchFullscreen } from "$lib/stores/window-frame.svelte";
    import { listen } from "@tauri-apps/api/event";
    import { check } from "@tauri-apps/plugin-updater";
    import { relaunch } from "@tauri-apps/plugin-process";
    import { message } from "@tauri-apps/plugin-dialog";
-   import { invoke } from "@tauri-apps/api/core";
    import { updateChecker } from "$lib/stores/updater.svelte";
    import { APP_VERSION } from "$lib/utils/version";
    import UpdateNotice from "$lib/components/UpdateNotice.svelte";
    import { errorText } from "$lib/errors";
-   import { nowIso, nowMs } from "$lib/utils/time";
+   import { showError } from "$lib/utils/show-error";
+   import { isHeldWith, matchesShortcut } from "$lib/utils/shortcut";
+   import { nowMs } from "$lib/utils/time";
+   import { isComposing } from "$lib/utils/keyboard";
+   import { onStashLink } from "$lib/utils/deep-link";
 
    import { log } from "$lib/utils/log";
    /**
@@ -69,14 +73,19 @@
    let refCandidates = $state<StashItem[]>([]);
    let autoDetectedWindowTitle = $state<string | undefined>(undefined);
 
-   // Draft state persistence
-   let editorDraft = $state("");
-   let editorFiles = $state<Attachment[]>([]);
+   // What is being written, starting with what was in the editor when the app ended.
+   const restored = (window as Window & { __initialDrafts__?: Drafts }).__initialDrafts__;
+   delete (window as Window & { __initialDrafts__?: Drafts }).__initialDrafts__;
+   let editorDraft = $state(restored?.content ?? "");
+   let editorFiles = $state<Attachment[]>(restored?.files ?? []);
+
+   /** A stash to show, from a `stashpad://` link. The queue clears it once it has. */
+   let linkedStashId = $state<string | null>(null);
 
    let showExitConfirmation = $state(false);
    let isWin10 = $state(false);
    let showUpdateNotice = $state(false);
-   let isCheckingForUpdates = $derived(updateChecker.status !== "idle");
+   let isCheckingForUpdates = $derived(updateChecker.status === "checking");
 
    // Cloud sync status
    let syncStatus: SyncStatus = $state("idle");
@@ -88,26 +97,32 @@
 
    const appWindow = getCurrentWindow();
    const adapter = new DesktopStorageAdapter();
+   const draftKeeper = new DraftKeeper((drafts) => adapter.saveDrafts(drafts));
+
+   $effect(() => {
+      draftKeeper.note({
+         content: editorDraft,
+         files: $state.snapshot(editorFiles),
+         edits: editDrafts.changed(),
+      });
+   });
+
    let localKeyStatus = $state<LocalKeyStatus>("notNeeded");
+   /** The user went on without entering the passphrase. The settings can ask for it again. */
+   let localKeySkipped = $state(false);
    const cloudSync = new CloudSyncService(adapter);
-
-   // Every local write schedules a debounced sync. Registered once here rather than at
-   // each call site so no future mutation can silently skip syncing.
-   setLocalMutationListener(() => cloudSync.triggerSync());
-
-   // The attachment download queue needs an adapter to fetch bytes with.
-   attachmentSync.setAdapter(adapter);
 
    updateChecker.configure({
       check: (options) => check(options),
-      installationSource: () => invoke<string>("get_installation_source"),
+      installationSource: () => adapter.getInstallationSource(),
+      beforeInstall: () => draftKeeper.flush(),
       relaunch,
       now: () => nowMs(),
       // Mutate the shared settings object rather than replacing it: Header and Settings
       // hold bindings into this one, and a fresh object would detach them.
       persist: (patch) => {
          Object.assign(settings, patch);
-         void adapter.saveSettings(settings);
+         saveSettings();
       },
    });
 
@@ -209,11 +224,33 @@
       const unlistenMenuUpdate = listen("menu:check-for-updates", () => {
          void handleExplicitCheck();
       });
+      const stopWatchingFullscreen = watchFullscreen();
       const unlisten = appWindow.onCloseRequested(async (event) => {
-         if (editorDraft.trim() || editorFiles.length > 0) {
+         if (
+            editorDraft.trim() ||
+            editorFiles.length > 0 ||
+            editDrafts.hasChanges()
+         ) {
             event.preventDefault();
             showExitConfirmation = true;
+            return;
          }
+         // So that a stash saved a moment ago does not come back as a draft.
+         await draftKeeper.flush();
+      });
+
+      // Here rather than in the queue, which is gone while the settings are open and is
+      // made anew after them.
+      const unlistenStashLink = onStashLink((id) => {
+         log.info(`Opening stash ${id} from a link`);
+         // The name and the description of a context are saved when their field is left.
+         (document.activeElement as HTMLElement | null)?.blur();
+         closeContextSelector();
+         view = "Main";
+         linkedStashId = id;
+      }).catch((e) => {
+         log.error("Could not listen for stash links:", e);
+         return () => {};
       });
 
       // A refresh that lands while the window is not on screen is deferred until it
@@ -234,18 +271,23 @@
       // pass-through, hidden or not being the only thing it tests.
       let refreshPending = false;
 
+      const refresh = () => {
+         refreshTrigger++;
+         void refreshContexts();
+      };
+
       const requestRefresh = () => {
          if (document.hidden) {
             refreshPending = true;
             return;
          }
-         refreshTrigger++;
+         refresh();
       };
 
       const handleVisibilityChange = () => {
          if (document.hidden || !refreshPending) return;
          refreshPending = false;
-         refreshTrigger++;
+         refresh();
       };
 
       document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -267,10 +309,15 @@
 
       // Listen to sync status changes
       const unsubscribeSync = cloudSync.addListener(
-         (status, message, appliedRemoteChanges, detail) => {
+         ({ status, message, appliedRemoteChanges, detail, account }) => {
             syncStatus = status;
             syncStatusMessage = message || "";
-            syncStatusDetail = detail ?? null;
+            syncStatusDetail = detail;
+            // The backend's to write and ours to show. Not saved from here: the backend
+            // has them already, and ignores ours.
+            if (account && settings.cloudConfig) {
+               Object.assign(settings.cloudConfig, account);
+            }
             // Only when the sync actually wrote server data locally. Refreshing on every
             // success reloaded the entire stash list - content and attachments, over IPC,
             // followed by a full re-render - after syncs that had pulled nothing at all,
@@ -294,14 +341,15 @@
 
       return () => {
          unlisten.then((f) => f());
+         stopWatchingFullscreen();
          unlistenMenuUpdate.then((f) => f());
+         unlistenStashLink.then((f) => f());
          clearInterval(cleanupInterval);
          document.removeEventListener(
             "visibilitychange",
             handleVisibilityChange,
          );
          unsubscribeSync();
-         setLocalMutationListener(null);
          cloudSync.dispose();
          updateChecker.dispose();
          window.removeEventListener(
@@ -335,7 +383,6 @@
    // Context Switching Logic
    let contextSelectorOpen = $state(false);
    let isCycling = $state(false); // Track if user is cycling through contexts
-   let lastUsedContexts = $state<string[]>([]); // Future use
    let stashCounts = $state<Record<string, number>>({});
 
    // Load stash counts when context switcher opens
@@ -355,38 +402,23 @@
       }
    });
 
+   let switchShortcut = $derived(
+      settings.shortcuts["switch_context"] || "CommandOrControl+P",
+   );
+
    /**
-    * The configured switch-context shortcut, split into the pieces both key handlers
-    * need. Parsing "CommandOrControl+P" by hand is crude, but it only has to cope with
-    * what ShortcutInput can record, and deriving it once beats re-splitting the string
-    * on every keystroke in two places.
+    * The one way to close it. A move that was called off by any other than its own way was
+    * still pending, and the next context picked in the settings got the stash.
     */
-   let switchShortcut = $derived.by(() => {
-      const shortcut =
-         settings.shortcuts["switch_context"] || "CommandOrControl+P";
-      const keys = shortcut.toLowerCase().split("+");
-      return {
-         ctrl:
-            keys.includes("control") ||
-            keys.includes("commandorcontrol") ||
-            keys.includes("ctrl"),
-         meta:
-            keys.includes("command") ||
-            keys.includes("commandorcontrol") ||
-            keys.includes("meta"),
-         alt: keys.includes("alt"),
-         key: keys.find((k) => k.length === 1),
-      };
-   });
+   function closeContextSelector() {
+      contextSelectorOpen = false;
+      isCycling = false;
+      movingStash = null;
+   }
 
    function handleKeydown(e: KeyboardEvent) {
-      const { ctrl, meta, alt, key } = switchShortcut;
-      // Only the modifiers the shortcut actually asks for count. Reading e.ctrlKey
-      // unconditionally meant an Alt+P binding still opened the switcher on Ctrl+P.
-      const modifierHeld =
-         (ctrl && e.ctrlKey) || (meta && e.metaKey) || (alt && e.altKey);
-
-      if (modifierHeld && key && e.key.toLowerCase() === key) {
+      if (isComposing(e)) return;
+      if (matchesShortcut(e, switchShortcut)) {
          e.preventDefault();
          if (!contextSelectorOpen) {
             contextSelectorOpen = true;
@@ -408,31 +440,23 @@
             e.preventDefault();
             contextSwitcher?.prev();
          } else if (e.key === "Enter") {
+            // A button that has the focus does what it says. A row is one, too.
+            if ((e.target as Element | null)?.closest?.("button")) return;
             e.preventDefault();
             contextSwitcher?.confirm();
          } else if (e.key === "Escape") {
             e.preventDefault();
-            contextSelectorOpen = false;
-            isCycling = false;
+            closeContextSelector();
          }
       }
    }
 
    function handleKeyup(e: KeyboardEvent) {
       if (!contextSelectorOpen) return;
-      const { ctrl, meta, alt } = switchShortcut;
-
-      // Check if the released key is the significant modifier
-      if (
-         (ctrl && e.key === "Control") ||
-         (meta && e.key === "Meta") ||
-         (alt && e.key === "Alt")
-      ) {
-         // If we were cycling (i.e. pressed shortcut > 1 time), confirm on release
-         if (isCycling) {
-            confirmContextSelection();
-            isCycling = false;
-         }
+      // If we were cycling (i.e. pressed shortcut > 1 time), confirm on release
+      if (isCycling && isHeldWith(e, switchShortcut)) {
+         confirmContextSelection();
+         isCycling = false;
       }
    }
 
@@ -452,9 +476,7 @@
     * key. Editor.svelte resets its own Shift tracking the same way.
     */
    function handleWindowBlur() {
-      if (!isCycling) return;
-      isCycling = false;
-      contextSelectorOpen = false;
+      if (isCycling) closeContextSelector();
    }
 
    // Component instance binding - don't use $state for bind:this
@@ -475,23 +497,32 @@
    function selectContext(ctxId: string, shiftKey = false) {
       if (movingStash) {
          handleMoveStash(movingStash, ctxId, shiftKey);
-         movingStash = null;
       } else {
          settings.autoContextDetection = false;
          settings.activeContextId = ctxId;
          currentContextId = ctxId;
 
-         // Update lastUsed timestamp for selected context
-         const ctx = contexts.find((c) => c.id === ctxId);
-         if (ctx) {
-            ctx.lastUsed = nowIso();
-            // Save context update
-            adapter.saveContext(ctx);
-         }
-
-         adapter.saveSettings(settings);
+         noteContextUse(ctxId);
+         saveSettings();
       }
-      contextSelectorOpen = false;
+      closeContextSelector();
+   }
+
+   function saveSettings() {
+      adapter
+         .saveSettings(settings)
+         .catch((e) => showError($_("settings.title"), e));
+   }
+
+   /** So that the switcher can list the contexts by when they were last used. */
+   async function noteContextUse(id: string) {
+      try {
+         const lastUsed = await adapter.markContextUsed(id);
+         const context = contexts.find((c) => c.id === id);
+         if (context) context.lastUsed = lastUsed;
+      } catch (e) {
+         log.error("Could not note that a context was used", e);
+      }
    }
 
    async function handleMoveStash(
@@ -500,33 +531,15 @@
       keepCopy: boolean,
    ) {
       try {
-         if (keepCopy) {
-            const copy: StashItem = {
-               ...item,
-               id: crypto.randomUUID(),
-               contextId: targetId,
-               createdAt: nowIso(),
-            };
-            await adapter.saveStash(copy);
-         } else {
-            const updated: StashItem = {
-               ...item,
-               contextId: targetId,
-               createdAt: item.createdAt, // Ensure created_at is preserved? Or update? Types say it is string.
-               content: item.content,
-               files: item.files || [],
-               completed: item.completed,
-               // ...item might override something if I am not careful.
-            };
-            // Ideally just ...item and overwrite contextId
-            // But let's stick to safe spread
-            const safeUpdated = { ...item, contextId: targetId };
-            await adapter.saveStash(safeUpdated);
-         }
-         refreshTrigger++;
+         if (keepCopy) await adapter.duplicateStash(item.id, targetId);
+         else await adapter.moveStash(item.id, targetId);
       } catch (e) {
-         log.error("Failed to move/copy stash", e);
+         showError(
+            $_(keepCopy ? "contextSwitcher.copyFailed" : "contextSwitcher.moveFailed"),
+            e,
+         );
       }
+      refreshTrigger++;
    }
 
    function getAvailableContexts() {
@@ -555,11 +568,14 @@
          // Fallback to default if active context is invalid/deleted
          currentContextId = "default";
          settings.activeContextId = "default";
-         adapter.saveSettings(settings);
+         saveSettings();
       }
 
-      // Initialize cloud sync with current settings
-      cloudSync.initialize(settings);
+      // The status it reports fills in `settings`, so not before they are here.
+      if (!cloudSyncStarted) {
+         cloudSyncStarted = true;
+         void cloudSync.start();
+      }
 
       // Only now is the persisted last-check timestamp readable. Starting the schedule
       // from onMount instead would see it as null on every launch and re-check each time.
@@ -572,13 +588,35 @@
 
    /** `applySettings` runs on both the preloaded and the fallback path; only schedule once. */
    let autoChecksStarted = false;
+   let cloudSyncStarted = false;
 
-   async function loadContexts() {
+   /** Whether they could be loaded. If not, the list stays as it was. */
+   async function loadContexts(): Promise<boolean> {
       try {
          contexts = await adapter.getContexts();
+         return true;
       } catch (e) {
          log.error("Failed to load contexts", e);
+         return false;
       }
+   }
+
+   /**
+    * Take over contexts that another device created, renamed or deleted.
+    *
+    * If the one in use is gone, the default one takes its place. In the settings as well:
+    * the header goes back to what they name, and a stash saved meanwhile would fail.
+    */
+   async function refreshContexts() {
+      if (!(await loadContexts())) return;
+      const gone = (id?: string | null) =>
+         !!id && id !== "default" && !contexts.some((c) => c.id === id);
+
+      if (gone(settings.activeContextId)) {
+         settings.activeContextId = "default";
+         saveSettings();
+      }
+      if (gone(currentContextId)) currentContextId = "default";
    }
 
    async function loadSettings() {
@@ -630,16 +668,9 @@
       });
    });
 
-   // Update cloud sync when settings change
-   $effect(() => {
-      cloudSync.updateSettings(settings);
-   });
-
    function handleStash(id?: string) {
       if (id) newlyAddedStashId = id;
       refreshTrigger++;
-      // No triggerSync() here: the adapter's mutation hook above already schedules it
-      // for every local write, this one included.
    }
 
    $effect(() => {
@@ -713,32 +744,25 @@
             {stashCounts}
             autoContextDetection={settings.autoContextDetection}
             mode={movingStash ? "move" : "switch"}
-            title={movingStash ? "Move Stash to…" : "Switch Context"}
             onSelect={(ctx, shift) => selectContext(ctx.id, shift)}
             onCreate={async (name) => {
-               const newContext = {
-                  id: crypto.randomUUID(),
-                  name,
-                  rules: [],
-                  lastUsed: nowIso(),
-               };
-               await adapter.saveContext(newContext);
-               contexts = [...contexts, newContext];
-               selectContext(newContext.id);
+               try {
+                  const created = await adapter.createContext(name);
+                  contexts = [...contexts, created];
+                  selectContext(created.id);
+               } catch (e) {
+                  showError($_("contexts.saveFailed"), e);
+               }
             }}
             onAutoContextToggle={(enabled) => {
                settings.autoContextDetection = enabled;
-               adapter.saveSettings(settings); // Immediate save
+               saveSettings();
             }}
             onManageContexts={() => {
                navigationSource = "Switcher";
                view = "Contexts";
             }}
-            onClose={() => {
-               contextSelectorOpen = false;
-               isCycling = false;
-               movingStash = null;
-            }}
+            onClose={closeContextSelector}
          />
       {/if}
 
@@ -746,9 +770,10 @@
          <Header
             bind:transferMode
             onOpenSettings={() => {
-               contextSelectorOpen = false;
+               closeContextSelector();
                view = "Settings";
             }}
+            onContextDetected={noteContextUse}
             {settings}
             {contexts}
             bind:currentContextId
@@ -769,10 +794,7 @@
             <UpdateNotice
                update={updateChecker.available}
                busy={updateChecker.status === "installing"}
-               onInstall={async () => {
-                  showUpdateNotice = false;
-                  await installUpdate();
-               }}
+               onInstall={() => installUpdate()}
                onSkip={() => {
                   showUpdateNotice = false;
                   updateChecker.skipVersion();
@@ -814,9 +836,9 @@
                bind:allTags
                bind:refCandidates
                onSwitchContext={(id) => selectContext(id)}
-               stripTagsOnCopy={settings.stripTagsOnCopy ?? true}
                aiConfig={settings.aiConfig}
                {autoDetectedWindowTitle}
+               bind:linkedStashId
             />
          </div>
       {:else if view === "Settings"}
@@ -836,7 +858,9 @@
             }}
             onCheckForUpdates={() => handleExplicitCheck()}
             onTriggerSync={() => cloudSync.sync()}
-            onAuthChanged={() => cloudSync.onAuthenticated(settings)}
+            onAuthChanged={() => cloudSync.authenticated()}
+            deviceKeyStatus={localKeyStatus}
+            onEnterPassphrase={() => (localKeySkipped = false)}
             {isCheckingForUpdates}
             updateInfo={updateChecker.available}
             updateVersion={updateChecker.indicatorVersion}
@@ -865,7 +889,6 @@
                await loadContexts();
                selectContext(id);
                view = "Main";
-               contextSelectorOpen = false;
             }}
          />
       {/if}
@@ -876,9 +899,16 @@
          description={$_("exitDialog.description")}
          confirmText={$_("exitDialog.discardAndExit")}
          variant="destructive"
-         onConfirm={() => {
+         onConfirm={async () => {
+            const files = [...editorFiles, ...editDrafts.discardAll()];
             editorDraft = "";
             editorFiles = [];
+            for (const { id, filePath } of files) {
+               await adapter
+                  .deleteAsset(id, filePath)
+                  .catch((e) => log.error("Could not delete a file of a discarded draft:", e));
+            }
+            // The effect that notes the drafts has run by now. Closing writes them.
             appWindow.close();
          }}
       />
@@ -896,12 +926,15 @@
 
       <!-- Device passphrase. Blocks the app only on a machine with no key store, and
            only until the user has chosen once. -->
-      {#if localKeyStatus === "unset" || localKeyStatus === "locked"}
+      {#if localKeyStatus === "unset" || (localKeyStatus === "locked" && !localKeySkipped)}
          <DeviceKeyPrompt
             status={localKeyStatus}
-            onResolved={() => {
-               adapter.localKeyStatus().then((s) => (localKeyStatus = s));
+            onResolved={async () => {
+               localKeyStatus = await adapter.localKeyStatus();
+               // The account and the AI key were waiting for the passphrase.
+               await loadSettings();
             }}
+            onSkip={() => (localKeySkipped = true)}
          />
       {/if}
 

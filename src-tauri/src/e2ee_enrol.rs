@@ -103,6 +103,24 @@ struct ServerState {
     devices: Vec<ServerDevice>,
     #[serde(default)]
     wrapped_key_for_device: Option<String>,
+    /// The public key that copy was made for, from a server that says so.
+    #[serde(default)]
+    wrapped_for_public_key: Option<String>,
+    /// Whether the server knows this account's [`e2ee::key_proof`]. `None` from one that does
+    /// not ask for it.
+    #[serde(default)]
+    has_key_proof: Option<bool>,
+}
+
+impl ServerState {
+    /// This installation's copy of the content key. One made for an older key pair does not
+    /// count, it is only still there because the new pair is not approved yet.
+    fn wrap_for(&self, keypair: &e2ee::DeviceKeypair) -> Option<&str> {
+        let is_ours = |key: &String| *key == keypair.public_b64();
+        self.wrapped_key_for_device
+            .as_deref()
+            .filter(|_| self.wrapped_for_public_key.as_ref().map_or(true, is_ours))
+    }
 }
 
 #[derive(Deserialize)]
@@ -119,23 +137,21 @@ async fn fetch_state(
     settings_state: &Arc<SettingsState>,
 ) -> Result<(ServerState, String, String), UiError> {
     let device_id = crate::utils::get_device_id(None).await?;
+    // Read before the request rather than after it: what comes back is about the account that
+    // was linked when it was sent.
+    let user_id = crate::sync::account_id(settings_state);
     let body = crate::sync::e2ee_get(
         settings_state,
         &format!("/e2ee/state?deviceId={}", device_id),
     )
     .await?;
-    let user_id = {
-        let settings = settings_state.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
     let state: ServerState = serde_json::from_value(body)
         .map_err(|e| format!("Could not read the account's encryption state: {}", e))?;
+    if state.epoch > 0 {
+        e2ee_session::mark_encrypted(&user_id);
+    }
     if state.state == "sealed" {
-        e2ee_session::mark_sealed();
+        e2ee_session::mark_sealed(&user_id);
     }
     Ok((state, user_id, device_id))
 }
@@ -159,50 +175,26 @@ async fn fetch_state(
 pub async fn unlock_this_installation(
     settings_state: &Arc<SettingsState>,
 ) -> Result<bool, UiError> {
-    if e2ee_session::is_unlocked() {
+    if e2ee_session::is_unlocked(&crate::sync::account_id(settings_state)) {
         return Ok(true);
     }
+    // A key that is still held belongs to an account that is not linked any more.
+    e2ee_session::clear_content_key();
 
-    let (server, user_id, device_id) = fetch_state(settings_state).await?;
-    let Some(wrapped) = server.wrapped_key_for_device.as_deref() else {
-        // Nothing to unlock with. If the account is encrypted, say so to the server, so the
-        // machine that *can* read the stashes has something to approve.
-        //
-        // Without this the second installation stayed invisible: it never published its
-        // public key, so it never appeared in anyone's pending list, and "approve it from an
-        // installation that has the key" asked the user to act on a request that was never
-        // sent. The recovery code was the only way in on every machine, every time.
-        //
-        // Only when this installation is absent from the list, so the ordinary case - a
-        // machine already waiting, or already approved - costs no request at all.
-        if server.epoch > 0 && !server.devices.iter().any(|d| d.device_id == device_id) {
-            match register_this_installation(settings_state).await {
-                // The fingerprint is deliberately not logged. It is not secret - it is
-                // a truncated hash over the account id and the *public* key, and the
-                // panel shows it precisely so two screens can be compared. But it is
-                // derived from the keypair this function loads, so CodeQL traces it back
-                // through open_secret/seal_secret to the device secret and reports
-                // cleartext logging of sensitive information (rust/cleartext-logging,
-                // high). Dismissing that on a crypto path to keep a value a log file has
-                // no use for is the wrong trade - the comparison happens in the interface.
-                Ok(_fingerprint) => log::info!(
-                    // concat! rather than a `\` line continuation. The continuation left
-                    // the indentation inside the string here, so the sentence reached the
-                    // log with a run of spaces in the middle of it. concat! has no such
-                    // ambiguity, whatever the cause was.
-                    concat!(
-                        "Published this installation's key - approve it from an ",
-                        "installation that can already read your stashes",
-                    )
-                ),
-                // Not fatal: the recovery code still works, and the next start tries again.
-                Err(e) => log::warn!("Could not publish this installation's key: {}", e),
-            }
-        }
+    let (mut server, user_id, device_id) = fetch_state(settings_state).await?;
+    if server.epoch == 0 {
+        return Ok(false);
+    }
+    let keypair = e2ee_session::load_or_create_device_keypair()?;
+    if publish_unless_known(settings_state, &server, &device_id, &keypair).await {
+        // Usually nothing can be waiting for a key the server has only just heard of. But it
+        // may have known it before somebody announced another one in this one's place.
+        server = fetch_state(settings_state).await?.0;
+    }
+    let Some(wrapped) = server.wrap_for(&keypair) else {
         return Ok(false);
     };
 
-    let keypair = e2ee_session::load_or_create_device_keypair()?;
     e2ee_session::unlock_with_device(
         &keypair,
         wrapped,
@@ -210,22 +202,116 @@ pub async fn unlock_this_installation(
         server.epoch,
         server.verifier.as_deref().unwrap_or_default(),
     )?;
+    send_missing_proof(settings_state, &server, &user_id, &device_id).await;
     Ok(true)
+}
+
+/// Give the server the proof for an account that was encrypted before there was one.
+async fn send_missing_proof(
+    settings_state: &Arc<SettingsState>,
+    server: &ServerState,
+    user_id: &str,
+    device_id: &str,
+) {
+    if server.has_key_proof != Some(false) {
+        return;
+    }
+    let Some((content_key, _)) = e2ee_session::content_key(user_id) else {
+        return;
+    };
+    let body = serde_json::json!({
+        "deviceId": device_id,
+        "keyProof": e2ee::key_proof(&content_key),
+    });
+    if let Err(e) = crate::sync::e2ee_post(settings_state, "/e2ee/proof", body).await {
+        log::warn!("Could not leave the proof of the content key: {}", e);
+    }
+}
+
+/// [`unlock_this_installation`] without waiting for it: it makes a network call, and a slow or
+/// absent connection must not hold anything up.
+///
+/// A failure is logged and left: the panel still offers the recovery code for the cases this
+/// cannot cover, such as an installation that has never been approved.
+pub fn unlock_in_background(settings_state: &Arc<SettingsState>) {
+    let settings_state = settings_state.clone();
+    tauri::async_runtime::spawn(async move {
+        match unlock_this_installation(&settings_state).await {
+            Ok(true) => log::info!("Content key opened from this installation's key"),
+            // At `info`, not `debug`. The app ships `app_lib` at `Info`, so as `debug` this
+            // branch said nothing at all - and it is the branch that fires whenever the panel
+            // goes on to ask for a recovery code. A startup that logs neither this nor an
+            // error is then the only way to tell that the task did not run, which is a
+            // distinction worth being able to make.
+            Ok(false) => log::info!(concat!(
+                "The server holds no key for this installation, so it cannot read encrypted ",
+                "stashes yet - approve it from an installation that can, or use the recovery ",
+                "code. (Expected when the account is not encrypted.)"
+            )),
+            Err(e) => log::warn!("Could not open the content key: {}", e),
+        }
+    });
+}
+
+/// Tell the server this installation's public key, unless it has it already. Returns whether
+/// it had to be told.
+///
+/// Without this a second installation stayed invisible: it never appeared in anyone's pending
+/// list, and "approve it from an installation that has the key" asked the user to act on a
+/// request that was never sent. The same goes for one that had to make itself a new key pair:
+/// whatever the server still holds for the old one cannot be opened here.
+///
+/// The ordinary case - a machine already waiting, or already approved - costs no request.
+async fn publish_unless_known(
+    settings_state: &Arc<SettingsState>,
+    server: &ServerState,
+    device_id: &str,
+    keypair: &e2ee::DeviceKeypair,
+) -> bool {
+    let public_key = keypair.public_b64();
+    if server
+        .devices
+        .iter()
+        .any(|d| d.device_id == device_id && d.public_key == public_key)
+    {
+        return false;
+    }
+    match register_this_installation(settings_state).await {
+        // The fingerprint is deliberately not logged. It is not secret - it is a truncated
+        // hash over the account id and the *public* key, and the panel shows it precisely so
+        // two screens can be compared. But it is derived from the keypair loaded here, so
+        // CodeQL traces it back through open_secret/seal_secret to the device secret and
+        // reports cleartext logging of sensitive information (rust/cleartext-logging, high).
+        // Dismissing that on a crypto path to keep a value a log file has no use for is the
+        // wrong trade - the comparison happens in the interface.
+        Ok(_fingerprint) => log::info!(concat!(
+            "Published this installation's key - approve it from an ",
+            "installation that can already read your stashes",
+        )),
+        // Not fatal: the recovery code still works, and the next start tries again.
+        Err(e) => log::warn!("Could not publish this installation's key: {}", e),
+    }
+    true
 }
 
 #[tauri::command]
 pub async fn e2ee_status(
     settings_state: State<'_, Arc<SettingsState>>,
 ) -> Result<EnrolmentStatus, UiError> {
-    let (server, user_id, device_id) = fetch_state(&settings_state).await?;
+    let (mut server, user_id, device_id) = fetch_state(&settings_state).await?;
     let keypair = e2ee_session::load_or_create_device_keypair()?;
+    if server.epoch > 0
+        && publish_unless_known(&settings_state, &server, &device_id, &keypair).await
+    {
+        server = fetch_state(&settings_state).await?.0;
+    }
 
     // Unlock opportunistically: if the server is holding a wrap for this installation and
     // the session has not opened it yet, do it now rather than waiting for a ceremony.
     // Startup does this too - see `unlock_this_installation` - so by the time anyone opens
     // this panel it is usually already done.
-    if !e2ee_session::is_unlocked() {
-        if let Some(wrapped) = server.wrapped_key_for_device.as_deref() {
+    if !e2ee_session::is_unlocked(&user_id) {
+        if let Some(wrapped) = server.wrap_for(&keypair) {
             if let Err(e) = e2ee_session::unlock_with_device(
                 &keypair,
                 wrapped,
@@ -237,16 +323,16 @@ pub async fn e2ee_status(
             }
         }
     }
+    send_missing_proof(&settings_state, &server, &user_id, &device_id).await;
 
-    let enrolled = server
-        .devices
-        .iter()
-        .any(|d| d.device_id == device_id && d.status == "active");
+    let enrolled = server.devices.iter().any(|d| {
+        d.device_id == device_id && d.status == "active" && d.public_key == keypair.public_b64()
+    });
 
     Ok(EnrolmentStatus {
         epoch: server.epoch,
         state: server.state,
-        unlocked: e2ee_session::is_unlocked(),
+        unlocked: e2ee_session::is_unlocked(&user_id),
         enrolled,
         has_recovery: server.has_recovery,
         recovery_acknowledged: server.recovery_acknowledged,
@@ -307,14 +393,7 @@ pub async fn register_this_installation(
 ) -> Result<String, UiError> {
     let keypair = e2ee_session::load_or_create_device_keypair()?;
     let device_id = crate::utils::get_device_id(None).await?;
-    let user_id = {
-        let settings = settings_state.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
+    let user_id = crate::sync::account_id(settings_state);
     let fingerprint = e2ee::fingerprint(&user_id, &keypair.public_bytes());
 
     crate::sync::e2ee_post(
@@ -367,8 +446,7 @@ pub async fn e2ee_enable(
     let verifier = e2ee::make_verifier(&content_key)?;
     let wrapped = e2ee::wrap_to_device(&keypair.public_bytes(), &content_key, &user_id, 1)?;
 
-    let recovery = e2ee::new_recovery_code();
-    let (salt, recovery_wrap) = e2ee::wrap_to_recovery(&recovery, &content_key, &user_id, 1)?;
+    let (recovery_code, recovery) = recovery_wrap(&content_key, &user_id, 1)?;
 
     crate::sync::e2ee_post(
         &settings_state,
@@ -384,24 +462,62 @@ pub async fn e2ee_enable(
                 "wrapAlg": "hpke-x25519-hkdfsha256-chachapoly",
                 "wrappedKey": wrapped,
             }],
-            "recovery": {
-                "id": uuid::Uuid::new_v4().to_string(),
-                "kdfSalt": salt,
-                "wrapAlg": "xchacha20poly1305",
-                "wrappedKey": recovery_wrap,
-                "codeHint": recovery.hint(),
-            },
+            "recovery": recovery,
+            "keyProof": e2ee::key_proof(&content_key),
         }),
     )
     .await?;
 
     let fingerprint = e2ee::fingerprint(&user_id, &keypair.public_bytes());
-    e2ee_session::set_content_key(content_key, 1);
+    e2ee_session::hold(content_key, 1, &user_id);
 
     Ok(EnableResult {
-        recovery_code: recovery.printed,
+        recovery_code,
         fingerprint,
     })
+}
+
+/// A new recovery code, and the content key wrapped to it as the server takes it.
+fn recovery_wrap(
+    content_key: &e2ee::ContentKey,
+    user_id: &str,
+    epoch: u32,
+) -> Result<(String, serde_json::Value), UiError> {
+    let code = e2ee::new_recovery_code();
+    let (salt, wrapped) = e2ee::wrap_to_recovery(&code, content_key, user_id, epoch)?;
+    let wrap = serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "kdfSalt": salt,
+        "wrapAlg": "xchacha20poly1305",
+        "wrappedKey": wrapped,
+        "codeHint": code.hint(),
+    });
+    Ok((code.printed, wrap))
+}
+
+/// Make another recovery code, for an account whose first one was never confirmed. It works next
+/// to the one before until it is confirmed.
+///
+/// The code is shown once and kept nowhere, while the account is already converting by the
+/// time it is on screen. Whoever closed the panel then had no code left to confirm, and the
+/// server takes nothing encrypted until one is.
+///
+/// Only as long as none is confirmed: replacing a code that has been written down would make
+/// that piece of paper worthless without saying so.
+#[tauri::command]
+pub async fn e2ee_reissue_recovery(
+    settings_state: State<'_, Arc<SettingsState>>,
+) -> Result<String, UiError> {
+    let (server, user_id, _device) = fetch_state(&settings_state).await?;
+    if server.recovery_acknowledged {
+        return Err("This account's recovery code is already confirmed".into());
+    }
+    let (content_key, epoch) =
+        e2ee_session::content_key(&user_id).ok_or("Unlock this installation first")?;
+    let (code, mut wrap) = recovery_wrap(&content_key, &user_id, epoch)?;
+    wrap["keyProof"] = serde_json::json!(e2ee::key_proof(&content_key));
+    crate::sync::e2ee_post(&settings_state, "/e2ee/recovery/reissue", wrap).await?;
+    Ok(code)
 }
 
 /// Approve another installation, after the user has compared fingerprints.
@@ -418,8 +534,9 @@ pub async fn e2ee_approve_device(
 ) -> Result<(), UiError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    let content_key = e2ee_session::content_key_bytes().ok_or("Unlock this installation first")?;
     let (server, user_id, this_device) = fetch_state(&settings_state).await?;
+    let (content_key, _) =
+        e2ee_session::content_key(&user_id).ok_or("Unlock this installation first")?;
 
     let target = server
         .devices
@@ -464,6 +581,8 @@ pub async fn e2ee_approve_device(
             "deviceId": device_id,
             "wrapAlg": "hpke-x25519-hkdfsha256-chachapoly",
             "wrappedKey": wrapped,
+            "publicKey": target.public_key,
+            "keyProof": e2ee::key_proof(&content_key),
         }),
     )
     .await?;
@@ -486,27 +605,35 @@ pub async fn e2ee_recover(
             "This account is not encrypted",
         ));
     }
+    // The key is wrapped to the public key below, which the server has to know for this
+    // installation. It does not when the old key pair was lost.
+    publish_unless_known(&settings_state, &server, &device_id, &keypair).await;
 
     let recovery = crate::sync::e2ee_get(&settings_state, "/e2ee/recovery").await?;
-    let salt = recovery["kdfSalt"]
-        .as_str()
-        .ok_or("This account has no recovery code on file")?;
-    let wrapped = recovery["wrappedKey"]
-        .as_str()
-        .ok_or("This account has no recovery code on file")?;
-
-    e2ee_session::unlock_with_recovery(
-        &code,
-        salt,
-        wrapped,
-        &user_id,
-        server.epoch,
-        server.verifier.as_deref().unwrap_or_default(),
-    )?;
+    let mut opened = Err(UiError::from("This account has no recovery code on file"));
+    for on_file in recovery_codes(&recovery) {
+        let (Some(salt), Some(wrapped)) =
+            (on_file["kdfSalt"].as_str(), on_file["wrappedKey"].as_str())
+        else {
+            continue;
+        };
+        opened = e2ee_session::unlock_with_recovery(
+            &code,
+            salt,
+            wrapped,
+            &user_id,
+            server.epoch,
+            server.verifier.as_deref().unwrap_or_default(),
+        );
+        if opened.is_ok() {
+            break;
+        }
+    }
+    opened?;
 
     // Now this installation holds the key, wrap it to its own public key so later starts do
     // not need the code again.
-    let content_key = e2ee_session::content_key_bytes().ok_or("Unlocking did not take")?;
+    let (content_key, _) = e2ee_session::content_key(&user_id).ok_or("Unlocking did not take")?;
     let wrap = e2ee::wrap_to_device(
         &keypair.public_bytes(),
         &content_key,
@@ -525,6 +652,8 @@ pub async fn e2ee_recover(
             "deviceId": device_id,
             "wrapAlg": "hpke-x25519-hkdfsha256-chachapoly",
             "wrappedKey": wrap,
+            "publicKey": keypair.public_b64(),
+            "keyProof": e2ee::key_proof(&content_key),
         }),
     )
     .await?;
@@ -541,17 +670,34 @@ pub async fn e2ee_acknowledge_recovery(
     settings_state: State<'_, Arc<SettingsState>>,
 ) -> Result<(), UiError> {
     let recovery = crate::sync::e2ee_get(&settings_state, "/e2ee/recovery").await?;
-    let id = recovery["id"]
-        .as_str()
+    let on_file = recovery_codes(&recovery);
+    // What was shown is the newest, and the ones not confirmed come newest first.
+    let shown = on_file
+        .iter()
+        .find(|code| code["acknowledged"] != true)
+        .or(on_file.first());
+    let id = shown
+        .and_then(|code| code["id"].as_str())
         .ok_or("This account has no recovery code on file")?;
+    let user_id = crate::sync::account_id(&settings_state);
+    let proof = e2ee_session::content_key(&user_id).map(|(key, _)| e2ee::key_proof(&key));
 
     crate::sync::e2ee_post(
         &settings_state,
         "/e2ee/recovery/ack",
-        serde_json::json!({ "id": id }),
+        serde_json::json!({ "id": id, "keyProof": proof }),
     )
     .await?;
     Ok(())
+}
+
+/// The recovery codes the server holds for an account. A new one works next to the old one
+/// until it is confirmed. A server that knows of only one sends it on its own.
+fn recovery_codes(answer: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match answer["codes"].as_array() {
+        Some(codes) => codes.iter().collect(),
+        None => vec![answer],
+    }
 }
 
 /// Convert everything this installation holds.
@@ -562,6 +708,7 @@ pub async fn e2ee_acknowledge_recovery(
 /// its marker and is not sent again.
 #[tauri::command]
 pub async fn e2ee_start_conversion(db_state: State<'_, Arc<DbState>>) -> Result<usize, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     let db = db_state.lock_db();
     let marked = db
         .mark_everything_pending()
@@ -696,7 +843,7 @@ pub async fn e2ee_create_access_key(
 
     // An unencrypted account has nothing to wrap, so let the server mint as it always has.
     let minted = if server.epoch > 0 {
-        let content_key = e2ee_session::content_key_bytes()
+        let (content_key, _) = e2ee_session::content_key(&user_id)
             .ok_or("Unlock this installation before creating an access key")?;
         let (salt, wrapped) = e2ee::wrap_to_api_key(&secret, &content_key, &user_id, server.epoch)?;
         Some(serde_json::json!({
@@ -737,6 +884,50 @@ pub async fn e2ee_create_access_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_recovery_code_opens_the_key_it_was_made_for() {
+        let key = e2ee::new_content_key();
+        let (code, wrap) = recovery_wrap(&key, "user", 2).unwrap();
+        let opened = e2ee::unwrap_with_recovery(
+            &code,
+            wrap["kdfSalt"].as_str().unwrap(),
+            wrap["wrappedKey"].as_str().unwrap(),
+            "user",
+            2,
+        )
+        .unwrap();
+        assert_eq!(opened, key);
+        assert!(!wrap.to_string().contains(&code));
+    }
+
+    /// While a new key pair waits for approval, the server still has the copy for the old one.
+    #[test]
+    fn a_copy_for_an_older_key_pair_is_not_ours() {
+        let keypair = e2ee::DeviceKeypair::generate();
+        let state = |key: serde_json::Value| -> ServerState {
+            serde_json::from_value(serde_json::json!({
+                "epoch": 1, "state": "sealed",
+                "wrappedKeyForDevice": "copy", "wrappedForPublicKey": key,
+            }))
+            .unwrap()
+        };
+        let ours = serde_json::json!(keypair.public_b64());
+        assert_eq!(state(ours).wrap_for(&keypair), Some("copy"));
+        assert_eq!(state("older".into()).wrap_for(&keypair), None);
+        // A server that does not say has only the one.
+        let unsaid = state(serde_json::Value::Null);
+        assert_eq!(unsaid.wrap_for(&keypair), Some("copy"));
+        assert_eq!(unsaid.has_key_proof, None);
+    }
+
+    #[test]
+    fn every_recovery_code_on_file_is_considered() {
+        let one = serde_json::json!({ "id": "a", "kdfSalt": "s", "wrappedKey": "w" });
+        assert_eq!(recovery_codes(&one), [&one]);
+        let two = serde_json::json!({ "id": "a", "codes": [{ "id": "a" }, { "id": "b" }] });
+        assert_eq!(recovery_codes(&two)[1]["id"], "b");
+    }
 
     /// Mirrors what `cloud/src/middleware/api_key.rs` does with a presented key: strip the
     /// tag, split on the underscore, look up by prefix, compare a hex SHA-256. If this

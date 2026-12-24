@@ -14,7 +14,6 @@
 import MiniSearch from "minisearch";
 import type { StashItem } from "$lib/types";
 import { STASH_REF_PATTERN } from "./stash-refs";
-import { liveAttachments } from "./stash-filters";
 
 /**
  * Search over stashes.
@@ -78,7 +77,7 @@ export function buildSearchIndex(stashes: StashItem[]): MiniSearch<SearchDoc> {
                 id: s.id,
                 content: readable(s.content),
                 enhanced: readable(s.enhancedContent),
-                files: liveAttachments(s)
+                files: (s.attachments ?? [])
                     .map((a) => a.fileName)
                     .filter((name) => !name.startsWith(SEALED_PREFIX))
                     .join(" "),

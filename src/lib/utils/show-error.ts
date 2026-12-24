@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Copyright (C) 2025 Nico Wiedemann
+// Copyright (C) 2026 Nico Wiedemann
 //
 // This file is part of Stashpad.
 // Stashpad is free software: you can redistribute it and/or modify
@@ -11,12 +11,12 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
 
-export function setupCounter(element: HTMLButtonElement) {
-  let counter = 0
-  const setCounter = (count: number) => {
-    counter = count
-    element.innerHTML = `count is ${counter}`
-  }
-  element.addEventListener('click', () => setCounter(counter + 1))
-  setCounter(0)
+import { message } from '@tauri-apps/plugin-dialog';
+import { errorText } from '$lib/errors';
+import { log } from './log';
+
+/** Log a failed action and tell the user. `title` says, translated, what did not work. */
+export async function showError(title: string, error: unknown): Promise<void> {
+    log.error(title, error);
+    await message(errorText(error), { title, kind: 'error' });
 }

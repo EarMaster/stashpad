@@ -43,7 +43,6 @@
     getPresetById,
     getDefaultAIConfig,
     isAppleIntelligencePreset,
-    isLocalAIProvider,
   } from "$lib/utils/ai-presets";
   import { aiService } from "$lib/services/ai-service.svelte";
   import {
@@ -56,11 +55,13 @@
     ExternalLink,
     FileText,
     RefreshCw,
+    Trash2,
     TriangleAlert,
   } from "lucide-svelte";
   import TagBadge from "./TagBadge.svelte";
   import SettingsButton from "./SettingsButton.svelte";
   import UpdateDetails from "./UpdateDetails.svelte";
+  import ViewHeader from "./ViewHeader.svelte";
   import type { UpdateInfo } from "$lib/stores/updater.svelte";
   import { tooltip } from "$lib/actions/tooltip";
   import { openUrl } from "@tauri-apps/plugin-opener";
@@ -84,6 +85,8 @@
     onCheckForUpdates,
     onTriggerSync,
     onAuthChanged,
+    deviceKeyStatus = "notNeeded",
+    onEnterPassphrase,
     isCheckingForUpdates = false,
     updateInfo,
     updateVersion,
@@ -95,7 +98,7 @@
     onInstallUpdate,
     onSkipUpdate,
     onRemindUpdateLater,
-  } = $props<{
+  }: {
     settings: Settings;
     syncStatus: SyncStatus;
     syncStatusMessage?: string;
@@ -106,6 +109,14 @@
     onTriggerSync?: () => void;
     /** Fired after login/logout so the sync service can start or stop immediately. */
     onAuthChanged?: () => void | Promise<void>;
+    /**
+     * Device passphrase. Stays "notNeeded" - and what the settings say about it hidden - on
+     * every machine with a working OS credential store, which is all of Windows, macOS and any
+     * desktop Linux with a keyring service.
+     */
+    deviceKeyStatus?: LocalKeyStatus;
+    /** Ask for the passphrase again, after the user went on without it. */
+    onEnterPassphrase?: () => void;
     isCheckingForUpdates?: boolean;
     /** A verified update from a check this session - has notes and is installable */
     updateInfo?: UpdateInfo | null;
@@ -120,13 +131,15 @@
     onInstallUpdate?: () => void;
     onSkipUpdate?: () => void;
     onRemindUpdateLater?: () => void;
-  }>();
+  } = $props();
 
   const adapter = new DesktopStorageAdapter();
 
   /** Trailing delay for `saveSoon`. Long enough to collapse a typing burst. */
   const SAVE_DEBOUNCE_MS = 400;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What is set works until the next start only. */
+  let saveError = $state("");
 
   // Why the show/hide shortcut is not active. Only what the OS reports is shown: on macOS a
   // combination another app holds registers without complaint, so there is nothing to say.
@@ -148,9 +161,32 @@
       saveTimer = null;
     }
     try {
-      await adapter.saveSettings(settings);
+      const saved = await adapter.saveSettings(settings);
+      if (settings.aiConfig) settings.aiConfig.hasApiKey = saved.hasApiKey;
+      saveError = "";
     } catch (e) {
       log.error("Failed to save settings", e);
+      saveError = errorText(e);
+    }
+  }
+
+  /** An empty field leaves the saved key alone, so removing it takes a step of its own. */
+  async function removeApiKey() {
+    if (!settings.aiConfig) return;
+    // A key typed a moment ago is still waiting to be saved.
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    try {
+      await adapter.removeApiKey();
+      settings.aiConfig.apiKey = "";
+      settings.aiConfig.hasApiKey = false;
+      connectionTestResult = null;
+      saveError = "";
+    } catch (e) {
+      log.error("Failed to remove the API key", e);
+      saveError = errorText(e);
     }
   }
 
@@ -295,14 +331,12 @@
   /** Cloud storage usage, fetched when the panel opens. Null until it arrives. */
   let cloudUsage = $state<CloudUsage | null>(null);
 
-  // Device passphrase. Stays "notNeeded" - and the block below stays hidden - on every
-  // machine with a working OS credential store, which is all of Windows, macOS and any
-  // desktop Linux with a keyring service.
-  let deviceKeyStatus = $state<LocalKeyStatus>("notNeeded");
+  /** Matches `MAX_CLEAR_COMPLETED_DAYS` in `settings.rs`. */
+  const CLEAR_COMPLETED_DAYS_MAX = 365;
+
   let deviceKeyRemembered = $state(false);
 
   async function refreshDeviceKey() {
-    deviceKeyStatus = await adapter.localKeyStatus();
     deviceKeyRemembered = await adapter.localKeyIsRemembered();
   }
 
@@ -430,6 +464,11 @@
   function handlePresetChange(presetId: string) {
     const preset = getPresetById(presetId);
     if (preset && settings.aiConfig) {
+      // A key belongs to the provider it was entered for.
+      if (settings.aiConfig.endpoint !== preset.endpoint) {
+        settings.aiConfig.apiKey = "";
+        settings.aiConfig.hasApiKey = false;
+      }
       settings.aiConfig.presetId = presetId;
       settings.aiConfig.endpoint = preset.endpoint;
       settings.aiConfig.model = preset.defaultModel;
@@ -452,16 +491,7 @@
         message: $_("settings.aiEnhancement.testSuccess"),
       };
     } catch (e) {
-      let errorMsg = errorText(e);
-
-      // Specifically handle "Load failed" which is the common error when fetch is blocked by CORS
-      // or the local server is not allowing the origin.
-      if (
-        errorMsg.includes("Load failed") &&
-        isLocalAIProvider(settings.aiConfig)
-      ) {
-        errorMsg += " " + $_("settings.aiEnhancement.corsHint");
-      }
+      const errorMsg = errorText(e);
 
       connectionTestResult = {
         success: false,
@@ -482,15 +512,7 @@
    */
   async function refreshSubscription() {
     try {
-      const config = await adapter.fetchCloudAccount();
-      // Carry the sync cursor across. The account endpoint has never heard of
-      // lastSyncAt, so assigning its response wholesale erased it - and a device with
-      // no cursor re-pushes its entire dataset on the next sync. CloudSyncService's
-      // own refreshEntitlement() already guards this the same way.
-      settings.cloudConfig = {
-        ...config,
-        lastSyncAt: settings.cloudConfig?.lastSyncAt,
-      };
+      settings.cloudConfig = await adapter.fetchCloudAccount();
       save();
     } catch (e) {
       log.error("Failed to fetch subscription", e);
@@ -520,6 +542,20 @@
       log.error("Failed to clear project folder links:", e);
     }
     await handleCloudLogout();
+  }
+
+  // The recovery code is on screen once. Leaving takes it away, so that is asked about first.
+  let unconfirmedCode = $state(false);
+  let leaveDialogOpen = $state(false);
+  let leaveTo: (() => void) | null = null;
+
+  function leave(go: () => void) {
+    if (!unconfirmedCode) {
+      go();
+      return;
+    }
+    leaveTo = go;
+    leaveDialogOpen = true;
   }
 
   /** Clears all cloud auth data, erases the stored token, and disables sync. */
@@ -577,27 +613,24 @@
 </script>
 
 <div class="h-full flex flex-col bg-background">
-  <div
-    data-tauri-drag-region
-    class="flex items-center gap-3 p-4 border-b border-border bg-muted/20 shrink-0"
-  >
-    <button
-      class="p-2 hover:bg-muted rounded-md text-muted-foreground hover:text-foreground transition-colors"
-      onclick={() => {
+  <ViewHeader
+    title={$_("settings.title")}
+    backLabel={$_("settings.backToStash")}
+    onBack={() =>
+      leave(() => {
         // Only trigger cleanup for "after-n-days" strategy (not "on-close" which should only run on restart)
         if (settings.clearCompletedStrategy === "after-n-days") {
           adapter.triggerAutoCleanup();
         }
         onBack();
-      }}
-      title={$_("settings.backToStash")}
-      use:tooltip
-    >
-      ←
-    </button>
-    <h1 class="text-xl font-bold tracking-tight">{$_("settings.title")}</h1>
-  </div>
+      })}
+  />
 
+  {#if saveError}
+    <p role="alert" class="px-4 py-2 text-sm text-destructive bg-destructive/10">
+      {saveError}
+    </p>
+  {/if}
   <div class="flex-1 overflow-y-auto p-4 scrollbar-hide">
     <div class="space-y-6 max-w-2xl mx-auto">
       <!-- Navigation to Contexts -->
@@ -662,7 +695,7 @@
 
         <button
           class="w-full flex items-center justify-between p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition-colors group"
-          onclick={onOpenContexts}
+          onclick={() => leave(onOpenContexts)}
         >
           <div class="flex flex-col items-start gap-1">
             <span class="text-sm font-medium"
@@ -769,6 +802,13 @@
                         {/if}
                       </span>
                     </div>
+                  {:else if syncDisplay.current === "success" && syncStatusDetail}
+                    <!-- It went through, and something in the cloud is still not here. -->
+                    <div class="pl-3 text-amber-600 dark:text-amber-500">
+                      {$_(syncStatusDetail.key, {
+                        values: syncStatusDetail.values,
+                      })}
+                    </div>
                   {/if}
 
                   <!-- Storage usage. Only meaningful with a subscription: without one
@@ -846,9 +886,7 @@
                 <SettingsButton
                   variant="outline"
                   iconOnly
-                  title={$_("settings.cloudSync.auth.syncNow", {
-                    default: "Sync now",
-                  })}
+                  title={$_("settings.cloudSync.auth.syncNow")}
                   onclick={() => onTriggerSync?.()}
                   disabled={syncStatus === "syncing"}
                 >
@@ -928,7 +966,10 @@
                     {#if settings.cloudConfig.subscriptionStatus === "active"}
                       — {$_("settings.cloudSync.subscription.active")}
                     {:else if settings.cloudConfig.subscriptionStatus}
-                      — {settings.cloudConfig.subscriptionStatus}
+                      — {$_(
+                        `settings.cloudSync.subscription.${settings.cloudConfig.subscriptionStatus}`,
+                        { default: settings.cloudConfig.subscriptionStatus },
+                      )}
                     {/if}
                   {:else if settings.cloudConfig.subscriptionTier === "enterprise"}
                     <span class="text-purple-500 font-medium">Enterprise</span>
@@ -961,7 +1002,7 @@
                rendered for nobody at all. -->
           {#if settings.cloudConfig.enabled && settings.cloudConfig.userId}
             <div class="p-3 rounded-lg border border-border bg-card">
-              <EncryptionPanel />
+              <EncryptionPanel bind:unconfirmedCode />
             </div>
           {/if}
         {/if}
@@ -976,6 +1017,22 @@
         </h2>
 
         <!-- Device passphrase, only where there is no OS credential store -->
+        {#if deviceKeyStatus === "locked"}
+          <div
+            class="flex items-start justify-between gap-3 p-3 rounded-lg border border-border bg-card"
+          >
+            <div class="text-xs text-muted-foreground">
+              {$_("deviceKey.lockedNotice")}
+            </div>
+            <button
+              type="button"
+              class="shrink-0 text-xs text-primary hover:underline"
+              onclick={() => onEnterPassphrase?.()}
+            >
+              {$_("deviceKey.unlockAction")}
+            </button>
+          </div>
+        {/if}
         {#if deviceKeyStatus !== "notNeeded" && deviceKeyRemembered}
           <div
             class="flex items-start justify-between gap-3 p-3 rounded-lg border border-border bg-card"
@@ -1225,10 +1282,9 @@
                 {#if strategy === "on-close"}
                   {$_("settings.clearCompleted.onClose")}
                 {:else if strategy === "after-n-days"}
-                  {$_("settings.clearCompleted.afterNDays").replace(
-                    "{days}",
-                    (settings.clearCompletedDays ?? 7).toString(),
-                  )}
+                  {$_("settings.clearCompleted.afterNDays", {
+                    values: { days: settings.clearCompletedDays ?? 7 },
+                  })}
                 {:else}
                   {$_("settings.clearCompleted.never")}
                 {/if}
@@ -1255,15 +1311,18 @@
               <input
                 type="number"
                 min="1"
-                max="365"
+                max={CLEAR_COMPLETED_DAYS_MAX}
                 class="w-20 rounded-md border border-border bg-background px-3 py-1.5 text-sm outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-colors"
                 value={settings.clearCompletedDays ?? 7}
                 oninput={(e) => {
-                  const val = parseInt(e.currentTarget.value);
-                  if (!isNaN(val)) {
-                    settings.clearCompletedDays = val;
-                    saveSoon();
-                  }
+                  // An empty field leaves the stored value alone; blur restores it.
+                  const val = parseInt(e.currentTarget.value, 10);
+                  if (isNaN(val) || val < 1) return;
+                  settings.clearCompletedDays = Math.min(val, CLEAR_COMPLETED_DAYS_MAX);
+                  saveSoon();
+                }}
+                onblur={(e) => {
+                  e.currentTarget.value = String(settings.clearCompletedDays ?? 7);
                 }}
               />
               <span class="text-xs text-muted-foreground"
@@ -1678,6 +1737,18 @@
                       <Eye size={16} />
                     {/if}
                   </button>
+                  {#if settings.aiConfig?.hasApiKey || settings.aiConfig?.apiKey}
+                    <button
+                      type="button"
+                      class="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-muted transition-colors"
+                      onclick={removeApiKey}
+                      aria-label={$_("settings.aiEnhancement.apiKey.remove")}
+                      title={$_("settings.aiEnhancement.apiKey.remove")}
+                      use:tooltip
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  {/if}
                 </div>
               </div>
 
@@ -1688,7 +1759,9 @@
                     {$_("settings.aiEnhancement.model.label")}
                   </div>
                   <div class="text-xs text-muted-foreground">
-                    {$_("settings.aiEnhancement.model.description")}
+                    {settings.aiConfig?.presetId === "azure"
+                      ? $_("settings.aiEnhancement.model.azure")
+                      : $_("settings.aiEnhancement.model.description")}
                   </div>
                 </div>
                 <input
@@ -1895,6 +1968,15 @@
     <span>{$_("settings.cloudSync.auth.logoutConfirm.keepFolders")}</span>
   </label>
 </ConfirmationDialog>
+
+<ConfirmationDialog
+  bind:open={leaveDialogOpen}
+  title={$_("encryption.leaveTitle")}
+  description={$_("encryption.leaveDescription")}
+  confirmText={$_("encryption.leaveConfirm")}
+  variant="destructive"
+  onConfirm={() => leaveTo?.()}
+/>
 
 <CloudAuthModal
   bind:open={showAuthModal}

@@ -15,9 +15,10 @@
 
 <script lang="ts">
   import type {
+    Attachment,
+    StashChange,
     StashItem,
     FilePreviewData,
-    Attachment,
     AIConfig,
     Context,
   } from "$lib/types";
@@ -26,7 +27,6 @@
   import {
     formatBytes,
     calculateTotalAttachmentSize,
-    checkAttachmentSizeLimits,
   } from "$lib/utils/format";
   import { fade, fly } from "svelte/transition";
   import { tick } from "svelte";
@@ -58,26 +58,26 @@
   import { getFileRefResolver } from "$lib/stores/context-folders.svelte";
   import FilePreviewTooltip from "./FilePreviewTooltip.svelte";
   import FilePreviewModal from "./FilePreviewModal.svelte";
+  import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
   import { getRelativeTime } from "$lib/utils/date";
   import {
     safeParse,
-    isHexColor,
-    extractTagsAndColors,
     type RefDisplay,
   } from "$lib/utils/markdown";
   import {
-    formatCopyRefs,
-    planCopyRefs,
     refLabel,
     type ResolvedRef,
   } from "$lib/utils/stash-refs";
+  import { extractTagsAndColors } from "$lib/utils/tags";
+  import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
   import StashRefPreview from "./StashRefPreview.svelte";
   import FileRefPreview from "./FileRefPreview.svelte";
   import ActionButton from "./ActionButton.svelte";
   import TagBadge from "./TagBadge.svelte";
   import ColorBadge from "./ColorBadge.svelte";
   import { isStashHovered } from "$lib/stores/drag-state.svelte";
+  import { editDrafts, type EditDraft } from "$lib/stores/edit-drafts.svelte";
   import {
     aiService,
     type AIEnhanceContext,
@@ -87,11 +87,12 @@
   import { externalLinks } from "$lib/actions/externalLinks";
 
   import { log } from "$lib/utils/log";
+  import { showError } from "$lib/utils/show-error";
+  import { errorText } from "$lib/errors";
   let {
     item,
     mode,
     showReorderHandle = true,
-    stripTagsOnCopy = true,
     isFirst = false,
     isLast = false,
     onMoveRequest,
@@ -99,7 +100,8 @@
     onMoveToBottom,
     onToggleComplete,
     onDelete,
-    onUpdateContent,
+    onUpdate,
+    onFilesAdded,
     availableTags = [],
     aiConfig,
     currentContext,
@@ -109,11 +111,10 @@
     onReferenceClick,
     refCandidates = [],
     searchTerms = [],
-  } = $props<{
+  }: {
     item: StashItem;
     mode: "Drag" | "Copy";
     showReorderHandle?: boolean;
-    stripTagsOnCopy?: boolean;
     isFirst?: boolean;
     isLast?: boolean;
     onMoveRequest: () => void;
@@ -121,11 +122,10 @@
     onMoveToBottom: () => void;
     onToggleComplete: () => void;
     onDelete: (skipConfirm?: boolean) => void;
-    onUpdateContent: (
-      content: string,
-      attachments: Attachment[],
-      enhancedContent?: string,
-    ) => void;
+    /** Save a change to the stash. Rejects if that failed. */
+    onUpdate: (change: StashChange) => Promise<void>;
+    /** Files were added, which are stored already. */
+    onFilesAdded: () => void;
     availableTags?: string[];
     aiConfig?: AIConfig;
     /** Current context object for AI enhancement */
@@ -142,13 +142,13 @@
     refCandidates?: StashItem[];
     /** Words a search matched in this stash: shown marked, and the card unclamped */
     searchTerms?: string[];
-  }>();
+  } = $props();
 
   const adapter = new DesktopStorageAdapter();
   let copied = $state(false);
-  let isEditing = $state(false);
-  let editContent = $state("");
-  let editFiles = $state<Attachment[]>([]);
+  let isEditing = $derived(editDrafts.get(item.id) !== undefined);
+  // Only an edit that was just started takes the focus, not one that is back on screen.
+  let focusEditor = $state(false);
   let cardRef = $state<HTMLElement>();
   let stashHeight = $state<number | undefined>(undefined);
   let clickTimeout: ReturnType<typeof setTimeout> | undefined = undefined; // State for click debounce
@@ -358,76 +358,80 @@
   let stashColors = $derived(() => stashData.colors);
 
   $effect(() => {
-    if (isEditing) {
-      editContent = item.content;
-      editFiles = [...item.attachments];
-    } else {
-      stashHeight = undefined;
-    }
+    if (!isEditing) stashHeight = undefined;
   });
 
-  async function handleCopy(invert = false) {
-    // Use the currently displayed content (original or enhanced based on toggle)
-    let content = displayContent;
-
-    // Strip tags if setting is enabled (and not inverted) or disabled (and inverted)
-    const shouldStrip = stripTagsOnCopy ? !invert : invert;
-    const stripTags = (text: string) =>
-      text
-        .replace(/TAGS:[\s\S]*$/, "")
-        .replace(/#[\w-]+/g, "")
-        .trim();
-
-    if (shouldStrip) {
-      content = stripTags(content);
-    }
-
-    // Referenced stashes travel with the copy, one level deep and size-capped. One
-    // too long to inline is written to a file beside this stash's attachments, so
-    // the AI tool can read it when it needs to without it flooding the clipboard.
-    const { body, refs } = resolveRef
-      ? planCopyRefs(content, resolveRef, shouldStrip ? stripTags : undefined)
-      : { body: content, refs: [] };
-    const refFiles = new Map<string, string>();
-    for (const ref of refs) {
-      if (!ref.full) continue;
-      try {
-        refFiles.set(
-          ref.id,
-          await adapter.writeReferenceFile(item.contextId, item.id, ref.id, ref.full),
-        );
-      } catch (err) {
-        log.error("Failed to write referenced stash to a file", err);
-      }
-    }
-
-    let text = body;
-    const refSection = formatCopyRefs(refs, refFiles);
-    if (refSection) text += `\n\n---\n${refSection}`;
-    const localFiles = [
-      ...item.attachments.map((a) => a.filePath),
-      ...refFiles.values(),
-    ];
-    if (localFiles.length > 0) {
-      text += `\n\n---\n# SYSTEM CONTEXT - LOCAL FILES\n${localFiles.join("\n")}`;
-    }
-    await adapter.copyToClipboard(text);
-    copied = true;
-    setTimeout(() => (copied = false), 2000);
+  /** Write to the open edit. The editor clears its lists after the edit has ended, too. */
+  function changeDraft(change: Partial<EditDraft>) {
+    const draft = editDrafts.get(item.id);
+    if (draft) Object.assign(draft, change);
   }
 
-  function saveEdit(content: string, attachments: Attachment[]) {
-    if (
-      content.trim() !== item.content ||
-      JSON.stringify(attachments) !== JSON.stringify(item.attachments)
-    ) {
-      onUpdateContent(content, attachments);
+  /** Copy what the card shows. `invert` flips the setting about keeping tags. */
+  async function handleCopy(invert = false) {
+    try {
+      await adapter.copyStash(item.id, showEnhanced, invert);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch (err) {
+      await showError($_("stashCard.copyFailed"), err);
     }
-    isEditing = false;
+  }
+
+  /** The attachments whose file is on this device. */
+  let localPaths = $derived(
+    item.attachments
+      .map((a) => attachmentSync.pathFor(a.id, a.filePath))
+      .filter((path) => path !== ""),
+  );
+
+  /** Drag every attachment whose file is on this device. */
+  async function dragAttachments(e: DragEvent) {
+    e.preventDefault();
+    if (localPaths.length > 0) await adapter.startDrag("", localPaths);
+  }
+
+  /** The text another device or an assistant saved while this stash was being edited. */
+  let conflictText = $state("");
+  let conflictOpen = $state(false);
+  let answerConflict: ((overwrite: boolean) => void) | undefined;
+
+  function askAboutConflict(): Promise<boolean> {
+    conflictText = item.content;
+    conflictOpen = true;
+    return new Promise((resolve) => (answerConflict = resolve));
+  }
+
+  /**
+   * Whether the edit is over. If it could not be saved this fails, and the editor then
+   * stays open with what is in it, as it does when the user wants to go on editing.
+   */
+  async function saveEdit(
+    content: string,
+    removedAttachments: string[],
+    addedAttachments: Attachment[],
+  ): Promise<boolean> {
+    const original = editDrafts.get(item.id)?.original ?? item.content;
+    const change: StashChange = { removedAttachments, addedAttachments };
+    // Only a text that was changed here. One that was changed elsewhere meanwhile would
+    // otherwise be put back to how it was when the edit began.
+    if (content.trim() !== original.trim() && content.trim() !== item.content.trim()) {
+      if (item.content !== original && !(await askAboutConflict())) return false;
+      change.content = content;
+    }
+    if (
+      change.content !== undefined ||
+      removedAttachments.length > 0 ||
+      addedAttachments.length > 0
+    ) {
+      await onUpdate(change);
+    }
+    editDrafts.end(item.id);
+    return true;
   }
 
   function cancelEdit() {
-    isEditing = false;
+    editDrafts.end(item.id);
   }
 
   /**
@@ -454,12 +458,11 @@
         enhanceContext,
       );
       // Store enhanced version separately, keep original intact
-      onUpdateEnhancedContent(enhanced);
+      await onUpdate({ enhancedContent: enhanced });
       showEnhanced = true;
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
       await message(
-        $_("stashCard.enhanceError", { values: { error: errorMsg } }),
+        $_("stashCard.enhanceError", { values: { error: errorText(err) } }),
         { title: $_("stashCard.enhanceWithAI"), kind: "error" },
       );
     } finally {
@@ -475,22 +478,15 @@
   }
 
   /**
-   * Update the enhanced content.
-   */
-  function onUpdateEnhancedContent(enhanced: string) {
-    // Create updated item with new enhancedContent
-    const updatedItem = { ...item, enhancedContent: enhanced };
-    // Use the existing update mechanism - parent will handle persistence
-    onUpdateContent(item.content, item.attachments, enhanced);
-  }
-
-  /**
    * Remove the enhanced version, keeping only the original.
    */
-  function removeEnhancedVersion() {
+  async function removeEnhancedVersion() {
     showEnhanced = false;
-    // Pass empty string to clear the enhanced content
-    onUpdateContent(item.content, item.attachments, "");
+    try {
+      await onUpdate({ enhancedContent: "" });
+    } catch (err) {
+      showError($_("stashCard.saveFailed"), err);
+    }
   }
 
   /**
@@ -501,67 +497,14 @@
       // The backend opens the dialog, so it knows these files were picked - see handover.rs.
       const paths = await adapter.pickFiles($_("editor.selectFilesTitle"), true);
       if (paths.length > 0) {
-        let newAttachments = [...item.attachments];
-
-        const currentTotal = calculateTotalAttachmentSize(item.attachments);
-        let plannedAddition = 0;
-
         for (const path of paths) {
           try {
-            // Check size limits
-            const size = (await adapter.fileSize(path)) ?? 0;
-            const results = checkAttachmentSizeLimits(
-              size,
-              currentTotal + plannedAddition,
-            );
-
-            if (results.exceedsSingleLimit) {
-              await message(
-                $_("stashCard.fileTooLarge", {
-                  values: {
-                    limit: formatBytes(
-                      results.singleLimitBytes,
-                      $locale || "en",
-                    ),
-                  },
-                }),
-                { title: $_("stashCard.limitExceeded"), kind: "error" },
-              );
-              continue;
-            }
-
-            if (results.exceedsStashLimit) {
-              await message(
-                $_("stashCard.stashSizeExceeded", {
-                  values: {
-                    limit: formatBytes(
-                      results.stashLimitBytes,
-                      $locale || "en",
-                    ),
-                  },
-                }),
-                { title: $_("stashCard.limitExceeded"), kind: "error" },
-              );
-              continue;
-            }
-
-            // If check passes, track the size
-            plannedAddition += size;
-
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              item.contextId,
-              item.id,
-            );
-            // Ensure IDs are consistent
-            attachment.stashId = item.id;
-            newAttachments.push(attachment);
+            await adapter.attachFile(item.id, path);
           } catch (err) {
-            log.error("Failed to save asset from path", err);
+            await showError($_("stashCard.saveFailed"), err);
           }
         }
-        // Update the stash with the new files
-        onUpdateContent(item.content, newAttachments);
+        onFilesAdded();
       }
     } catch (err) {
       log.error("Failed to open file picker", err);
@@ -600,11 +543,12 @@
   }
 
   function startEditing() {
-    if (item.completed) return;
+    if (item.completed || isEditing) return;
     if (cardRef) {
       stashHeight = Math.max(200, cardRef.offsetHeight);
     }
-    isEditing = true;
+    focusEditor = true;
+    editDrafts.start(item);
   }
 
 
@@ -626,7 +570,10 @@
     : ''} {dragOver ? 'border-primary border-2' : ''}"
   transition:fly={{ y: 20, duration: 300 }}
   onclick={handleCardClick}
-  onkeydown={(e) => e.key === "Enter" && handleCopy(e.shiftKey)}
+  onkeydown={(e) => {
+    // Only with the card itself in focus: a link or a tag in it has an Enter of its own.
+    if (e.key === "Enter" && e.target === e.currentTarget) handleCopy(e.shiftKey);
+  }}
   role="button"
   tabindex="0"
   draggable="false"
@@ -687,13 +634,27 @@
           <Editor
             currentContextId={item.contextId}
             existingStashId={item.id}
-            content={editContent}
-            files={editFiles}
+            bind:content={
+              () => editDrafts.get(item.id)?.content ?? "",
+              (content) => changeDraft({ content })
+            }
+            bind:files={
+              () => editDrafts.get(item.id)?.files ?? [],
+              (files) => changeDraft({ files })
+            }
+            bind:addedAssets={
+              () => editDrafts.get(item.id)?.added ?? [],
+              (added) => changeDraft({ added })
+            }
+            bind:removedAssets={
+              () => editDrafts.get(item.id)?.removed ?? [],
+              (removed) => changeDraft({ removed })
+            }
             initialFiles={item.attachments}
             onSave={saveEdit}
             onCancel={cancelEdit}
             saveLabel={$_("common.save")}
-            autoFocus={true}
+            autoFocus={focusEditor}
             {availableTags}
             {refCandidates}
             minHeight={stashHeight}
@@ -739,8 +700,8 @@
                 <ArrowLeftRight size={10} />
                 <span
                   >{showEnhanced
-                    ? $_("stashCard.viewEnhanced").split(" ")[1]
-                    : $_("stashCard.viewOriginal").split(" ")[1]}</span
+                    ? $_("stashCard.enhanced")
+                    : $_("stashCard.original")}</span
                 >
               </ActionButton>
               <ActionButton
@@ -844,13 +805,7 @@
             <button
               class="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/50 px-2 py-0.5 text-[10px] text-muted-foreground hover:bg-secondary hover:text-foreground hover:border-primary/50 transition-all cursor-grab active:cursor-grabbing"
               draggable="true"
-              ondragstart={async (e) => {
-                e.preventDefault();
-                await adapter.startDrag(
-                  "",
-                  item.attachments.map((a) => a.filePath),
-                );
-              }}
+              ondragstart={dragAttachments}
               use:tooltip
               title={`${$_("stashCard.dragAllAttachments")} (${formatBytes(totalAttachmentSize, $locale || "en")})`}
             >
@@ -949,7 +904,7 @@
 
         <div class="flex items-center gap-1">
           <div
-            class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+            class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => e.stopPropagation()}
             role="presentation"
@@ -1067,7 +1022,25 @@
 <!-- File Preview Modal -->
 <FilePreviewModal
   bind:open={previewModalOpen}
-  files={item.attachments.map((a) => a.filePath)}
+  files={localPaths}
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />
+
+<!-- The stash was changed elsewhere while it was being edited here -->
+<ConfirmationDialog
+  bind:open={conflictOpen}
+  title={$_("stashCard.conflict.title")}
+  description={$_("stashCard.conflict.description")}
+  confirmText={$_("stashCard.conflict.overwrite")}
+  cancelText={$_("stashCard.conflict.keepEditing")}
+  variant="destructive"
+  onConfirm={() => {
+    answerConflict?.(true);
+    conflictOpen = false;
+  }}
+  onCancel={() => answerConflict?.(false)}
+>
+  <pre
+    class="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-border bg-muted/50 p-2 text-xs font-mono select-text">{conflictText}</pre>
+</ConfirmationDialog>

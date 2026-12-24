@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 # A PR from develop satisfies both triggers above, so one commit gets two runs of the same
-# eight checks. That is kept on purpose: the push run is the pre-PR signal, and the
+# checks. That is kept on purpose: the push run is the pre-PR signal, and the
 # pull_request run is the only one that tests the merge result and the only one that runs at
 # all for a fork - this repo is public, and a fork's PR would otherwise arrive with none of
 # the contexts the ruleset requires.
@@ -106,15 +106,22 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: npm run test:coverage
 
-      - name: Upload coverage to Codecov
+      # On the run's own page, and nowhere else. It used to go to Codecov, which never had a
+      # report from this repository: without a token it refuses every one, and until the upload
+      # was allowed to fail, nobody could see that. Taking a token there would mean running a
+      # downloaded program next to it, for a figure this step prints by itself.
+      - name: Show the coverage
         if: matrix.os == 'ubuntu-latest'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          # `files`, plural: v5 deprecated the singular `file`, and a v7 that does not
-          # recognise the input uploads nothing while still reporting success.
-          files: ./coverage/coverage-final.json
-          flags: frontend
-          fail_ci_if_error: false
+        run: |
+          {
+            echo "### Frontend coverage"
+            echo
+            echo "| | Covered | Total | |"
+            echo "|---|--:|--:|--:|"
+            jq -r '.total | ["lines", "statements", "functions", "branches"][] as $kind
+              | "| \($kind) | \(.[$kind].covered) | \(.[$kind].total) | \(.[$kind].pct) % |"' \
+              coverage/coverage-summary.json
+          } >> "$GITHUB_STEP_SUMMARY"
 
   backend-tests:
     name: Backend Tests (Rust)
@@ -231,5 +238,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run TypeScript compiler
-        run: npx tsc --noEmit
+      # `tsc` does not read a single .svelte file, although tsconfig.json lists them, so a
+      # misspelled name in a component passed every check and failed when somebody opened it.
+      # `svelte-check` is what reads them.
+      - name: Check the types, components included
+        run: npm run check:types
+
+      # Nothing else here builds the frontend, and the release only does after the merge.
+      - name: Build the frontend
+        run: npx vite build

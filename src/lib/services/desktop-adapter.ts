@@ -13,48 +13,46 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type { LogLevel } from '../utils/log';
-import type { IStorageService, StashItem, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, StashPosition, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, AttachmentConversion, FileFilter, ContextFolder, FileIndex, DigestPreview } from '../types';
+import type { SyncStatusUpdate } from './cloud-sync';
+import type { Drafts } from '../stores/draft-keeper';
+import type { IStorageService, StashItem, NewStash, StashChange, AppContext, Settings, FilePreviewData, Context, Attachment, CloudConfig, ExportSummary, ImportPreview, CloudUsage, LocalKeyStatus, E2eeStatus, E2eeEnableResult, E2eeConversionProgress, CreatedAccessKey, FileFilter, ContextFolder, FileIndex, DigestPreview, DownloadUpdate } from '../types';
 
 import { log } from '$lib/utils/log';
-/** Called after any local write so cloud sync can be scheduled. */
-type MutationListener = () => void;
-
-let mutationListener: MutationListener | null = null;
-
-/**
- * Register a callback fired after every local mutation.
- *
- * Every component constructs its own `DesktopStorageAdapter`, so this module-level
- * hook is the one place that sees all writes. Scheduling sync from here rather than
- * from individual call sites is deliberate: `triggerSync()` previously had a single
- * caller — new-stash creation — so editing, completing, deleting, reordering, moving
- * between contexts, context CRUD, and attaching a file to an existing stash never
- * scheduled a sync at all and waited on the 15-minute fallback poll.
- */
-export function setLocalMutationListener(listener: MutationListener | null): void {
-    mutationListener = listener;
-}
-
-/** Notify the listener, never letting a sync failure break the local write. */
-function notifyMutation(): void {
-    try {
-        mutationListener?.();
-    } catch (e) {
-        log.warn('[DesktopAdapter] Mutation listener failed:', e);
-    }
-}
-
 export class DesktopStorageAdapter implements IStorageService {
-    async saveStash(stash: StashItem, options?: { invertPosition?: boolean }): Promise<void> {
-        const invertPosition = options?.invertPosition ?? false;
-        // Wrap in 'options' object to match Rust SaveOptions struct
-        await invoke('save_stash', { options: { stash, invertPosition } });
-        notifyMutation();
+    async createStash(stash: NewStash, invertPosition = false): Promise<StashItem> {
+        return await invoke<StashItem>('create_stash', { stash, invertPosition });
     }
 
-    async saveStashes(stashesList: StashItem[]): Promise<void> {
-        await invoke('save_stashes', { stashesList });
-        notifyMutation();
+    async updateStash(id: string, change: StashChange): Promise<void> {
+        await invoke('update_stash', { id, change });
+    }
+
+    async setStashCompleted(id: string, completed: boolean): Promise<void> {
+        await invoke('set_stash_completed', { id, completed });
+    }
+
+    async moveStash(id: string, contextId: string): Promise<void> {
+        await invoke('move_stash', { id, contextId });
+    }
+
+    async duplicateStash(id: string, contextId: string): Promise<StashItem> {
+        return await invoke<StashItem>('duplicate_stash', { id, contextId });
+    }
+
+    async loadDrafts(): Promise<Drafts> {
+        return await invoke<Drafts>('load_drafts');
+    }
+
+    async saveDrafts(drafts: Drafts): Promise<void> {
+        await invoke('save_drafts', { drafts });
+    }
+
+    async saveStashOrder(ids: string[]): Promise<void> {
+        await invoke('save_stash_order', { ids });
+    }
+
+    async attachFile(stashId: string, path: string): Promise<Attachment> {
+        return await invoke<Attachment>('attach_file', { stashId, path });
     }
 
     async loadStashes(): Promise<StashItem[]> {
@@ -93,7 +91,6 @@ export class DesktopStorageAdapter implements IStorageService {
         token: string,
     ): Promise<number> {
         const count = await invoke<number>('commit_import', { contextId, stashes, token });
-        notifyMutation();
         return count;
     }
 
@@ -116,13 +113,13 @@ export class DesktopStorageAdapter implements IStorageService {
      * image freeze the window. Metadata rides along in one URI-encoded header, because
      * a filename is arbitrary Unicode and header values are not.
      */
-    async saveAsset(file: File, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment> {
+    async saveAsset(file: File, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment> {
         const buffer = await file.arrayBuffer();
         const meta = encodeURIComponent(
             JSON.stringify({
                 name: file.name,
                 contextId: contextId ?? null,
-                stashId: stashId ?? null,
+                stashId,
                 syntax: syntax ?? null,
             })
         );
@@ -131,7 +128,6 @@ export class DesktopStorageAdapter implements IStorageService {
             new Uint8Array(buffer),
             { headers: { 'x-stashpad-asset': meta } }
         );
-        notifyMutation();
         return attachment;
     }
 
@@ -147,8 +143,8 @@ export class DesktopStorageAdapter implements IStorageService {
         await invoke('copy_to_clipboard', { text });
     }
 
-    async writeReferenceFile(contextId: string, stashId: string, targetId: string, content: string): Promise<string> {
-        return await invoke('write_reference_file', { contextId, stashId, targetId, content });
+    async copyStash(id: string, enhanced: boolean, invert: boolean): Promise<void> {
+        await invoke('copy_stash', { id, enhanced, invert });
     }
 
     async startDrag(text: string, files: string[]): Promise<void> {
@@ -167,16 +163,13 @@ export class DesktopStorageAdapter implements IStorageService {
      * Import an asset from an external file path into the cache directory.
      * Files are organized hierarchically: cache/<contextId>/<stashId>/<filename>
      */
-    async saveAssetFromPath(path: string, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment> {
+    async saveAssetFromPath(path: string, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment> {
         const attachment: Attachment = await invoke('save_asset_from_path', {
             path,
-            context_id: contextId ?? null,
             contextId: contextId ?? null,
-            stash_id: stashId ?? null,
-            stashId: stashId ?? null,
+            stashId,
             syntax: syntax ?? null
         });
-        notifyMutation();
         return attachment;
     }
 
@@ -192,7 +185,6 @@ export class DesktopStorageAdapter implements IStorageService {
      */
     async deleteAsset(id: string, path: string): Promise<void> {
         await invoke('delete_asset', { id, path });
-        notifyMutation();
     }
 
     /**
@@ -209,24 +201,45 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('get_settings');
     }
 
-    async saveSettings(settings: Settings): Promise<void> {
-        await invoke('save_settings', { settings });
+    async saveSettings(settings: Settings): Promise<{ hasApiKey: boolean }> {
+        return await invoke('save_settings', { settings });
+    }
+
+    async removeApiKey(): Promise<void> {
+        await invoke('remove_api_key');
+    }
+
+    async saveVideoVolume(volume: number, muted: boolean): Promise<void> {
+        await invoke('save_video_volume', { volume, muted });
+    }
+
+    async showInFolder(path: string): Promise<void> {
+        await invoke('show_in_folder', { path });
+    }
+
+    async readClipboardText(): Promise<string> {
+        return await invoke<string>('read_clipboard_text');
+    }
+
+    async getInstallationSource(): Promise<string> {
+        return await invoke<string>('get_installation_source');
     }
 
     async deleteStash(id: string): Promise<void> {
         await invoke('delete_stash', { id });
-        notifyMutation();
+    }
+
+    async completeOpenStashes(contextId: string): Promise<void> {
+        await invoke('complete_open_stashes', { contextId });
     }
 
     async deleteCompletedStashes(contextId?: string): Promise<void> {
         await invoke('delete_completed_stashes', { contextId });
-        notifyMutation();
     }
 
     /** @returns how many stashes were removed. */
     async triggerAutoCleanup(): Promise<number> {
         const removed = await invoke<number>('trigger_auto_cleanup');
-        if (removed > 0) notifyMutation();
         return removed;
     }
 
@@ -238,19 +251,20 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('get_contexts');
     }
 
-    async saveContexts(contexts: Context[]): Promise<void> {
-        await invoke('save_contexts', { contexts });
-        notifyMutation();
+    async createContext(name: string): Promise<Context> {
+        return await invoke<Context>('create_context', { name });
     }
 
-    async saveContext(context: Context): Promise<void> {
-        await invoke('save_context', { context });
-        notifyMutation();
+    async updateContext({ id, name, description, rules }: Context): Promise<void> {
+        await invoke('update_context', { id, change: { name, description, rules } });
+    }
+
+    async markContextUsed(id: string): Promise<string> {
+        return await invoke<string>('mark_context_used', { id });
     }
 
     async deleteContext(id: string): Promise<void> {
         await invoke('delete_context', { id });
-        notifyMutation();
     }
 
     async setAutostart(enabled: boolean): Promise<void> {
@@ -275,12 +289,21 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('exchange_link_code_api', { token, deviceId });
     }
 
-    async connectWebSocket(): Promise<void> {
-        return invoke('connect_websocket');
+    /** Start syncing, once the caller is listening for what it reports. */
+    async startCloudSync(legacyDeviceId?: string): Promise<void> {
+        await invoke('cloud_sync_start', { legacyDeviceId });
     }
 
-    async disconnectWebSocket(): Promise<void> {
-        return invoke('disconnect_websocket');
+    async cloudSyncStatus(): Promise<SyncStatusUpdate> {
+        return await invoke<SyncStatusUpdate>('cloud_sync_status');
+    }
+
+    async cloudSyncNow(): Promise<boolean> {
+        return await invoke<boolean>('cloud_sync_now');
+    }
+
+    async cloudSyncAuthenticated(): Promise<void> {
+        await invoke('cloud_sync_authenticated');
     }
 
     /** What this account is storing in the cloud. Fetched on demand, never cached. */
@@ -290,14 +313,6 @@ export class DesktopStorageAdapter implements IStorageService {
 
     async fetchCloudAccount(): Promise<CloudConfig> {
         return await invoke('fetch_cloud_account');
-    }
-
-    async syncStashesApi(payload: unknown): Promise<unknown> {
-        return await invoke('sync_stashes_api', { payload });
-    }
-
-    async syncContextsApi(payload: unknown): Promise<unknown> {
-        return await invoke('sync_contexts_api', { payload });
     }
 
     /**
@@ -411,80 +426,16 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('open_system_prompt_file');
     }
 
-    async uploadAttachmentToCloud(attachmentId: string): Promise<boolean> {
-        return await invoke('upload_attachment_to_cloud', { attachmentId });
-    }
-
-    async convertAttachmentsToEncrypted(): Promise<AttachmentConversion> {
-        return await invoke('convert_attachments_to_encrypted');
-    }
-
-    async getDeviceName(): Promise<string> {
-        return await invoke('get_device_name');
-    }
-
     async getDeviceId(migrateFrom?: string): Promise<string> {
         return await invoke('get_device_id', { migrateFrom });
     }
 
-    async loadStashesForSync(): Promise<StashItem[]> {
-        return await invoke('load_stashes_for_sync');
+    async attachmentDownloads(): Promise<DownloadUpdate[]> {
+        return await invoke('attachment_downloads');
     }
 
-    async getContextsForSync(): Promise<Context[]> {
-        return await invoke('get_contexts_for_sync');
-    }
-
-    async importStashes(stashes: StashItem[]): Promise<void> {
-        await invoke('import_stashes', { stashesList: stashes });
-    }
-
-    /**
-     * Apply contexts pulled from the cloud, preserving their server timestamps.
-     * Distinct from `saveContext`, which is the local-edit path and stamps "now".
-     */
-    /** Stashes with local changes the server has not acknowledged yet. */
-    async claimPendingStashes(): Promise<StashItem[]> {
-        return await invoke('claim_pending_stashes');
-    }
-
-    /** Contexts with local changes the server has not acknowledged yet. */
-    async claimPendingContexts(): Promise<Context[]> {
-        return await invoke('claim_pending_contexts');
-    }
-
-    /** Clear the pending flag for stashes the server accepted. */
-    async markStashesSynced(ids: string[]): Promise<void> {
-        await invoke('mark_stashes_synced', { ids });
-    }
-
-    /** Orderings this device changed, marked in flight. */
-    async claimPendingPositions(): Promise<StashPosition[]> {
-        return await invoke<StashPosition[]>('claim_pending_positions');
-    }
-
-    /** Clear the pending flag for orderings the server accepted. */
-    async markPositionsSynced(ids: string[]): Promise<void> {
-        await invoke('mark_positions_synced', { ids });
-    }
-
-    /** Apply orderings from other devices; resolves to how many rows moved. */
-    async importPositions(positions: StashPosition[]): Promise<number> {
-        return await invoke<number>('import_positions', { positions });
-    }
-
-    /** Clear the pending flag for contexts the server accepted. */
-    async markContextsSynced(ids: string[]): Promise<void> {
-        await invoke('mark_contexts_synced', { ids });
-    }
-
-    async importContexts(contexts: Context[]): Promise<void> {
-        await invoke('import_contexts', { contexts });
-    }
-
-    /** Fetch an attachment's bytes into the local cache; returns the file path. */
-    async downloadAttachmentFromCloud(attachmentId: string): Promise<string> {
-        return await invoke('download_attachment_from_cloud', { attachmentId });
+    async requestAttachment(id: string): Promise<string> {
+        return await invoke('request_attachment', { id });
     }
 
     /** Sign out of the cloud and erase the stored JWT from the OS keychain. */
@@ -516,6 +467,10 @@ export class DesktopStorageAdapter implements IStorageService {
         await invoke('decline_local_key');
     }
 
+    async forgetLocalPassphrase(): Promise<void> {
+        await invoke('forget_local_passphrase');
+    }
+
     async e2eeStatus(): Promise<E2eeStatus> {
         return await invoke('e2ee_status');
     }
@@ -526,6 +481,10 @@ export class DesktopStorageAdapter implements IStorageService {
 
     async e2eeEnable(): Promise<E2eeEnableResult> {
         return await invoke('e2ee_enable');
+    }
+
+    async e2eeReissueRecovery(): Promise<string> {
+        return await invoke('e2ee_reissue_recovery');
     }
 
     async e2eeApproveDevice(deviceId: string, expectedFingerprint: string): Promise<void> {

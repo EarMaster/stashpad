@@ -8,6 +8,17 @@ name: Release
 # built. v1.6.9 was tagged first: two of four builds then failed, leaving a tag asserting a
 # version that did not exist and a draft holding half its assets, and recovery needed a remote
 # tag deleted by hand. Under this shape a failed build leaves nothing behind to clean up.
+#
+# No job does two of these three things: run the code of a dependency, hold the key that signs
+# updates, write to a release.
+#
+#   build     compiles - so it runs every build script in both lockfiles - and holds nothing
+#   sign      holds the key, in the environment `release`, and compiles nothing
+#   draft     writes the release, and only moves files
+#
+# They used to be one job. The public half of the key is compiled into every installed app, so
+# a stolen key cannot be revoked there: one bad crate in one release would have been able to
+# sign updates from then on.
 on:
   push:
     branches: [main]
@@ -18,7 +29,7 @@ on:
         type: boolean
         default: true
       scratch_tag:
-        description: 'Rehearsal only: publish to this tag as a prerelease instead of vX.Y.Z'
+        description: 'Rehearsal only: publish to this tag (scratch-...) as a prerelease instead of vX.Y.Z'
         type: string
         default: ''
 
@@ -55,9 +66,9 @@ jobs:
 
       # package.json is the single source of truth, but tauri builds from tauri.conf.json and
       # Cargo.toml, and `sync-version.mjs` runs on predev/prebuild - neither of which CI ever
-      # reaches. tauri-action invokes `npm run tauri -- build`, whose npm hook would be
-      # `pretauri`; tauri.conf.json's beforeBuildCommand is `npm run vite:build`, whose hook
-      # would be `previte:build`. Neither exists.
+      # reaches. `build` runs `npx tauri build`, which has no npm hook at all;
+      # tauri.conf.json's beforeBuildCommand is `npm run vite:build`, whose hook would be
+      # `previte:build`, and that does not exist.
       #
       # So a release commit that forgot `npm run sync-version` builds the *previous* version
       # under the new version's release: every asset misnamed, latest.json announcing the old
@@ -86,6 +97,18 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -eu
+          # A push only ever starts this on main, a run by hand on any branch. Without this
+          # check one switch - dry run off - shipped whatever was on develop to every
+          # installed app, which nothing can take back.
+          if [ "$DRY_RUN" != "true" ] && [ -z "$SCRATCH_TAG" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Only main can be released, and this is $GITHUB_REF. Use a dry run or a scratch tag."
+            exit 1
+          fi
+          # Never a tag that could pass for a release, or that some later step could misread.
+          if [ -n "$SCRATCH_TAG" ] && [[ ! "$SCRATCH_TAG" =~ ^scratch-[a-z0-9][a-z0-9.-]{0,40}$ ]]; then
+            echo "::error::A scratch tag is 'scratch-' followed by lower case letters, digits, dots and dashes."
+            exit 1
+          fi
           VERSION=$(node -p "require('./package.json').version")
           TAG="${SCRATCH_TAG:-v$VERSION}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -107,24 +130,30 @@ jobs:
           fi
 
           # Idempotency. Every merge to main starts this workflow; only a merge that brought a
-          # version bump has anything to release. Both a git tag and a release count as
-          # "already done" - a leftover draft carrying this tag_name must not be joined by a
-          # second one, because two releases sharing a tag_name are indistinguishable to `gh`.
+          # version bump has anything to release. A git tag or a published release counts as
+          # "already done".
+          #
+          # A draft does not. `draft` deletes one that a failed run left behind and makes its
+          # own; refusing here would let it block the next attempt.
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "Tag $TAG already exists - nothing to release."
             exit 0
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -Fxq "$TAG"; then
+          PUBLISHED=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\" and (.draft | not)) | .id")
+          if [ -n "$PUBLISHED" ]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "::error::A release already exists for $TAG - probably a draft left by a failed run. Delete it, then re-run."
+            echo "::error::A published release already exists for $TAG without its tag. Check the release by hand before re-running."
             exit 1
           fi
           echo "should_release=true" >> "$GITHUB_OUTPUT"
 
       # Was advisory in the old workflow and is now a gate, running before anything is created.
       - name: CHANGELOG.md has a section for this version
-        run: node scripts/check-changelog.mjs "${{ steps.decide.outputs.tag }}"
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: node scripts/check-changelog.mjs "$TAG"
 
       # Composed once, here, and carried to every consumer as an artifact.
       #
@@ -135,7 +164,7 @@ jobs:
       # independent invocations happening to agree.
       - name: Compose release notes
         env:
-          MAC_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          VERSION: ${{ steps.decide.outputs.version }}
         run: |
           set -eu
           # $2 explicitly. release-notes.sh otherwise derives the previous tag from
@@ -145,7 +174,7 @@ jobs:
           # `git describe HEAD` is the previous release by definition here, because main only
           # ever moves at one.
           PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          bash scripts/release-notes.sh "v${{ steps.decide.outputs.version }}" "$PREV_TAG" > release-notes.md
+          bash scripts/release-notes.sh "v$VERSION" "$PREV_TAG" > release-notes.md
           echo "--- release notes ---"
           cat release-notes.md
 
@@ -165,66 +194,14 @@ jobs:
     name: Tests
     needs: prepare
     uses: ./.github/workflows/test.yml
-    secrets: inherit
-
-  draft:
-    name: Create draft release
-    needs: [prepare, test]
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      release_id: ${{ steps.create.outputs.release_id }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-
-      - name: Create the draft release
-        id: create
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # No git tag is created here and none exists: GitHub cuts the tag from
-          # target_commitish only when the draft is published. That is the whole shape of this
-          # workflow - a build that fails leaves no tag claiming a version was released, and
-          # nothing that needs a `git push --delete` to undo.
-          #
-          # target_commitish is pinned to this run's SHA rather than left to default to the
-          # branch: main may have moved by the time the builds finish, and the tag has to name
-          # the commit that was actually built.
-          #
-          # Created through the API rather than `gh release create` because only the API returns
-          # the numeric id. A draft is not addressable by its tag - GitHub renders it at
-          # /releases/tag/untagged-<hash>, and `gh` resolves it only by listing releases, which
-          # picks the wrong one when a draft and a published release share a tag_name. Every
-          # later step addresses this release by id.
-          RELEASE_ID=$(jq -n \
-            --arg tag "${{ needs.prepare.outputs.tag }}" \
-            --arg name "Stashpad v${{ needs.prepare.outputs.version }}" \
-            --arg body "$(cat release-notes.md)" \
-            --arg sha "$GITHUB_SHA" \
-            --argjson pre ${{ needs.prepare.outputs.prerelease }} \
-            '{tag_name:$tag, name:$name, body:$body, target_commitish:$sha, draft:true, prerelease:$pre}' \
-            | gh api "repos/$GITHUB_REPOSITORY/releases" --method POST --input - --jq '.id')
-          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
-          echo "Draft $RELEASE_ID for ${{ needs.prepare.outputs.tag }} at $GITHUB_SHA (no tag created)."
 
   build:
-    needs: [prepare, test, draft]
-    # `always()` is required, not decorative: on a dry run `draft` is skipped, and a job whose
-    # dependency is skipped is itself skipped unless its `if` uses a status function. The rest
-    # of the condition then re-imposes what `needs` would otherwise have given for free.
-    if: >-
-      always()
-      && needs.prepare.result == 'success'
-      && needs.test.result == 'success'
-      && needs.prepare.outputs.should_build == 'true'
-      && (needs.draft.result == 'success' || needs.draft.result == 'skipped')
+    needs: [prepare, test]
+    if: needs.prepare.outputs.should_build == 'true'
+    # Nothing worth stealing in here, see the top of the file: no secret, a token that can
+    # only read, and no copy of it left in .git/config.
     permissions:
-      contents: write
+      contents: read
     strategy:
       # Knowing it is one platform and not all six is worth the CI minutes.
       fail-fast: false
@@ -234,9 +211,10 @@ jobs:
       # needs `--target`, because both its architectures build on the same runner.
       #
       # Adding them makes six release blockers out of four: `publish` runs only when every leg
-      # succeeds and `cleanup` deletes the draft otherwise, so two more legs are two more ways
-      # for a release to fail wholesale. That is the intended trade - a release that ships half
-      # the platforms it announces is worse than one that does not ship.
+      # succeeds, so two more legs are two more ways for a release to stop short. A leg that
+      # failed for reasons outside the code is re-run on its own: the others keep their bundles
+      # as artifacts of the run. That is the intended trade - a release that ships half the
+      # platforms it announces is worse than one that does not ship.
       #
       # `cache_key` names each leg's Rust cache. rust-cache keys on the job name, the runner's
       # os and arch, the rustc version and the lockfile - and on none of the matrix values, so
@@ -272,7 +250,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       # Backgrounded, and no longer ordered against setup-node. It used to delete
       # $AGENT_TOOLSDIRECTORY, which is where setup-node installs Node - so it had to run
@@ -306,7 +284,7 @@ jobs:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       # This workflow had no Rust cache at all, so every release compiled all 799 crates from
-      # scratch on six platforms - 408 of the Linux leg's 568 seconds inside tauri-action, and
+      # scratch on six platforms - 408 of the Linux leg's 568 seconds in the build step, and
       # roughly 600 of windows-latest's 694. test.yml has cached since it was written; the
       # build matrix simply never got one.
       - name: Cache Rust dependencies
@@ -400,151 +378,23 @@ jobs:
       - name: install frontend dependencies
         run: npm ci --prefer-offline --no-audit --fund=false
 
-      # Signing is enabled by exporting secrets into $GITHUB_ENV only when they are actually
-      # configured. Setting them directly on the build step would not work: a secret that does
-      # not exist expands to an empty string, leaving the variable *set but empty*, and the
-      # bundler then tries to sign with an empty key or identity and fails the build. Exporting
-      # conditionally leaves it truly unset, so builds keep succeeding unsigned until the
-      # secrets are added.
+      # `--no-sign` still makes every bundle, the .app.tar.gz for the updater included. It only
+      # leaves out the signatures; without it, the bundler refuses to go on without the key.
       #
-      # An unsigned build therefore goes green with only a ::warning::. The `publish` job below
-      # is what turns that into a stop, by refusing to publish a release whose bundles have no
-      # .sig beside them.
-      - name: Configure signing
-        shell: bash
-        env:
-          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          MAC_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          MAC_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          MAC_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          MAC_APPLE_ID: ${{ secrets.APPLE_ID }}
-          MAC_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          MAC_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -eu
-
-          # Append to $GITHUB_ENV using heredoc syntax. A plain `echo "NAME=$value"` silently
-          # corrupts any value containing a newline, which private keys and base64 certificate
-          # blobs often do.
-          put_env() {
-            delim="EOF_$(date +%s%N)_$$"
-            {
-              printf '%s<<%s\n' "$1" "$delim"
-              printf '%s\n' "$2"
-              printf '%s\n' "$delim"
-            } >> "$GITHUB_ENV"
-          }
-
-          # Tauri's own update signature. Unrelated to Apple code signing: this is what lets an
-          # already-installed app verify an update really came from us. The public half lives in
-          # tauri.conf.json under plugins.updater.pubkey.
-          # Generate a keypair with: npm run tauri signer generate
-          if [ -n "$UPDATER_KEY" ]; then
-            put_env TAURI_SIGNING_PRIVATE_KEY "$UPDATER_KEY"
-            put_env TAURI_SIGNING_PRIVATE_KEY_PASSWORD "$UPDATER_KEY_PASSWORD"
-            echo "Updater signing enabled."
-          else
-            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set - the updater manifest will be unsigned and installed apps cannot auto-update."
-          fi
-
-          # Apple code signing + notarization. Requires a paid Apple Developer Program
-          # membership for a "Developer ID Application" certificate. Without it macOS reports
-          # "App is damaged and cannot be opened" on download, because a quarantined app with
-          # no valid signature is refused outright on Apple Silicon.
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            if [ -n "$MAC_SIGNING_IDENTITY" ]; then
-              put_env APPLE_CERTIFICATE "$MAC_CERTIFICATE"
-              put_env APPLE_CERTIFICATE_PASSWORD "$MAC_CERTIFICATE_PASSWORD"
-              put_env APPLE_SIGNING_IDENTITY "$MAC_SIGNING_IDENTITY"
-              put_env APPLE_ID "$MAC_APPLE_ID"
-              put_env APPLE_PASSWORD "$MAC_APPLE_PASSWORD"
-              put_env APPLE_TEAM_ID "$MAC_TEAM_ID"
-              echo "macOS code signing enabled."
-            else
-              echo "::warning::Apple signing secrets are not configured - the macOS build will be unsigned and users will see 'App is damaged and cannot be opened'."
-            fi
-          fi
-
-      # Downloaded rather than recomposed. This text reaches latest.json's `notes` field, which
-      # is what the in-app updater renders, and composing it once per leg is five more
-      # chances for the release body and the update notes to come apart - which is how they
-      # came apart before.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-
-      - name: Load release notes into the environment
-        shell: bash
-        run: |
-          set -eu
-          delim="EOF_$(date +%s%N)_$$"
-          {
-            printf '%s<<%s\n' RELEASE_BODY "$delim"
-            cat release-notes.md
-            printf '%s\n' "$delim"
-          } >> "$GITHUB_ENV"
-
+      # `npx tauri`, not `npm run tauri --`: PowerShell, the shell of the Windows legs, keeps
+      # the `--` for itself.
+      #
       # Allowed to fail once - see "Build, second attempt" below.
-      - id: build
+      - name: Build
+        id: build
         continue-on-error: true
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          # releaseId, never tagName alone. With an id set, the action uploads straight to that
-          # release and never calls getOrCreateRelease - which its own README warns
-          # parallel legs must not do. For a *draft* it is worse than a warning: a draft cannot
-          # be fetched by tag, so getOrCreateRelease falls back to paginating every release, and
-          # two legs that both missed would each create their own draft under the same tag_name.
-          #
-          # Empty string on a dry run: with neither releaseId nor tagName the action builds,
-          # prints the artifact paths and uploads nothing.
-          releaseId: ${{ needs.draft.outputs.release_id }}
+        run: npx tauri build --no-sign ${{ matrix.args }}
 
-          # `tagName` is deliberately not passed. Under v0 it was required alongside
-          # releaseId - not for the release, for latest.json, whose urls were a draft's
-          # /releases/download/untagged-<hash>/<asset> until the action rewrote that segment to
-          # the tag. v1 writes api.github.com asset urls instead, which name no tag at all, so
-          # the input has nothing left to do here. The `publish` job puts the tag back into the
-          # urls itself.
-          #
-          # Dropping it also retires a footgun rather than leaving it primed: `tagName` set
-          # while `releaseId` is empty is the one combination that sends the action into
-          # getOrCreateRelease, so a dry run - which has no releaseId by design - would have
-          # created a real release six times over, racing, if that expression ever evaluated
-          # wrong. With the input gone, a run with no releaseId uploads nothing, full stop.
-
-          # latest.json's `notes`. The release page's body was written by the `draft` job and is
-          # not touched from here, so dropping this leaves the page reading correctly while the
-          # update popover is blank - the v1.6.2-v1.6.8 failure relocated to the one place
-          # nobody looks.
-          releaseBody: ${{ env.RELEASE_BODY }}
-
-          # latest.json plus a .sig per updater bundle. Installed apps will not accept an update
-          # without both. Renamed from `includeUpdaterJson` in v1 - the old spelling is simply
-          # ignored, so a leg would go green having uploaded no manifest at all, and the first
-          # thing to notice would be `publish` refusing to publish.
-          uploadUpdaterJson: true
-
-          # Inert while releaseId is set - both are only read inside getOrCreateRelease - and
-          # kept as documentation of what the release is. Editing them changes nothing; the draft
-          # state is set by the `draft` job.
-          releaseDraft: true
-          prerelease: ${{ needs.prepare.outputs.prerelease }}
-
-          args: ${{ matrix.args }}
-
-      # One retry, for the network rather than the code. A leg that fails here costs the whole
-      # release - `cleanup` deletes the draft - and the failures seen so far were GitHub
+      # One retry, for the network rather than the code. The failures seen so far were GitHub
       # answering 504 to a download in the middle of bundling, after a clean compile. The
       # second attempt reuses the compiled target directory, so it only re-bundles: about a
-      # minute, against twenty for a re-run of the release. A real build error fails both
-      # attempts the same way and the leg still goes red.
-      #
-      # Safe after a partial first attempt: tauri-action deletes an asset of the same name
-      # before uploading it again, and latest.json is rewritten whole. The inputs must stay
-      # identical to the step above.
+      # minute, against twenty for a re-run of the leg. A real build error fails both attempts
+      # the same way and the leg still goes red.
       - name: Wait before the second attempt
         if: steps.build.outcome == 'failure'
         shell: bash
@@ -554,39 +404,226 @@ jobs:
 
       - name: Build, second attempt
         if: steps.build.outcome == 'failure'
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          releaseId: ${{ needs.draft.outputs.release_id }}
-          releaseBody: ${{ env.RELEASE_BODY }}
-          uploadUpdaterJson: true
-          releaseDraft: true
-          prerelease: ${{ needs.prepare.outputs.prerelease }}
-          args: ${{ matrix.args }}
+        run: npx tauri build --no-sign ${{ matrix.args }}
 
-      # The signing keys went into $GITHUB_ENV above, conditionally, because an exported
-      # empty value makes the bundler try to sign with nothing and fail - so they cannot
-      # simply be scoped to the tauri-action step with `env:`. That leaves them visible to
-      # every later step, and post-steps such as rust-cache's run with the job's environment
-      # at the very end. Blank them as soon as the build is done, whatever its outcome, so
-      # nothing after this point can read the updater key or the Apple credentials.
-      - name: Forget the signing secrets
-        if: always()
+      # By their full names, the version included: the target directory comes out of a cache,
+      # and a bundle of an earlier version must not slip in from there. `cp` fails on a name
+      # that matches nothing.
+      - name: Collect the bundles
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          LEG: ${{ matrix.cache_key }}
         run: |
-          for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
-                      APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-                      APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            echo "$name=" >> "$GITHUB_ENV"
+          set -eu
+          mkdir bundles
+          case "$LEG" in
+            darwin-*)
+              ARCH=${LEG#darwin-}
+              FROM="src-tauri/target/$ARCH-apple-darwin/release/bundle"
+              cp "$FROM/dmg/stashpad_${VERSION}_"*.dmg bundles/
+              # The only one the bundler does not name after version and architecture.
+              [ "$ARCH" = aarch64 ] || ARCH=x64
+              cp "$FROM/macos/stashpad.app.tar.gz" "bundles/stashpad_${VERSION}_$ARCH.app.tar.gz" ;;
+            linux-*)
+              FROM=src-tauri/target/release/bundle
+              cp "$FROM/deb/stashpad_${VERSION}_"*.deb "$FROM/rpm/stashpad-${VERSION}-"*.rpm \
+                 "$FROM/appimage/stashpad_${VERSION}_"*.AppImage bundles/ ;;
+            windows-*)
+              FROM=src-tauri/target/release/bundle
+              cp "$FROM/msi/stashpad_${VERSION}_"*.msi "$FROM/nsis/stashpad_${VERSION}_"*-setup.exe bundles/ ;;
+          esac
+          ls -l bundles
+
+      # `overwrite`: a leg that is run again replaces what it left the first time.
+      - name: Hand the bundles to the sign job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundles-${{ matrix.cache_key }}
+          path: bundles
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+  # The only job that sees the key which installed apps trust. It lives in the environment
+  # `release`, which GitHub hands out to runs on `main` only, and only once the maintainer has
+  # approved the run. As a plain repository secret, any branch could have brought a workflow of
+  # its own that prints it.
+  #
+  # `needs.build` is a success only when all six legs are, so there is nothing to approve for a
+  # release that cannot be finished.
+  #
+  # Apple's signature is not here, because there is no certificate yet. It has to be made on
+  # macOS and before the .dmg and the .app.tar.gz are packed: a macOS job of its own between
+  # `build` and this one, in the same environment. Not a step in `build`.
+  sign:
+    name: Sign
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No cache: nothing another job has written belongs next to the key.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # For the Tauri command line. `--ignore-scripts` keeps every package from running
+      # anything while it is installed, and npm checks each one against the lockfile.
+      - run: npm ci --ignore-scripts --no-audit --fund=false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundles-*
+          path: bundles
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+
+      # The key is in the environment of this one step. A .dmg is no updater bundle: a Mac
+      # updates from the .app.tar.gz.
+      - name: Sign the updater bundles
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -eu
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] \
+            || { echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set in the environment 'release'."; exit 1; }
+          for BUNDLE in bundles/*; do
+            case "$BUNDLE" in *.dmg) continue ;; esac
+            node_modules/.bin/tauri signer sign --app-version "$VERSION" "$BUNDLE" > /dev/null
+            echo "signed $BUNDLE"
+          done
+
+      # Written once, from all six platforms. Each build leg used to merge its own entries into
+      # one shared file on the draft, and v1.8.4 lost four platforms to two legs that finished
+      # three seconds apart.
+      - name: Check the signatures and write latest.json
+        run: |
+          node scripts/updater-manifest.mjs bundles "$VERSION" "$TAG" release-notes.md \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: bundles
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
+  draft:
+    name: Create draft release
+    needs: [prepare, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: signed
+
+      - name: Create the draft release
+        id: create
+        run: |
+          set -eu
+          # No git tag is created here and none exists: GitHub cuts the tag from
+          # target_commitish only when the draft is published. That is the whole shape of this
+          # workflow - a run that fails leaves no tag claiming a version was released, and
+          # nothing that needs a `git push --delete` to undo.
+          #
+          # target_commitish is pinned to this run's SHA rather than left to default to the
+          # branch: main may have moved by the time the builds finish, and the tag has to name
+          # the commit that was actually built.
+          #
+          # Created through the API rather than `gh release create` because only the API returns
+          # the numeric id. A draft is not addressable by its tag - GitHub renders it at
+          # /releases/tag/untagged-<hash>, and `gh` resolves it only by listing releases, which
+          # picks the wrong one when a draft and a published release share a tag_name. Every
+          # later step addresses this release by id.
+          #
+          # A draft an earlier attempt left for this tag goes first. Everything in it is in the
+          # artifacts of this run, and two releases must never share a tag_name.
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" > drafts.txt
+          while read -r ID; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --method DELETE
+            echo "Deleted draft $ID, left by an earlier attempt."
+          done < drafts.txt
+
+          # Named incomplete until `publish` has checked it, so that nobody who finds it on the
+          # releases page takes it for one that only needs the button.
+          RELEASE_ID=$(jq -n \
+            --arg tag "$TAG" \
+            --arg name "Stashpad v$VERSION (incomplete, do not publish)" \
+            --rawfile body release-notes.md \
+            --arg sha "$GITHUB_SHA" \
+            --argjson pre "$PRERELEASE" \
+            '{tag_name:$tag, name:$name, body:$body, target_commitish:$sha, draft:true, prerelease:$pre}' \
+            | gh api "repos/$GITHUB_REPOSITORY/releases" --method POST --input - --jq '.id')
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+          echo "Draft $RELEASE_ID for $TAG at $GITHUB_SHA (no tag created)."
+
+      # curl rather than `gh`: uploads.github.com wants the file as a raw body, and `gh release
+      # upload` cannot address a draft by its id. A failed upload can leave an empty asset
+      # behind that blocks its name, so it is deleted before the next attempt.
+      - name: Attach the bundles
+        env:
+          RELEASE_ID: ${{ steps.create.outputs.release_id }}
+        run: |
+          set -eu
+          for FILE in signed/*; do
+            NAME=$(basename "$FILE")
+            for ATTEMPT in 1 2 3; do
+              if curl -sSf -X POST -o /dev/null \
+                   -H "Authorization: Bearer $GH_TOKEN" \
+                   -H "Content-Type: application/octet-stream" \
+                   --data-binary "@$FILE" \
+                   "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$NAME"; then
+                echo "attached $NAME"
+                continue 2
+              fi
+              echo "::warning::Uploading $NAME failed, attempt $ATTEMPT."
+              sleep 10
+              gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
+                --jq ".[] | select(.name == \"$NAME\") | .id" \
+                | xargs -r -I{} gh api "repos/$GITHUB_REPOSITORY/releases/assets/{}" --method DELETE
+            done
+            echo "::error::Could not upload $NAME."
+            exit 1
           done
 
   publish:
     name: Publish release
-    needs: [prepare, draft, build]
-    # `needs.build.result` is 'success' only when every leg succeeded. With fail-fast: false
-    # a single failed leg leaves it 'failure', and this job never runs.
-    if: needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success'
+    needs: [prepare, draft]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -596,204 +633,6 @@ jobs:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      # Put back any platform the parallel legs lost.
-      #
-      # All six legs run tauri-action with `uploadUpdaterJson: true`, and each one replaces
-      # the single `latest.json` asset on the draft. That is a read-modify-write on shared
-      # state with no lock, so when two legs overlap closely enough, the later upload can be
-      # built from a manifest that does not yet contain - or no longer contains - the other
-      # legs' entries, and their platforms are simply gone.
-      #
-      # v1.8.4 is what this is written from: all six legs went green, every bundle and every
-      # .sig was attached, and the manifest that survived held only `windows-latest`'s three
-      # entries - not even the other Windows leg's. The two Windows legs finished 3 seconds
-      # apart; in v1.8.3, which passed, the same two were 107 seconds apart. The release was
-      # correct by luck, not by construction.
-      #
-      # This repairs rather than recomposes, deliberately. When nothing was lost it changes
-      # nothing, so the ordinary path stays exactly what tauri-action produces, including the
-      # `-msi`, `-nsis`, `-appimage`, `-deb`, `-rpm` and `-app` variants this does not know
-      # how to build. It only fills the six keys installed apps actually look up, and only
-      # when they are missing. If it gets that wrong, the verification below still refuses to
-      # publish - so the worst case is the failure we already have, not a broken updater.
-      - name: Put back any platform the parallel legs lost
-        run: |
-          set -eu
-
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
-            --jq '.[] | [.id, .name] | @tsv' > assets.tsv
-
-          ASSET_ID=$(awk -F'\t' '$2 == "latest.json" { print $1 }' assets.tsv)
-          [ -n "$ASSET_ID" ] \
-            || { echo "::error::latest.json is missing - the updater cannot see this release."; exit 1; }
-
-          curl -sSfL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" -o latest.json
-
-          # The bundle each key points at. Mirrors what v1.8.3 shipped, which is the manifest
-          # installed apps are updating from today: the bare Windows keys are the MSI, not the
-          # NSIS installer, and Linux is the AppImage rather than the .deb.
-          set -- \
-            "darwin-aarch64:_aarch64.app.tar.gz" \
-            "darwin-x86_64:_x64.app.tar.gz" \
-            "linux-x86_64:_amd64.AppImage" \
-            "linux-aarch64:_aarch64.AppImage" \
-            "windows-x86_64:_x64_en-US.msi" \
-            "windows-aarch64:_arm64_en-US.msi"
-
-          REPAIRED=0
-          for PAIR in "$@"; do
-            KEY=${PAIR%%:*}
-            SUFFIX=${PAIR#*:}
-
-            if jq -e --arg k "$KEY" '.platforms[$k].url and .platforms[$k].signature' \
-                 latest.json >/dev/null 2>&1; then
-              continue
-            fi
-
-            echo "latest.json is missing $KEY - rebuilding it from the attached assets"
-
-            # Matched by suffix so the version in the name does not have to be spelled out.
-            # A literal tail comparison rather than a regex: every suffix here contains dots,
-            # and as a pattern those match any character.
-            BUNDLE=$(awk -F'\t' -v s="$SUFFIX" '
-              length($2) > length(s) && substr($2, length($2) - length(s) + 1) == s { print $2 }
-            ' assets.tsv)
-            if [ -z "$BUNDLE" ]; then
-              echo "::error::no attached asset ends in $SUFFIX, so $KEY cannot be rebuilt."
-              exit 1
-            fi
-
-            SIG_ID=$(awk -F'\t' -v n="$BUNDLE.sig" '$2 == n { print $1 }' assets.tsv)
-            if [ -z "$SIG_ID" ]; then
-              echo "::error::$BUNDLE has no .sig attached, so $KEY cannot be rebuilt."
-              exit 1
-            fi
-
-            # The signature field is the .sig file's contents verbatim. Checked against what
-            # v1.8.3 actually shipped: the file is already a base64 string starting
-            # "dW50cnVzdGVkIGNvbW1lbnQ6", it carries no trailing newline, and the manifest's
-            # field is byte-identical to it - so this is a copy, not an encode.
-            #
-            # Read with --rawfile rather than through a shell variable, which would eat a
-            # trailing newline silently; the trailing whitespace is then trimmed explicitly,
-            # so a .sig that does gain one cannot put a stray byte into a value installed
-            # apps compare exactly.
-            curl -sSfL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$SIG_ID" -o sig.txt
-
-            jq --arg k "$KEY" \
-               --rawfile sig sig.txt \
-               --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$BUNDLE" \
-               '.platforms[$k] = { signature: ($sig | sub("\\s+$"; "")), url: $url }' \
-               latest.json > latest.patched.json
-            mv latest.patched.json latest.json
-            REPAIRED=$((REPAIRED + 1))
-          done
-
-          if [ "$REPAIRED" -eq 0 ]; then
-            echo "Every platform is present; nothing to repair."
-            exit 0
-          fi
-
-          echo "::warning::Rebuilt $REPAIRED platform entries that the parallel build legs lost."
-          echo "::group::latest.json after repair"
-          cat latest.json
-          echo "::endgroup::"
-
-          # Same two-call replacement the rewrite step below uses, and the same reasoning:
-          # GitHub has no update-in-place for an asset. If this dies between the calls the
-          # manifest is missing, the verification refuses to publish, and the draft is deleted.
-          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" --method DELETE
-          curl -sSf -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/json" \
-            --data-binary @latest.json \
-            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=latest.json" \
-            > /dev/null
-
-      # tauri-action v1 writes every latest.json url as an api.github.com asset url -
-      # https://api.github.com/repos/<owner>/<repo>/releases/assets/<id> - and there is no input
-      # to turn that off: it was added so private repos could update with a token
-      # (tauri-action#1297), and the request for an opt-out (#885) has been open since 2024.
-      #
-      # It would work. tauri-plugin-updater sends `Accept: application/octet-stream` on the
-      # download, which is exactly what an asset url needs. But it moves every installed app off
-      # github.com and onto an endpoint that is rate limited to 60 requests an hour per IP when
-      # unauthenticated, shared by everyone behind the same NAT, and blocked outright on some
-      # corporate networks that allow github.com. That is a worse deal than this repo had
-      # before, so the urls are put back before anyone can fetch them.
-      #
-      # Rewriting the manifest is safe: the `signature` fields are signatures of the bundles,
-      # not of the manifest, and the file a url resolves to is byte-identical either way.
-      #
-      # The tag cannot come from the API's own `browser_download_url` - on a draft that still
-      # reads /releases/download/untagged-<hash>/<asset> and dies the moment the draft is
-      # published. It is composed from $TAG, which is what the tag will be cut as.
-      - name: Point the updater at github.com rather than the API
-        run: |
-          set -eu
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --paginate \
-            --jq '[.[] | {key: (.id|tostring), value: .name}] | from_entries' > asset-names.json
-
-          LATEST_ID=$(jq -r 'to_entries[] | select(.value == "latest.json") | .key' asset-names.json)
-          [ -n "$LATEST_ID" ] \
-            || { echo "::error::latest.json is missing - the updater cannot see this release."; exit 1; }
-
-          # Draft assets are not publicly downloadable, so this goes through the API with the
-          # run's token rather than the browser url.
-          curl -sSfL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$LATEST_ID" -o latest.json
-          echo "::group::latest.json as the action wrote it"
-          cat latest.json
-          echo "::endgroup::"
-
-          # A url that is neither an asset url nor already tag-shaped means the action changed
-          # in a way this step has not been told about. Guessing at it would be worse than
-          # stopping: the draft is deleted and nothing is published.
-          BAD=$(jq -r --arg tag "$TAG" '.platforms | to_entries[]
-                  | select((.value.url | test("/releases/assets/[0-9]+$")) or
-                           (.value.url | contains("/releases/download/" + $tag + "/")) | not)
-                  | .key + "  " + .value.url' latest.json)
-          if [ -n "$BAD" ]; then
-            echo "::error::latest.json carries a url shape this step cannot rewrite:"
-            echo "$BAD"
-            exit 1
-          fi
-
-          # An asset id that is not in this release's own asset list is the failure this
-          # replaces the old string match on the tag with, and it is the stricter of the two:
-          # a tag-shaped url only proved the text was right, an id proves the file is ours.
-          jq --slurpfile names asset-names.json \
-             --arg base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/" '
-            .platforms |= with_entries(
-              if (.value.url | test("/releases/assets/[0-9]+$")) then
-                (.value.url | capture("/releases/assets/(?<id>[0-9]+)$") | .id) as $id
-                | ($names[0][$id]
-                   // error("latest.json points at an asset that is not attached to this release")) as $name
-                | .value.url = $base + $name
-              else . end
-            )' latest.json > latest.rewritten.json \
-            || { echo "::error::could not rewrite latest.json - see the error above."; exit 1; }
-
-          echo "::group::latest.json as it will ship"
-          cat latest.rewritten.json
-          echo "::endgroup::"
-
-          # GitHub has no update-in-place for a release asset, so the old one goes first. Both
-          # calls address the draft by id, which is the only way to reach its assets. If this
-          # step dies between the two, the manifest is missing and the verification below
-          # refuses to publish - the draft is then deleted and nothing needs cleaning up.
-          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$LATEST_ID" --method DELETE
-          # curl rather than `gh api` for the upload: this is uploads.github.com, not the API
-          # host, and it wants the file as a raw body with an explicit content type.
-          curl -sSf -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/json" \
-            --data-binary @latest.rewritten.json \
-            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=latest.json" \
-            > /dev/null
-
       # This is the review a permanent draft was supposed to provide, done by machine and more
       # thoroughly. v1.2.1 through v1.2.8 were each left as a draft for a human to inspect and
       # publish, and each one was forgotten - so for months the newest version users could
@@ -806,8 +645,7 @@ jobs:
           cat assets.txt
           echo "::endgroup::"
 
-          # A leg can go green having produced no signature: tauri-action logs "Signature not
-          # found for the updater JSON. Skipping upload..." and returns normally. So the
+          # Checked again on what is really attached, whatever the jobs before claim. The
           # manifest is checked for content, not just presence.
           grep -qx 'latest.json' assets.txt \
             || { echo "::error::latest.json is missing - the updater cannot see this release."; exit 1; }
@@ -822,9 +660,8 @@ jobs:
           cat latest.json
           echo "::endgroup::"
 
-          # latest.json is merged in place by each leg in turn, so a partial matrix produces a
-          # *valid* manifest describing only the platforms that built. These six keys are the
-          # ones installed apps look up.
+          # A manifest without one of these is still valid, and the apps on that platform just
+          # never hear of the update. These six keys are the ones installed apps look up.
           for KEY in darwin-aarch64 darwin-x86_64 linux-x86_64 linux-aarch64 \
                      windows-x86_64 windows-aarch64; do
             jq -e --arg k "$KEY" '.platforms[$k].url and .platforms[$k].signature' latest.json >/dev/null \
@@ -836,8 +673,8 @@ jobs:
           [ -n "$(jq -r '.notes' latest.json)" ] \
             || { echo "::error::latest.json has empty notes - the update popover would show nothing."; exit 1; }
 
-          # An untagged or /latest/download/ url means tagName never reached tauri-action. Both
-          # would 404 or serve the wrong file once this is published.
+          # An untagged or /latest/download/ url would 404 or serve the wrong file once this is
+          # published.
           jq -r '.platforms[].url' latest.json | sort -u > urls.txt
           echo "::group::updater urls"
           cat urls.txt
@@ -858,6 +695,8 @@ jobs:
           done
 
       - name: Publish - this is the step that creates the tag
+        env:
+          MAKE_LATEST: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
         run: |
           set -eu
           # GitHub cuts refs/tags/$TAG from the target_commitish recorded on the draft. Until
@@ -867,9 +706,12 @@ jobs:
           # updater's configured endpoint (src-tauri/tauri.conf.json, plugins.updater.endpoints)
           # - this flag is what actually ships the update. A prerelease cannot be latest, which
           # is exactly what makes a scratch-tag rehearsal harmless.
+          #
+          # The name `draft` gave it, "incomplete", ends here too.
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --method PATCH \
+            -f name="Stashpad v$VERSION" \
             -F draft=false \
-            -f make_latest=${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+            -f make_latest="$MAKE_LATEST"
 
       - name: Verify the tag landed on the commit that was built
         run: |
@@ -905,31 +747,4 @@ jobs:
             echo "- tag created at \`$GITHUB_SHA\`"
             echo "- \`latest.json\` verified for darwin-aarch64, darwin-x86_64, linux-x86_64,"
             echo "  linux-aarch64, windows-x86_64 and windows-aarch64"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  cleanup:
-    name: Delete the draft
-    needs: [prepare, draft, build, publish]
-    if: always() && needs.draft.result == 'success' && needs.publish.result != 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # There is no tag to clean up. One is only created when a draft is published, so
-          # deleting the draft is the entire recovery - no remote tag deletion, which is the step
-          # an agent is not permitted to take and which turned a failed v1.6.9 build into a
-          # manual incident.
-          #
-          # The assets that did build go with it. Twenty minutes of rebuild is cheaper than a
-          # draft holding two platforms out of six, sitting there looking publishable.
-          gh api "repos/$GITHUB_REPOSITORY/releases/${{ needs.draft.outputs.release_id }}" --method DELETE
-          {
-            echo "### Not released"
-            echo
-            echo "The draft for \`${{ needs.prepare.outputs.tag }}\` was deleted and **no tag was created**."
-            echo "Fix the failing platform and merge again, or re-run this workflow. Nothing needs cleaning up by hand."
           } >> "$GITHUB_STEP_SUMMARY"

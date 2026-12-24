@@ -31,29 +31,36 @@ import type { Attachment, Context, Settings, StashItem } from '../src/lib/types'
 import * as fixtures from './fixtures';
 import { toCanonical } from '../src/lib/utils/time';
 
+declare global {
+    interface Window {
+        /** What the app asked for and got no answer to, for `capture.mjs`. */
+        unansweredCommands?: string[];
+    }
+}
+
 /** Commands whose answer is "nothing happened, carry on". */
 const NO_OP = new Set([
     'save_settings',
-    'save_stash',
-    'save_stashes',
-    'save_context',
-    'save_contexts',
+    'update_stash',
+    'set_stash_completed',
+    'move_stash',
+    'save_stash_order',
+    'update_context',
     'delete_stash',
     'delete_context',
     'delete_asset',
+    'complete_open_stashes',
     'delete_completed_stashes',
     'copy_to_clipboard',
+    'copy_stash',
     'start_drag',
     'show_in_folder',
     'set_autostart',
-    'connect_websocket',
-    'disconnect_websocket',
-    'log_frontend_error',
-    'mark_stashes_synced',
-    'mark_contexts_synced',
-    'mark_positions_synced',
-    'import_stashes',
-    'import_contexts',
+    'cloud_sync_start',
+    'cloud_sync_now',
+    'cloud_sync_authenticated',
+    'log_frontend',
+    'save_drafts',
     'cloud_logout',
     'create_system_prompt_file',
     'open_system_prompt_file',
@@ -122,21 +129,37 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
             case 'get_settings':
                 return state.settings;
             case 'get_contexts':
-            case 'get_contexts_for_sync':
                 return state.contexts;
             case 'load_stashes':
-            case 'load_stashes_for_sync':
                 return state.stashes;
+            case 'create_stash': {
+                const created: StashItem = {
+                    ...(payload?.stash as StashItem),
+                    createdAt: toCanonical(fixtures.NOW),
+                };
+                state.stashes = [created, ...state.stashes];
+                return created;
+            }
+            case 'create_context': {
+                const created: Context = {
+                    id: `context-${state.contexts.length}`,
+                    name: String(payload?.name),
+                    rules: [],
+                    lastUsed: toCanonical(fixtures.NOW),
+                };
+                state.contexts = [...state.contexts, created];
+                return created;
+            }
+            case 'mark_context_used':
+                return toCanonical(fixtures.NOW);
             case 'get_previous_app_info':
                 return fixtures.previousApp;
             case 'get_smart_transfer_target':
                 return 'GUI';
-            case 'get_device_name':
-                return 'workstation';
             case 'get_device_id':
                 return 'device-demo';
             case 'get_installation_source':
-                return 'github';
+                return 'standalone';
             case 'is_windows_10':
                 return false;
             case 'get_autostart_enabled':
@@ -160,34 +183,19 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return previewFor(String(payload?.path ?? ''));
             case 'save_asset':
             case 'save_asset_from_path':
+            case 'attach_file':
                 return newAttachment(payload);
-            case 'claim_pending_stashes':
-            case 'claim_pending_positions':
-            case 'claim_pending_contexts':
-                return [];
-            case 'import_positions':
-                return 0;
-            // A sync that succeeds and brings nothing back. The shape matters: the
-            // header shows a red cloud for a failed sync, so a sloppy answer here is
-            // visible in every screenshot.
-            case 'sync_stashes_api':
+            // A sync that succeeded and brought nothing back. The header shows a red cloud for
+            // a failed one, so a sloppy answer here is visible in every screenshot.
+            case 'cloud_sync_status':
                 return {
-                    synced: [],
-                    serverTime: toCanonical(fixtures.NOW),
-                    rejected: [],
-                    partial: true,
-                    positions: [],
+                    status: 'success',
+                    message: null,
+                    code: '',
+                    appliedRemoteChanges: false,
+                    detail: null,
+                    account: null,
                 };
-            case 'sync_contexts_api':
-                return {
-                    synced: [],
-                    serverTime: toCanonical(fixtures.NOW),
-                    rejected: [],
-                };
-            case 'upload_attachment_to_cloud':
-                return false;
-            case 'convert_attachments_to_encrypted':
-                return { converted: 0, remaining: 0, unrecoverable: 0 };
             case 'check_screen_recording_permission':
                 return true;
             case 'check_apple_intelligence_available':
@@ -196,14 +204,21 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 return true;
             case 'get_system_prompt':
                 return 'You are a precise engineering assistant. Rewrite the note as a task.';
-            case 'write_reference_file':
-                return `/home/dev/.stashpad/cache/${payload?.contextId}/${payload?.stashId}/refs/${payload?.targetId}.md`;
+            case 'attachment_downloads':
             case 'get_context_folders':
                 return [];
             case 'list_context_files':
                 return { files: [], truncated: false };
             case 'get_system_prompt_path_str':
                 return '/home/dev/.stashpad/system-prompt.md';
+            case 'load_drafts':
+                return { content: '', files: [], edits: {} };
+            case 'local_key_status':
+                return 'notNeeded';
+            case 'local_key_is_remembered':
+                return false;
+            case 'global_shortcut_error':
+                return null;
             case 'e2ee_status':
                 // Encryption never turned on: the panel offers to turn it on, which is the
                 // state almost every account is in. Without an answer the panel renders its
@@ -220,6 +235,9 @@ export function installMockBackend(overrides: Partial<DemoState> = {}): void {
                 };
             default:
                 if (NO_OP.has(cmd)) return null;
+                // `capture.mjs` reads this and fails: a picture taken with a missing answer
+                // shows an app that does not exist.
+                (window.unansweredCommands ??= []).push(cmd);
                 console.warn(`[demo] unhandled command: ${cmd}`);
                 return null;
         }

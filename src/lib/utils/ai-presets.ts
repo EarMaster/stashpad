@@ -33,7 +33,7 @@ export const AI_PROVIDER_PRESETS: AIProviderPreset[] = [
     {
         id: 'azure',
         name: 'Azure OpenAI',
-        endpoint: 'https://{resource}.openai.azure.com',
+        endpoint: 'https://{resource}.openai.azure.com/openai/v1',
         defaultModel: 'gpt-4o-mini',
     },
     {
@@ -106,27 +106,6 @@ export function isAIUsable(config?: { enabled?: boolean; presetId?: string; endp
  */
 export function getPresetById(id: string): AIProviderPreset | undefined {
     return AI_PROVIDER_PRESETS.find(preset => preset.id === id);
-}
-
-/**
- * Check if the AI configuration refers to a local provider.
- * This is used to provide context-specific error messages (e.g., CORS issues).
- * @param config - The AI configuration to check
- * @returns True if it's a known local provider or uses a local endpoint
- */
-export function isLocalAIProvider(config?: { presetId?: string; endpoint?: string }): boolean {
-    if (!config) return false;
-
-    // Explicit local presets
-    if (config.presetId === 'ollama' || config.presetId === 'lm-studio') return true;
-
-    // Check for local endpoints (localhost, 127.0.0.1, [::1])
-    if (config.endpoint) {
-        const url = config.endpoint.toLowerCase();
-        return url.includes('localhost') || url.includes('127.0.0.1') || url.includes('[::1]');
-    }
-
-    return false;
 }
 
 /**

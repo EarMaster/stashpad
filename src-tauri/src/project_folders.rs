@@ -186,10 +186,34 @@ fn pending_imports() -> &'static Mutex<HashMap<String, String>> {
     PENDING_IMPORTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether a path names a folder on this device's own disks.
+///
+/// Asking Windows whether `\\server\share` exists signs in to that server with the user's
+/// account, and an import file can come from anybody. So such a path is not even looked at.
+/// A network folder can still be linked by hand.
+fn is_local_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        path.is_absolute()
+            && matches!(
+                path.components().next(),
+                Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+            )
+    }
+    #[cfg(not(windows))]
+    path.is_absolute()
+}
+
+fn is_importable_folder(path: &str) -> bool {
+    let path = Path::new(path);
+    is_local_path(path) && path.is_dir()
+}
+
 /// Note the folder an archive names, if it exists on this device. A folder that does not
 /// exist is treated as no folder at all. Returns what the import will link.
 pub fn remember_import_folder(token: &str, folder: Option<String>) -> Option<String> {
-    let folder = folder.filter(|path| Path::new(path).is_dir())?;
+    let folder = folder.filter(|path| is_importable_folder(path))?;
     crate::state::lock_or_recover(pending_imports()).insert(token.to_string(), folder.clone());
     Some(folder)
 }
@@ -207,7 +231,7 @@ pub fn apply_imported_folder(
     context_id: &str,
     folder: &str,
 ) -> rusqlite::Result<bool> {
-    if !Path::new(folder).is_dir() || db.get_context_folder(context_id)?.is_some() {
+    if !is_importable_folder(folder) || db.get_context_folder(context_id)?.is_some() {
         return Ok(false);
     }
     db.set_context_folder(context_id, folder)?;
@@ -457,6 +481,31 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"x").unwrap();
+    }
+
+    /// Merely asking whether it exists would sign in to the server it names.
+    #[test]
+    fn a_network_folder_in_an_archive_is_not_looked_at() {
+        for path in [
+            r"\\evil.example\share",
+            "//evil.example/share",
+            r"\\?\UNC\evil.example\share",
+            "projects/app",
+        ] {
+            #[cfg(not(windows))]
+            if path.starts_with("//") {
+                // An ordinary local path there.
+                continue;
+            }
+            assert!(!is_local_path(Path::new(path)), "{path}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        assert_eq!(
+            remember_import_folder("local-token", Some(folder.clone())),
+            Some(folder)
+        );
+        take_import_folder("local-token");
     }
 
     #[test]

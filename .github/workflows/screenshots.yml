@@ -80,6 +80,11 @@ jobs:
     name: Publish to the website
     needs: capture
     runs-on: ubuntu-latest
+    # The token can push to the website's `main`, which deploys it. As a plain repository
+    # secret, any branch could have brought a workflow of its own that uses it. This
+    # environment gives it only to runs on a `v*` tag, which is what a published release is,
+    # and on `main`, for a run by hand. Apart from `release`, which must never open to a tag.
+    environment: website
     steps:
       - name: Receive the pictures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -99,11 +104,51 @@ jobs:
           path: website
 
       - name: Copy the new set in
+        # The capture job runs everything npm installed, so what it hands over is not taken
+        # as it is: a page or a script in here would be served on stashpad.org. Only
+        # pictures with a plain name come along, and the list of them is written anew.
         run: |
-          rm -rf website/public/screenshots
-          mkdir -p website/public/screenshots website/src/data
-          cp -r screenshots/out/en screenshots/out/de screenshots/out/zh website/public/screenshots/
-          cp screenshots/out/manifest.json website/src/data/screenshots.json
+          set -euo pipefail
+          SOURCE=screenshots/out
+          TARGET=website/public/screenshots
+          refuse() { echo "::error::$1"; exit 1; }
+
+          ODD=$(find "$SOURCE" -mindepth 1 ! -type d ! -type f)
+          [ -z "$ODD" ] || refuse "The pictures contain a link or a device."
+
+          rm -rf "$TARGET"
+          mkdir -p website/src/data
+          for LOCALE in en de zh; do
+            mkdir -p "$TARGET/$LOCALE"
+            COUNT=0
+            for FILE in "$SOURCE/$LOCALE"/*; do
+              NAME=$(basename "$FILE")
+              [[ "$NAME" =~ ^[a-z][a-z-]{0,40}\.webp$ ]] || refuse "$LOCALE has a file that is no picture of a scene."
+              [ "$(head -c 4 "$FILE")" = RIFF ] && [ "$(tail -c +9 "$FILE" | head -c 4)" = WEBP ] \
+                || refuse "$LOCALE/$NAME is not a WebP picture."
+              cp "$FILE" "$TARGET/$LOCALE/$NAME"
+              COUNT=$((COUNT + 1))
+            done
+            [ "$COUNT" -gt 0 ] || refuse "There are no pictures for $LOCALE."
+          done
+
+          jq -e '
+            def number: if type == "number" then . else error("not a number") end;
+            def like($pattern): if type == "string" and test($pattern) then . else error("unexpected text") end;
+            {
+              generatedFor: (.generatedFor | like("^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9a-z.]+)?$")),
+              viewport: {width: (.viewport.width | number), height: (.viewport.height | number)},
+              scale: (.scale | number),
+              scenes: [.scenes[] | like("^[a-z][a-z-]*$")],
+              files: [.files[] | {
+                scene: (.scene | like("^[a-z][a-z-]*$")),
+                locale: (.locale | like("^(en|de|zh)$")),
+                file: (.file | like("^(en|de|zh)/[a-z][a-z-]*[.]webp$"))
+              }]
+            }' "$SOURCE/manifest.json" > website/src/data/screenshots.json
+          for FILE in $(jq -r '.files[].file' website/src/data/screenshots.json); do
+            [ -f "$TARGET/$FILE" ] || refuse "The list names $FILE, which is not there."
+          done
 
       - name: Commit and push, if anything actually changed
         working-directory: website

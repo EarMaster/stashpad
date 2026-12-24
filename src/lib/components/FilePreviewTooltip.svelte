@@ -14,7 +14,7 @@
 -->
 
 <script lang="ts">
-    import { _ } from "$lib/i18n";
+    import { _, locale } from "$lib/i18n";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
     import type { FilePreviewData } from "$lib/types";
     import {
@@ -40,7 +40,7 @@
         attachmentId = "",
         fileSize = 0,
         onclick,
-    } = $props<{
+    }: {
         filePath: string;
         fileName: string;
         /** Attachment id, used to track cloud download state. */
@@ -48,7 +48,7 @@
         /** Size in bytes, shown while the file is still downloading. */
         fileSize?: number;
         onclick?: (resolvedPath: string) => void;
-    }>();
+    } = $props();
 
     const adapter = new DesktopStorageAdapter();
 
@@ -61,10 +61,8 @@
         attachmentId ? attachmentSync.pathFor(attachmentId, filePath) : filePath,
     );
     const isPending = $derived(resolvedPath.trim() === "");
-    const syncStatus = $derived(
-        attachmentId ? attachmentSync.status(attachmentId) : undefined,
-    );
-    const hasFailed = $derived(isPending && syncStatus === "error");
+    const download = $derived(attachmentId ? attachmentSync.state(attachmentId) : undefined);
+    const hasFailed = $derived(isPending && download === "error");
 
     /** True while the user is waiting on a download they explicitly asked for. */
     let isAwaitingOpen = $state(false);
@@ -95,7 +93,7 @@
 
         isAwaitingOpen = true;
         try {
-            const path = await attachmentSync.request(attachmentId, filePath);
+            const path = await adapter.requestAttachment(attachmentId);
             onclick?.(path);
         } catch (e) {
             log.error("Failed to download attachment:", e);
@@ -130,9 +128,7 @@
                 previewData = await adapter.readFileForPreview(resolvedPath);
             } catch (e) {
                 log.error("Failed to load preview:", e);
-                error = $_(
-                    errorText(e, "common.unknownError"),
-                );
+                error = errorText(e, $_("filePreview.failed"));
             } finally {
                 isLoading = false;
             }
@@ -205,7 +201,7 @@
     {#if isPending}
         {#if hasFailed}
             <CloudOff size={10} class="shrink-0 text-destructive/70" />
-        {:else if syncStatus === "downloading" || isAwaitingOpen}
+        {:else if download === "downloading" || isAwaitingOpen}
             <Loader2 size={10} class="shrink-0 animate-spin" />
         {:else}
             <CloudDownload size={10} class="shrink-0" />
@@ -224,7 +220,7 @@
 
     <!-- Size is the only metadata we have before the file arrives, so surface it -->
     {#if isPending && fileSize > 0}
-        <span class="shrink-0 tabular-nums opacity-60">{formatBytes(fileSize)}</span>
+        <span class="shrink-0 tabular-nums opacity-60">{formatBytes(fileSize, $locale || "en")}</span>
     {/if}
 </button>
 

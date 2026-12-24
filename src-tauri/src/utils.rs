@@ -25,7 +25,7 @@ use tauri::State;
 /// task that blocks its worker - so any command doing filesystem, registry,
 /// credential-store or subprocess work has to hand it to the blocking pool, or it starves
 /// the pool every other command needs and the whole app stops answering `invoke`.
-async fn run_blocking<T, F>(work: F) -> Result<T, UiError>
+pub async fn run_blocking<T, F>(work: F) -> Result<T, UiError>
 where
     F: FnOnce() -> Result<T, UiError> + Send + 'static,
     T: Send + 'static,
@@ -101,12 +101,53 @@ pub fn get_system_prompt_path() -> PathBuf {
     get_app_dir().join("enhancement_prompt.txt")
 }
 
+/// Write a file only this user may read, so that a reader sees either the old content or the
+/// new one: written beside it, flushed to the disk, then renamed over it.
+pub fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+
+    let write = || {
+        // One left over from an interrupted write would keep the permissions it was made with.
+        match fs::remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        std::io::Write::write_all(&mut file, content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Keep other users of this machine out of the folder that holds the stashes, their files and
+/// the keys. On Windows a user's folder is closed to others already.
+#[cfg(unix)]
+fn close_to_others(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+        log::warn!("Could not restrict access to {}: {}", dir.display(), e);
+    }
+}
+
 pub fn ensure_storage_ready() {
     let app_dir = get_app_dir();
     let cache_dir = app_dir.join("cache");
     if !app_dir.exists() {
         fs::create_dir_all(&app_dir).expect("Failed to create app dir");
     }
+    // On every start: folders made by earlier versions were open to everybody.
+    #[cfg(unix)]
+    close_to_others(&app_dir);
     if !cache_dir.exists() {
         fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
     }
@@ -118,19 +159,38 @@ pub fn ensure_storage_ready() {
     }
 }
 
-/// Longest single on-disk name `reserve_unique_path` will produce, in characters.
+/// Longest single on-disk name `reserve_unique_path` will produce, in bytes.
 ///
 /// Windows caps one path component at 255 UTF-16 units and the parent path eats into
 /// MAX_PATH on top of that, so 200 leaves room for the cache folder nesting and for a
 /// ` (999)` suffix.
-const MAX_FILE_NAME_CHARS: usize = 200;
+const MAX_FILE_NAME_BYTES: usize = 200;
 
 /// How many numbered names are tried before falling back to a random suffix.
 const MAX_UNIQUE_ATTEMPTS: u32 = 999;
 
-/// Take at most `max` characters, never splitting a multi-byte one.
-fn truncate_chars(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
+/// Take at most `max` bytes, never splitting a character.
+fn truncate_bytes(value: &str, max: usize) -> &str {
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Replace what one of the platforms does not allow in a file name.
+///
+/// On every platform, not just on Windows, so that a file can be taken along from any of them.
+pub fn portable_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Split a file name into the part a numeric suffix goes after, and the extension.
@@ -146,7 +206,7 @@ fn split_file_name(name: &str) -> (String, String) {
         .unwrap_or_default();
     let ext = path
         .extension()
-        .map(|e| format!(".{}", truncate_chars(&e.to_string_lossy(), 32)))
+        .map(|e| format!(".{}", truncate_bytes(&e.to_string_lossy(), 32)))
         .unwrap_or_default();
     (stem, ext)
 }
@@ -171,10 +231,12 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
 
     fs::create_dir_all(dir)?;
 
-    // Final component only, so a name carrying a directory prefix cannot escape `dir`.
+    // Final component only, so a name carrying a directory prefix cannot escape `dir`. The name
+    // comes from whatever device the file was attached on, and a `?` or a `:` in it made the
+    // download fail here after every byte had arrived, again and again.
     let base = Path::new(desired_name)
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| portable_file_name(&n.to_string_lossy()))
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "unknown_file".to_string());
 
@@ -185,10 +247,10 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
     // name fails with a "file name too long" error, which is not `AlreadyExists` and would
     // leave the loop below as a hard error rather than a retry.
     let build = |suffix: &str| -> PathBuf {
-        let room = MAX_FILE_NAME_CHARS
-            .saturating_sub(suffix.chars().count() + ext.chars().count())
-            .max(1);
-        dir.join(format!("{}{}{}", truncate_chars(&stem, room), suffix, ext))
+        let room = MAX_FILE_NAME_BYTES
+            .saturating_sub(suffix.len() + ext.len())
+            .max(4);
+        dir.join(format!("{}{}{}", truncate_bytes(&stem, room), suffix, ext))
     };
 
     for attempt in 0..=MAX_UNIQUE_ATTEMPTS {
@@ -208,8 +270,8 @@ pub fn reserve_unique_path(dir: &Path, desired_name: &str) -> std::io::Result<Pa
 
     // A thousand files of one name in a single stash does not happen, but the loop still
     // has to end with a usable path rather than an error.
-    let random = truncate_chars(&uuid::Uuid::new_v4().simple().to_string(), 8);
-    let path = build(&format!(" ({})", random));
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    let path = build(&format!(" ({})", truncate_bytes(&random, 8)));
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -427,8 +489,8 @@ fn resolve_device_name() -> String {
     "Unknown Device".to_string()
 }
 
-#[tauri::command]
-pub async fn get_device_name() -> String {
+/// What this machine calls itself, as the account page lists it.
+pub fn device_name() -> String {
     DEVICE_NAME.get_or_init(resolve_device_name).clone()
 }
 
@@ -716,9 +778,19 @@ pub async fn show_in_folder(path: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || show_in_folder_blocking(path)).await;
 }
 
+/// Whether the file manager may be opened at `path`: a file Stashpad keeps, or one the user
+/// handed over. A path in a stash may have come from another device, and on Windows a
+/// network path is enough to send the user's sign-in to whoever is named in it.
+fn may_reveal(path: &Path) -> bool {
+    crate::handover::is_handed_over(path) || is_inside_cache(path)
+}
+
 fn show_in_folder_blocking(path: String) {
-    // Security: verify the path exists and canonicalize it before passing to OS commands
-    let file_path = std::path::Path::new(&path);
+    let file_path = Path::new(&path);
+    if !may_reveal(file_path) {
+        log::warn!("Refused to show a file that is not one of Stashpad's");
+        return;
+    }
     let canonical = match file_path.canonicalize() {
         Ok(p) => p,
         Err(_) => return, // Silently fail if path doesn't exist
@@ -1076,6 +1148,29 @@ mod reserve_unique_path_tests {
         assert_ne!(first, second);
         assert!(name_of(&second).chars().count() <= 200);
         assert!(name_of(&second).ends_with(".png"));
+    }
+
+    /// Linux counts bytes, and 200 of these are 600.
+    #[test]
+    fn a_long_name_of_wide_characters_stays_within_the_limit_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = reserve_unique_path(dir.path(), &format!("{}.png", "暂".repeat(200))).unwrap();
+        assert!(name_of(&path).len() <= 200);
+        assert!(name_of(&path).ends_with("暂.png"));
+    }
+
+    #[test]
+    fn a_name_windows_does_not_allow_is_made_to_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("Was ist das?.png", "Was ist das_.png"),
+            ("Bildschirmfoto 10:42:07.png", "Bildschirmfoto 10_42_07.png"),
+            ("a<b>|c*.txt", "a_b__c_.txt"),
+        ] {
+            let path = reserve_unique_path(dir.path(), name).unwrap();
+            assert_eq!(name_of(&path), expected);
+            assert!(path.is_file());
+        }
     }
 
     #[test]

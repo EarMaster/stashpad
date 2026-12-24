@@ -19,7 +19,7 @@
         Unlink,
         Sparkles,
     } from "lucide-svelte";
-    import { formatBytes, ATTACHMENT_SIZE_LIMITS } from "$lib/utils/format";
+    import { formatBytes } from "$lib/utils/format";
     import { getRelativeTime } from "$lib/utils/date";
     import ActionButton from "./ActionButton.svelte";
     import { tooltip } from "$lib/actions/tooltip";
@@ -50,7 +50,7 @@
         onExport,
         onImport,
         onSelect,
-    } = $props<{
+    }: {
         context: Context;
         /**
          * `count` is active stashes, shown in the badge. `total` includes completed ones
@@ -66,7 +66,7 @@
         onExport: () => void;
         onImport: () => void;
         onSelect?: () => void;
-    }>();
+    } = $props();
 
     let inputElement = $state<HTMLInputElement>();
     let descriptionTextarea = $state<HTMLTextAreaElement>();
@@ -255,7 +255,7 @@
                 >
                     {$_("contexts.description.label")}
                 </label>
-                {#if !isEditingDescription && context.description}
+                {#if !isEditingDescription}
                     <ActionButton
                         variant="context"
                         title={$_("common.edit")}
@@ -523,7 +523,7 @@
                         </button>
                     </div>
                     <button
-                        class="text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 transition-opacity ml-auto sm:ml-0"
+                        class="text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity ml-auto sm:ml-0"
                         onclick={() => removeRule(j)}
                         title={$_("common.remove")}
                         use:tooltip
@@ -557,10 +557,7 @@
         </div>
         <div class="flex items-center gap-1.5">
             <span class="font-medium">
-                {formatBytes(stats.size, $locale || "en")} / {formatBytes(
-                    ATTACHMENT_SIZE_LIMITS.MAX_CONTEXT_TOTAL,
-                    $locale || "en",
-                )}
+                {formatBytes(stats.size, $locale || "en")}
             </span>
             <span class="opacity-70">{$_("contexts.stats.used")}</span>
         </div>

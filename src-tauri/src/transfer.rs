@@ -239,18 +239,9 @@ struct ArchivedFile {
 /// one file written. The name is kept after the id so someone looking for a particular
 /// file in the archive can still find it by name.
 fn archive_entry_name(key: &str, file_name: &str) -> String {
-    let name: String = file_name
-        .chars()
-        .map(|c| {
-            // Separators would make a directory of it, and the rest are refused by
-            // Windows when someone extracts the archive there.
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
+    // Separators would make a directory of it, and the rest are refused by Windows when
+    // someone extracts the archive there.
+    let name = crate::utils::portable_file_name(file_name);
     let name = if name.trim().is_empty() {
         "attachment".to_string()
     } else {
@@ -350,14 +341,19 @@ fn build_markdown(
                 format_heading_date(&stash.created_at)
             ));
             // The id, so references between stashes in this archive can be pointed at
-            // the new ids an import gives them. A comment renders as nothing, so the
-            // document still reads cleanly, and older builds import it as invisible text.
-            out.push_str(&format!("{}{} -->\n\n", STASH_ID_MARKER, stash.id));
+            // the new ids an import gives them.
+            out.push_str(&format!("{}\n\n", marker(STASH_ID_MARKER, &stash.id)));
 
-            if !stash.content.trim().is_empty() {
-                out.push_str(stash.content.trim_end());
+            // Set off by one blank line on each side, which the importer takes away again.
+            // Everything in between is the user's text exactly as it is.
+            out.push_str(&stash.content);
+            out.push_str("\n\n");
+            if let Some(enhanced) = &stash.enhanced_content {
+                out.push_str(&format!("{}\n\n", marker(ENHANCED_MARKER, &stash.id)));
+                out.push_str(enhanced);
                 out.push_str("\n\n");
             }
+            out.push_str(&format!("{}\n\n", marker(STASH_END_MARKER, &stash.id)));
 
             let lines: Vec<String> = match archived {
                 Some(archived) => archived
@@ -430,13 +426,23 @@ fn strip_archive_prefix(name: &str) -> String {
     name.to_string()
 }
 
-/// Parse an exported document back into stashes.
-///
-/// Deliberately reproduces the previous parser's behaviour, quirks included: blank lines
-/// inside a stash's content are dropped, and a bare `---` ends the stash. Changing either
-/// would change how already-exported archives import, which is a separate decision.
 /// Opens the line under each stash heading that records the stash's id.
 const STASH_ID_MARKER: &str = "<!-- stash-id: ";
+
+/// Opens the line between a stash's text and the AI's version of it.
+const ENHANCED_MARKER: &str = "<!-- stash-enhanced: ";
+
+/// Opens the line after a stash's text.
+const STASH_END_MARKER: &str = "<!-- stash-end: ";
+
+/// A line that says something to the importer. A comment renders as nothing, so the document
+/// still reads cleanly, and older builds import it as invisible text.
+///
+/// Every one names its stash. A stash can hold the text of an exported document, and only its
+/// own markers may end it.
+fn marker(kind: &str, stash_id: &str) -> String {
+    format!("{}{} -->", kind, stash_id)
+}
 
 /// The id recorded on a marker line, if this is one.
 fn parse_stash_id_marker(line: &str) -> Option<&str> {
@@ -456,20 +462,22 @@ fn remap_references(stashes: &mut [StashItem], new_ids: &HashMap<String, String>
         return;
     }
     for stash in stashes.iter_mut() {
-        if !stash.content.contains("stash:") {
-            continue;
+        for text in std::iter::once(&mut stash.content).chain(&mut stash.enhanced_content) {
+            if !text.contains("stash:") {
+                continue;
+            }
+            for (old, new) in new_ids {
+                *text = text.replace(&format!("(stash:{})", old), &format!("(stash:{})", new));
+            }
         }
-        let mut content = stash.content.clone();
-        for (old, new) in new_ids {
-            content = content.replace(&format!("(stash:{})", old), &format!("(stash:{})", new));
-        }
-        stash.content = content;
     }
 }
 
+/// Parse an exported document back into stashes.
 fn parse_markdown(content: &str, context_id: &str) -> ParsedDocument {
+    let content = content.replace("\r\n", "\n");
     let mut metadata = ArchiveMetadata::default();
-    let mut body = content;
+    let mut body = content.as_str();
 
     if let Some(rest) = content.strip_prefix("---\n") {
         if let Some(end) = rest.find("\n---") {
@@ -481,111 +489,225 @@ fn parse_markdown(content: &str, context_id: &str) -> ParsedDocument {
         }
     }
 
-    let mut stashes: Vec<StashItem> = Vec::new();
-    let mut unreadable_dates = 0u32;
-
-    let mut current: Option<StashItem> = None;
-    let mut content_lines: Vec<String> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut in_attachments = false;
-    let mut section_completed = false;
-    let mut new_ids: HashMap<String, String> = HashMap::new();
-
-    // Close the stash under construction and push it.
-    macro_rules! flush {
-        () => {
-            if let Some(mut stash) = current.take() {
-                stash.content = content_lines.join("\n").trim().to_string();
-                stash.files = std::mem::take(&mut files);
-                stashes.push(stash);
-                content_lines.clear();
-            }
-        };
-    }
-
-    for line in body.lines() {
-        if let Some(section) = parse_section_header(line) {
-            flush!();
-            section_completed = section;
-            in_attachments = false;
-            continue;
-        }
-
-        if let Some(heading) = line.strip_prefix("### ") {
-            flush!();
-
-            let created_at = match parse_heading_date(heading) {
-                Some(instant) => time::to_canonical(&instant),
-                None => {
-                    unreadable_dates += 1;
-                    time::now_iso()
-                }
-            };
-
-            current = Some(StashItem {
-                id: Uuid::new_v4().to_string(),
-                content: String::new(),
-                enhanced_content: None,
-                files: Vec::new(),
-                attachments: Vec::new(),
-                created_at,
-                context_id: context_id.to_string(),
-                completed: section_completed,
-                completed_at: if section_completed {
-                    Some(time::now_iso())
-                } else {
-                    None
-                },
-                updated_at: None,
-                deleted: false,
-            });
-            content_lines.clear();
-            files.clear();
-            in_attachments = false;
-            continue;
-        }
-
-        if current.is_none() {
-            continue;
-        }
-
-        if content_lines.is_empty() {
-            if let (Some(old), Some(stash)) = (parse_stash_id_marker(line), current.as_ref()) {
-                new_ids.insert(old.to_lowercase(), stash.id.clone());
-                continue;
-            }
-        }
-
-        if line.starts_with("**Attachments:**") {
-            in_attachments = true;
-            continue;
-        }
-
-        if line == "---" {
-            in_attachments = false;
-            continue;
-        }
-
-        if in_attachments {
-            if let Some(name) = parse_attachment_line(line) {
-                files.push(name);
-            }
-            continue;
-        }
-
-        if !line.trim().is_empty() {
-            content_lines.push(line.to_string());
-        }
-    }
-
-    flush!();
-    remap_references(&mut stashes, &new_ids);
+    let lines: Vec<&str> = body.lines().collect();
+    let mut reader = StashReader {
+        context_id,
+        unreadable_dates: 0,
+    };
+    let stashes = if lines.iter().any(|l| parse_stash_id_marker(l).is_some()) {
+        reader.read_marked(&lines)
+    } else {
+        reader.read_unmarked(&lines)
+    };
 
     ParsedDocument {
         stashes,
         metadata,
-        unreadable_dates,
+        unreadable_dates: reader.unreadable_dates,
     }
+}
+
+/// Where a stash begins in a document that records ids: its heading, its id, and the line its
+/// text starts on.
+///
+/// The heading alone says nothing, because `### ` is also how people write headings in their
+/// notes. Taking every one for a new stash cut such a note into pieces on import.
+fn marked_heading<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, &'a str, usize)> {
+    let heading = lines[at].strip_prefix("### ")?;
+    let marker = next_text(lines, at + 1)?;
+    Some((heading, parse_stash_id_marker(lines[marker])?, marker + 1))
+}
+
+/// `## Active Stashes (N)` in a document that records ids: only right above a stash.
+fn marked_section(lines: &[&str], at: usize) -> Option<bool> {
+    let completed = parse_section_header(lines[at])?;
+    marked_heading(lines, next_text(lines, at + 1)?)?;
+    Some(completed)
+}
+
+/// The next line that is not blank.
+fn next_text(lines: &[&str], from: usize) -> Option<usize> {
+    (from..lines.len()).find(|&i| !lines[i].trim().is_empty())
+}
+
+/// Text as it was written, without the one blank line around it that sets it off.
+fn text_between(lines: &[&str]) -> String {
+    let lines = match lines {
+        ["", rest @ ..] => rest,
+        all => all,
+    };
+    let lines = match lines {
+        [rest @ .., ""] => rest,
+        all => all,
+    };
+    lines.join("\n")
+}
+
+/// The files an attachment list names, up to the `---` that ends the stash.
+fn listed_files(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .skip_while(|line| !line.starts_with("**Attachments:**"))
+        .take_while(|line| **line != "---")
+        .filter_map(|line| parse_attachment_line(line))
+        .collect()
+}
+
+struct StashReader<'a> {
+    context_id: &'a str,
+    unreadable_dates: u32,
+}
+
+impl StashReader<'_> {
+    fn stash(&mut self, heading: &str, completed: bool) -> StashItem {
+        let created_at = match parse_heading_date(heading) {
+            Some(instant) => time::to_canonical(&instant),
+            None => {
+                self.unreadable_dates += 1;
+                time::now_iso()
+            }
+        };
+        StashItem {
+            id: Uuid::new_v4().to_string(),
+            content: String::new(),
+            enhanced_content: None,
+            files: Vec::new(),
+            attachments: Vec::new(),
+            created_at,
+            context_id: self.context_id.to_string(),
+            completed,
+            completed_at: completed.then(time::now_iso),
+            updated_at: None,
+            deleted: false,
+        }
+    }
+
+    /// Read a document that records the stashes' ids.
+    fn read_marked(&mut self, lines: &[&str]) -> Vec<StashItem> {
+        let mut stashes = Vec::new();
+        let mut new_ids: HashMap<String, String> = HashMap::new();
+        let mut completed = false;
+        let mut at = 0;
+
+        while at < lines.len() {
+            if let Some(section) = marked_section(lines, at) {
+                completed = section;
+            }
+            let Some((heading, id, start)) = marked_heading(lines, at) else {
+                at += 1;
+                continue;
+            };
+            let mut stash = self.stash(heading, completed);
+            new_ids.insert(id.to_lowercase(), stash.id.clone());
+
+            let end_marker = marker(STASH_END_MARKER, id);
+            let end = (start..lines.len()).find(|&i| lines[i] == end_marker);
+            let next = (end.unwrap_or(start)..lines.len())
+                .find(|&i| marked_heading(lines, i).is_some() || marked_section(lines, i).is_some())
+                .unwrap_or(lines.len());
+
+            match end {
+                Some(end) => {
+                    let text = &lines[start..end];
+                    let enhanced_marker = marker(ENHANCED_MARKER, id);
+                    let enhanced = text.iter().position(|line| *line == enhanced_marker);
+                    stash.content = text_between(&text[..enhanced.unwrap_or(text.len())]);
+                    stash.enhanced_content = enhanced.map(|i| text_between(&text[i + 1..]));
+                    stash.files = listed_files(&lines[end + 1..next]);
+                }
+                None => (stash.content, stash.files) = split_unended(&lines[start..next]),
+            }
+            stashes.push(stash);
+            at = next;
+        }
+
+        remap_references(&mut stashes, &new_ids);
+        stashes
+    }
+
+    /// Read a document from before ids were recorded.
+    ///
+    /// Reproduces what the parser of that time did, quirks included: every `### ` starts a
+    /// stash, blank lines are dropped, and a bare `---` ends the text. Nothing in such a
+    /// document tells a heading in a note from one the exporter wrote.
+    fn read_unmarked(&mut self, lines: &[&str]) -> Vec<StashItem> {
+        let mut stashes: Vec<StashItem> = Vec::new();
+        let mut current: Option<StashItem> = None;
+        let mut content_lines: Vec<&str> = Vec::new();
+        let mut in_attachments = false;
+        let mut section_completed = false;
+
+        // Close the stash under construction and push it.
+        macro_rules! flush {
+            () => {
+                if let Some(mut stash) = current.take() {
+                    stash.content = content_lines.join("\n").trim().to_string();
+                    stashes.push(stash);
+                }
+                content_lines.clear();
+            };
+        }
+
+        for line in lines {
+            if let Some(section) = parse_section_header(line) {
+                flush!();
+                section_completed = section;
+                in_attachments = false;
+                continue;
+            }
+            if let Some(heading) = line.strip_prefix("### ") {
+                flush!();
+                current = Some(self.stash(heading, section_completed));
+                in_attachments = false;
+                continue;
+            }
+            let Some(stash) = current.as_mut() else {
+                continue;
+            };
+
+            if line.starts_with("**Attachments:**") {
+                in_attachments = true;
+            } else if *line == "---" {
+                in_attachments = false;
+            } else if in_attachments {
+                stash.files.extend(parse_attachment_line(line));
+            } else if !line.trim().is_empty() {
+                content_lines.push(line);
+            }
+        }
+
+        flush!();
+        stashes
+    }
+}
+
+/// The text and files of a stash from a version that recorded its id but not where its text
+/// ends. The exporter wrote the attachment list and a `---` last, so only the last of each
+/// is taken for its own.
+fn split_unended(lines: &[&str]) -> (String, Vec<String>) {
+    let trimmed = |lines: &[&str]| -> usize {
+        lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .map_or(0, |last| last + 1)
+    };
+    let mut end = trimmed(lines);
+    if end > 0 && lines[end - 1] == "---" {
+        end = trimmed(&lines[..end - 1]);
+    }
+
+    let list = lines[..end]
+        .iter()
+        .rposition(|line| line.starts_with("**Attachments:**"))
+        .filter(|&at| {
+            let mut rest = lines[at + 1..end].iter().peekable();
+            rest.peek().is_some() && rest.all(|line| line.starts_with("- "))
+        });
+    let files = list
+        .map(|at| listed_files(&lines[at..end]))
+        .unwrap_or_default();
+    let text = &lines[..list.unwrap_or(end)];
+    (text.join("\n").trim().to_string(), files)
 }
 
 /// `## Active Stashes (N)` / `## Completed Stashes (N)` → whether it is the completed one.
@@ -650,15 +772,17 @@ fn normalise(content: &str) -> String {
 
 /// Jaccard similarity over word sets - the same measure the webview used, moved here
 /// because it is quadratic in the number of stashes and was running on the UI thread.
-fn similarity(a: &str, b: &str) -> f64 {
-    let words_a: HashSet<&str> = a.split_whitespace().collect();
-    let words_b: HashSet<&str> = b.split_whitespace().collect();
-
-    let union = words_a.union(&words_b).count();
+fn similarity(a: &HashSet<&str>, b: &HashSet<&str>) -> f64 {
+    let shared = a.intersection(b).count();
+    let union = a.len() + b.len() - shared;
     if union == 0 {
         return 0.0;
     }
-    words_a.intersection(&words_b).count() as f64 / union as f64
+    shared as f64 / union as f64
+}
+
+fn words(text: &str) -> HashSet<&str> {
+    text.split_whitespace().collect()
 }
 
 fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> {
@@ -667,6 +791,8 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
         .map(|s| normalise(&s.content))
         .filter(|s| !s.is_empty())
         .collect();
+    // Once for each, not once for each pair.
+    let existing_words: Vec<HashSet<&str>> = existing_norm.iter().map(|s| words(s)).collect();
 
     parsed
         .iter()
@@ -675,9 +801,10 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
             if norm.is_empty() {
                 return false;
             }
-            existing_norm
+            let own_words = words(&norm);
+            existing_words
                 .iter()
-                .any(|other| *other == norm || similarity(&norm, other) > DUPLICATE_THRESHOLD)
+                .any(|other| similarity(&own_words, other) > DUPLICATE_THRESHOLD)
         })
         .map(|s| s.id.clone())
         .collect()
@@ -689,6 +816,37 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
 
 fn transfer_temp_root() -> PathBuf {
     get_app_dir().join("transfer")
+}
+
+/// Remove what imports have left behind: one that was under way when the app ended, or one an
+/// earlier version broke off. Only at startup, when none can be running.
+pub fn clear_leftovers() {
+    match fs::remove_dir_all(transfer_temp_root()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!("Could not remove the files of earlier imports: {}", e);
+        }
+        _ => {}
+    }
+}
+
+/// How much an archive may unpack to, so that a small one cannot fill the disk while it is
+/// only being looked at.
+struct ExtractLimits {
+    entries: usize,
+    bytes: u64,
+    /// For one file. A larger one is left out, and the preview names it.
+    file: u64,
+}
+
+impl ExtractLimits {
+    /// Text becomes a tenth of its size at best, and everything else hardly shrinks.
+    fn for_archive(size: u64) -> Self {
+        Self {
+            entries: 50_000,
+            bytes: size.saturating_mul(20).saturating_add(1024 * 1024 * 1024),
+            file: crate::net::MAX_ATTACHMENT_BYTES,
+        }
+    }
 }
 
 /// Reject an archive entry whose name would escape the directory it is extracted into.
@@ -726,17 +884,6 @@ pub async fn export_context_archive(
     dest_path: String,
 ) -> Result<ExportSummary, UiError> {
     crate::handover::check(&dest_path)?;
-    write_context_archive(state, context_id, stash_ids, include_attachments, dest_path).await
-}
-
-/// [`export_context_archive`] without the check, for callers that chose the path themselves.
-pub async fn write_context_archive(
-    state: State<'_, Arc<DbState>>,
-    context_id: String,
-    stash_ids: Vec<String>,
-    include_attachments: bool,
-    dest_path: String,
-) -> Result<ExportSummary, UiError> {
     let wanted: HashSet<String> = stash_ids.into_iter().collect();
 
     let (context, project_folder, stashes) = {
@@ -926,25 +1073,6 @@ pub async fn read_import_archive(
         .map(|e| e.eq_ignore_ascii_case("zip"))
         .unwrap_or(false);
 
-    // Inflating the archive to disk is blocking work, so it runs on the blocking pool.
-    let extract_dir = temp_dir.clone();
-    let markdown = tauri::async_runtime::spawn_blocking(move || -> Result<String, UiError> {
-        fs::create_dir_all(&extract_dir).map_err(|e| format!("Failed to prepare import: {}", e))?;
-        if is_zip {
-            extract_archive(&source, &extract_dir)
-        } else {
-            fs::read_to_string(&source)
-                .map_err(|e| format!("Failed to read file: {}", e))
-                .map_err(UiError::from)
-        }
-    })
-    .await
-    .map_err(|e| format!("Import task failed: {}", e))??;
-
-    let mut parsed = parse_markdown(&markdown, &context_id);
-    parsed.metadata.project_folder =
-        crate::project_folders::remember_import_folder(&token, parsed.metadata.project_folder);
-
     let existing = {
         let db = state.lock_db();
         db.get_stashes()
@@ -954,7 +1082,33 @@ pub async fn read_import_archive(
             .collect::<Vec<_>>()
     };
 
-    let duplicate_ids = find_duplicates(&parsed.stashes, &existing);
+    // Inflating the archive to disk and comparing every stash with every other is blocking
+    // work, so it runs on the blocking pool.
+    let extract_dir = temp_dir.clone();
+    let (mut parsed, duplicate_ids) = crate::utils::run_blocking(move || {
+        let read = || {
+            fs::create_dir_all(&extract_dir)
+                .map_err(|e| format!("Failed to prepare import: {}", e))?;
+            let size = fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+            if is_zip {
+                let limits = ExtractLimits::for_archive(size);
+                return extract_archive(&source, &extract_dir, &limits);
+            }
+            crate::net::check_attachment_size(&display_name(&source), size)?;
+            fs::read_to_string(&source).map_err(|e| format!("Failed to read file: {}", e).into())
+        };
+        // Whatever was unpacked before it went wrong is of no use to anyone.
+        let markdown: String = read().inspect_err(|_: &UiError| {
+            let _ = fs::remove_dir_all(&extract_dir);
+        })?;
+        let parsed = parse_markdown(&markdown, &context_id);
+        let duplicate_ids = find_duplicates(&parsed.stashes, &existing);
+        Ok((parsed, duplicate_ids))
+    })
+    .await?;
+
+    parsed.metadata.project_folder =
+        crate::project_folders::remember_import_folder(&token, parsed.metadata.project_folder);
 
     let missing_attachments = parsed
         .stashes
@@ -975,13 +1129,29 @@ pub async fn read_import_archive(
     })
 }
 
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Unpack a zip into `dest`, returning the markdown document it carried.
-fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
+fn extract_archive(source: &Path, dest: &Path, limits: &ExtractLimits) -> Result<String, UiError> {
     let file = fs::File::open(source).map_err(|e| format!("Failed to open archive: {}", e))?;
     let mut zip =
         zip::ZipArchive::new(file).map_err(|e| format!("Not a readable archive: {}", e))?;
 
     let mut markdown: Option<String> = None;
+    let too_much = || {
+        UiError::new(
+            "transfer.archive_too_large",
+            "This archive unpacks to more than Stashpad accepts",
+        )
+    };
+    if zip.len() > limits.entries {
+        return Err(too_much());
+    }
+    let mut left = limits.bytes;
 
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -995,10 +1165,17 @@ fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
         }
 
         if name.ends_with(".md") && markdown.is_none() {
+            // What comes out counts, not the size the archive claims.
             let mut text = String::new();
-            entry
+            let read = (&mut entry)
+                .take(limits.file.min(left) + 1)
                 .read_to_string(&mut text)
-                .map_err(|e| format!("Failed to read {}: {}", name, e))?;
+                .map_err(|e| format!("Failed to read {}: {}", name, e))?
+                as u64;
+            if read > limits.file.min(left) {
+                return Err(too_much());
+            }
+            left -= read;
             markdown = Some(text);
             continue;
         }
@@ -1017,7 +1194,20 @@ fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        let allowed = limits.file.min(left);
+        let written = std::io::copy(&mut (&mut entry).take(allowed + 1), &mut out)
+            .map_err(|e| e.to_string())?;
+        if written <= allowed {
+            left -= written;
+            continue;
+        }
+        if allowed < limits.file {
+            return Err(too_much());
+        }
+        log::warn!("[Import] leaving out a file of the archive that is too large to be attached");
+        drop(out);
+        fs::remove_file(&target).map_err(|e| e.to_string())?;
+        left = left.saturating_sub(written);
     }
 
     markdown
@@ -1033,6 +1223,7 @@ pub async fn commit_import(
     stashes: Vec<StashItem>,
     token: String,
 ) -> Result<u32, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
     // The token names a directory that is removed recursively at the end, so it has to be
     // the UUID `read_import_archive` issued - `..\..` would have deleted the home folder.
     // `discard_import` already checked this; this command did not.
@@ -1239,6 +1430,104 @@ mod tests {
         assert!(done.created_at.starts_with("2026-08-17T09:30:00"));
     }
 
+    /// Everything the format itself is made of, inside notes: headings, rules, an attachment
+    /// list, and a whole exported document.
+    #[test]
+    fn a_note_that_looks_like_the_format_survives_a_round_trip() {
+        let nested = build_markdown(
+            "Inner",
+            &metadata(),
+            &[stash("inner", "inside", "2026-08-16T10:00:00Z", false)],
+            None,
+            time::now(),
+        );
+        let texts = [
+            "# Plan\n\nfirst\n\n\nsecond\n\n---\n\n### Step\n\n## Active Stashes (3)\n\ndone",
+            "    indented code\n\n```\n---\n\n### no heading\n```\n",
+            "**Attachments:**\n- not a file\n\n---",
+            "",
+            &nested,
+        ];
+        let mut stashes: Vec<StashItem> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                stash(
+                    &format!("id-{i}"),
+                    text,
+                    &format!("2026-08-{}T10:00:00Z", 28 - i),
+                    i == 1,
+                )
+            })
+            .collect();
+        stashes[0].enhanced_content = Some("ACTION: x\n\n---\n\n### y".into());
+
+        let md = build_markdown("Work", &metadata(), &stashes, None, time::now());
+        for md in [md.clone(), md.replace('\n', "\r\n")] {
+            let mut parsed = parse_markdown(&md, "ctx").stashes;
+            parsed.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            let contents: Vec<&str> = parsed.iter().map(|s| s.content.as_str()).collect();
+            assert_eq!(contents, texts);
+            assert_eq!(parsed[0].enhanced_content, stashes[0].enhanced_content);
+            assert_eq!(parsed[1].enhanced_content, None);
+            assert!(parsed[1].completed);
+            assert!(parsed.iter().all(|s| s.files.is_empty()));
+        }
+    }
+
+    /// What the account export of the cloud holds for a context. The same file is among the
+    /// tests of `cloud/`, which writes it.
+    #[test]
+    fn a_context_from_the_account_export_is_read() {
+        let parsed = parse_markdown(include_str!("testdata/cloud_context_export.md"), "ctx");
+
+        assert_eq!(parsed.metadata.name, "Work: \"Q4\"");
+        assert_eq!(parsed.metadata.description, "Two\n---\nlines");
+        assert_eq!(parsed.metadata.rules.len(), 1);
+        assert_eq!(parsed.unreadable_dates, 0);
+        let [active, done] = &parsed.stashes[..] else {
+            panic!("{} stashes", parsed.stashes.len());
+        };
+        assert_eq!(active.content, "### A heading of my own\n\n---\n\n- a list");
+        assert_eq!(active.enhanced_content.as_deref(), Some("Rewritten"));
+        assert!(active.created_at.starts_with("2026-08-18T10:00:00"));
+        assert_eq!(
+            active.files,
+            ["attachments/00000000-0000-4000-8000-0000000000a1_a_b.png"]
+        );
+        assert!(done.completed);
+        // The reference follows the stash to its new id.
+        assert_eq!(
+            done.content,
+            format!("See [the other](stash:{})", active.id)
+        );
+    }
+
+    /// Written since ids are recorded, but before the end of a text was.
+    #[test]
+    fn an_archive_without_end_markers_keeps_its_text() {
+        let md = "# Work\n\nTotal stashes: 2\n\n---\n\n## Active Stashes (2)\n\n\
+                  ### 2026-08-18 10:00:00\n\n<!-- stash-id: a -->\n\nfirst\n\n---\n\n### Step\n\n\
+                  last\n\n**Attachments:**\n- [x.png](attachments/x.png)\n\n---\n\n\
+                  ### 2026-08-17 10:00:00\n\n<!-- stash-id: b -->\n\nsecond\n\n---\n\n";
+        let parsed = parse_markdown(md, "ctx").stashes;
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].content, "first\n\n---\n\n### Step\n\nlast");
+        assert_eq!(parsed[0].files, ["attachments/x.png"]);
+        assert_eq!(parsed[1].content, "second");
+    }
+
+    #[test]
+    fn an_archive_without_ids_is_read_as_before() {
+        let md = "# Work\n\n---\n\n## Completed Stashes (1)\n\n### 2026-08-18 10:00:00\n\n\
+                  first\n\nsecond\n\n**Attachments:**\n- a.txt\n\n---\n\n";
+        let parsed = parse_markdown(md, "ctx").stashes;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].content, "first\nsecond");
+        assert_eq!(parsed[0].files, ["a.txt"]);
+        assert!(parsed[0].completed);
+    }
+
     #[test]
     fn references_inside_the_archive_follow_their_targets_to_new_ids() {
         let a = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -1406,6 +1695,26 @@ old
     }
 
     #[test]
+    fn a_reference_out_of_the_archive_brings_no_file() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(ATTACHMENTS_DIR)).unwrap();
+        let outside = folder.path().join("outside.txt");
+        fs::write(&outside, b"private").unwrap();
+
+        let mut note = stash("s1", "text", "2026-08-18T10:00:00Z", false);
+        note.files = vec![
+            "attachments/../outside.txt".to_string(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        let mut placed = Vec::new();
+        let ready = place_import_files(vec![note], "c1", folder.path(), &mut placed).unwrap();
+        assert!(placed.is_empty() && ready[0].attachments.is_empty());
+        // Nor does the path itself get into the database.
+        assert!(ready[0].files.is_empty());
+        assert_eq!(ready[0].context_id, "c1");
+    }
+
+    #[test]
     fn the_archive_holds_every_file_it_links() {
         let dir = std::env::temp_dir().join(format!("stashpad-export-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1544,11 +1853,65 @@ old
     }
 
     #[test]
+    fn an_archive_cannot_unpack_to_more_than_it_may() {
+        let folder = tempfile::tempdir().unwrap();
+        let big = folder.path().join("big.bin");
+        fs::write(&big, vec![0u8; 5_000]).unwrap();
+        let archive = folder.path().join("export.zip");
+        let entry = |n: u32| {
+            let name = format!("{ATTACHMENTS_DIR}/{n}.bin");
+            (big.to_string_lossy().into_owned(), name)
+        };
+        write_zip(&archive, "# doc", &[entry(1), entry(2)]).unwrap();
+        let unpack = |entries, bytes, file| {
+            let dest = tempfile::tempdir().unwrap();
+            let limits = ExtractLimits {
+                entries,
+                bytes,
+                file,
+            };
+            extract_archive(&archive, dest.path(), &limits).map(|_| {
+                fs::read_dir(dest.path().join(ATTACHMENTS_DIR))
+                    .unwrap()
+                    .count()
+            })
+        };
+        assert_eq!(unpack(3, 20_000, 5_000).unwrap(), 2);
+        for refused in [unpack(2, 20_000, 5_000), unpack(3, 7_000, 5_000)] {
+            assert_eq!(refused.unwrap_err().code, "transfer.archive_too_large");
+        }
+        // One that is too large to be attached does not take the rest down with it.
+        assert_eq!(unpack(3, 20_000, 4_999).unwrap(), 0);
+    }
+
+    #[test]
     fn a_traversing_archive_entry_is_refused() {
         let base = Path::new("/tmp/import");
         assert!(safe_entry_path(base, "attachments/ok.png").is_some());
         assert!(safe_entry_path(base, "../../etc/passwd").is_none());
         assert!(safe_entry_path(base, "/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn unpacking_writes_nothing_outside_its_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.bin");
+        fs::write(&file, b"bytes").unwrap();
+        let archive = folder.path().join("export.zip");
+        let entry = |name: &str| (file.to_string_lossy().into_owned(), name.to_string());
+        let entries = [entry("../escaped.bin"), entry("attachments/kept.bin")];
+        write_zip(&archive, "# doc", &entries).unwrap();
+
+        let dest = folder.path().join("unpacked");
+        fs::create_dir(&dest).unwrap();
+        let limits = ExtractLimits {
+            entries: 10,
+            bytes: 1_000,
+            file: 1_000,
+        };
+        assert_eq!(extract_archive(&archive, &dest, &limits).unwrap(), "# doc");
+        assert!(dest.join("attachments/kept.bin").is_file());
+        assert!(!folder.path().join("escaped.bin").exists());
     }
 
     #[cfg(windows)]

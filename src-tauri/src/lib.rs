@@ -25,11 +25,14 @@ use active_win_pos_rs::get_active_window;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::Manager;
 
-mod account_export;
 mod ai;
 mod browser_drop;
+mod content;
 mod contexts;
+mod copy;
 pub mod db;
+mod downloads;
+mod drafts;
 mod e2ee;
 mod e2ee_enrol;
 mod e2ee_session;
@@ -40,22 +43,28 @@ mod keychain;
 mod localkey;
 mod logging;
 mod models;
+mod navigation_guard;
+mod net;
 mod project_digest;
 mod project_folders;
 mod settings;
 mod shortcuts;
+mod startup_failure;
+mod stash_ops;
 mod stashes;
 mod state;
 mod sync;
+mod sync_engine;
+mod sync_host;
 mod time;
 mod transfer;
 mod uierror;
 mod utils;
+mod window_frame;
 
 use db::DbManager;
 use models::{AppContext, Context};
 use settings::load_settings_from_disk;
-use stashes::perform_startup_cleanup;
 use state::{lock_or_recover, DbState, SettingsState, TrackerState, WsState};
 use utils::{
     apply_window_background, apply_window_effects_to_window, ensure_storage_ready, get_app_dir,
@@ -181,9 +190,13 @@ pub fn run() {
     let local_key_status = localkey::initialize();
     log::info!("Device key status at startup: {:?}", local_key_status);
 
+    let settings = load_settings_from_disk();
+
     // 2. Initialize DB
     let db_path = get_app_dir().join("stashpad.db");
-    let db_manager = DbManager::new(&db_path).expect("Failed to init DB");
+    let db_manager = DbManager::new(&db_path).unwrap_or_else(|e| {
+        startup_failure::cannot_open_database(&db_path, &e, settings.locale.as_deref())
+    });
 
     let db_state = Arc::new(DbState {
         db: Arc::new(Mutex::new(db_manager)),
@@ -191,7 +204,7 @@ pub fn run() {
 
     let tracker_state = Arc::new(Mutex::new(TrackerState::new()));
     let settings_state = Arc::new(SettingsState {
-        settings: Mutex::new(load_settings_from_disk()),
+        settings: Mutex::new(settings),
     });
 
     // 2b. First launch after the credential store started working: move the secrets out
@@ -202,13 +215,8 @@ pub fn run() {
         task_handle: Mutex::new(None),
     });
 
-    // Perform startup cleanup. Settings are copied out first so the two locks are never
-    // held at once - the same ordering every command uses.
-    {
-        let settings_snapshot = settings_state.lock_settings().clone();
-        let mut db_lock = db_state.lock_db();
-        perform_startup_cleanup(&mut db_lock, &settings_snapshot);
-    }
+    // The sync engine. Idle until the interface is up and asks for it.
+    sync_host::install(db_state.clone(), settings_state.clone(), ws_state.clone());
 
     let tracker_state_clone = tracker_state.clone();
     let settings_state_clone = settings_state.clone();
@@ -278,11 +286,12 @@ pub fn run() {
 
     // Clone for setup hook
     let settings_state_for_setup = settings_state.clone();
-    let settings_state_for_unlock = settings_state.clone();
+    let db_state_for_setup = db_state.clone();
 
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            log::info!("Single instance triggered: argv={:?}, cwd={:?}", argv, cwd);
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+            // Not what they are: after linking, the browser passes the sign-in code here.
+            log::info!("A second instance was started ({} arguments)", argv.len());
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
@@ -312,6 +321,18 @@ pub fn run() {
             logging::attach(logger, max_level);
             app.handle().plugin(log_plugin)?;
 
+            // Clear completed stashes. Only here: a second start of the app gets as far as the
+            // single-instance plugin, which runs before this, and used to clear the queue of
+            // the one that is open. Settings are copied out first so the two locks are never
+            // held at once - the same ordering every command uses.
+            {
+                let settings = settings_state_for_setup.lock_settings().clone();
+                stashes::tidy_up_at_startup(&db_state_for_setup, &settings);
+                transfer::clear_leftovers();
+            }
+
+            sync_host::attach(app.handle().clone());
+
             // Open this installation's copy of the content key, if there is one.
             //
             // The key is memory-only by design and has to be recovered on every start. Until
@@ -321,32 +342,7 @@ pub fn run() {
             // cannot read it", and the panel's answer was to type the recovery code. None of
             // that was needed: the device key was sitting in the credential store the whole
             // time.
-            //
-            // Spawned rather than awaited because it makes a network call, and a slow or
-            // absent connection must not hold up the window. A failure is logged and left:
-            // the panel still offers the recovery code for the cases this cannot cover, such
-            // as an installation that has never been approved.
-            {
-                let settings_for_unlock = settings_state_for_unlock.clone();
-                tauri::async_runtime::spawn(async move {
-                    match e2ee_enrol::unlock_this_installation(&settings_for_unlock).await {
-                        Ok(true) => log::info!("Content key opened from this installation's key"),
-                        // At `info`, not `debug`. The app ships `app_lib` at `Info`, so as
-                        // `debug` this branch said nothing at all - and it is the branch
-                        // that fires whenever the panel goes on to ask for a recovery code.
-                        // A startup that logs neither this nor an error is then the only
-                        // way to tell that the task did not run, which is a distinction
-                        // worth being able to make.
-                        Ok(false) => log::info!(
-                            "The server holds no key for this installation, so it cannot \
-                             read encrypted stashes yet - approve it from an installation \
-                             that can, or use the recovery code. (Expected when the account \
-                             is not encrypted.)"
-                        ),
-                        Err(e) => log::warn!("Could not open the content key at startup: {}", e),
-                    }
-                });
-            }
+            e2ee_enrol::unlock_in_background(&settings_state_for_setup);
 
             // Apply initial window effects based on saved settings
             let settings = settings_state_for_setup.lock_settings();
@@ -383,6 +379,17 @@ pub fn run() {
                         let check_updates_item = MenuItemBuilder::new(check_updates_label)
                             .id("check_for_updates")
                             .build(app)?;
+                        // Not the predefined item: that one ends the process on the spot,
+                        // without asking about text that has not been saved.
+                        let quit_label = match locale.as_deref() {
+                            Some("de") => "Stashpad beenden",
+                            Some("zh") => "退出 Stashpad",
+                            _ => "Quit Stashpad",
+                        };
+                        let quit_item = MenuItemBuilder::new(quit_label)
+                            .id("quit")
+                            .accelerator("Cmd+Q")
+                            .build(app)?;
                         let app_submenu = SubmenuBuilder::new(app, "stashpad")
                             .about(None)
                             .item(&check_updates_item)
@@ -393,7 +400,7 @@ pub fn run() {
                             .hide_others()
                             .show_all()
                             .separator()
-                            .quit()
+                            .item(&quit_item)
                             .build()?;
                         let edit_submenu = SubmenuBuilder::new(app, "Edit")
                             .undo()
@@ -425,12 +432,19 @@ pub fn run() {
                     }
                 }
 
-                // Emit Tauri event when "Check for Updates…" menu item is clicked
-                app.on_menu_event(|app, event| {
-                    if event.id().0 == "check_for_updates" {
+                // The two menu items of our own
+                app.on_menu_event(|app, event| match event.id().0.as_str() {
+                    "check_for_updates" => {
                         use tauri::Emitter;
                         let _ = app.emit("menu:check-for-updates", ());
                     }
+                    // Closing the only window ends the app, and the window asks first.
+                    "quit" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.close();
+                        }
+                    }
+                    _ => {}
                 });
 
                 apply_window_effects_to_window(&window, visual_effects_enabled, theme.as_deref());
@@ -458,14 +472,17 @@ pub fn run() {
         })
         .manage(tracker_state)
         .manage(db_state)
-        .manage(settings_state)
-        .manage(ws_state);
+        .manage(settings_state);
 
     builder
+        .plugin(navigation_guard::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_shell::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(window_frame::remembered_state())
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -511,27 +528,27 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             utils::get_previous_app_info,
             utils::get_smart_transfer_target,
-            stashes::save_stash,
-            stashes::save_stashes,
+            stashes::create_stash,
+            stashes::update_stash,
+            stashes::set_stash_completed,
+            stashes::move_stash,
+            stashes::duplicate_stash,
+            stashes::save_stash_order,
             transfer::export_context_archive,
             transfer::read_import_archive,
             transfer::commit_import,
             transfer::discard_import,
             stashes::load_stashes,
-            stashes::load_stashes_for_sync,
-            stashes::get_contexts_for_sync,
-            stashes::import_stashes,
-            stashes::claim_pending_stashes,
-            stashes::claim_pending_positions,
-            stashes::mark_positions_synced,
-            stashes::import_positions,
-            stashes::mark_stashes_synced,
+            drafts::load_drafts,
+            drafts::save_drafts,
             stashes::delete_stash,
+            stashes::complete_open_stashes,
             stashes::delete_completed_stashes,
-            stashes::write_reference_file,
+            copy::copy_stash,
             stashes::trigger_auto_cleanup,
             stashes::save_asset,
             stashes::save_asset_from_path,
+            stashes::attach_file,
             ai::ai_enhance,
             ai::ai_test_connection,
             stashes::delete_asset,
@@ -540,10 +557,11 @@ pub fn run() {
             utils::copy_to_clipboard,
             utils::read_clipboard_text,
             utils::start_drag,
-            utils::get_device_name,
             utils::get_device_id,
             settings::get_settings,
             settings::save_settings,
+            settings::save_video_volume,
+            settings::remove_api_key,
             settings::cloud_logout,
             localkey::local_key_status,
             localkey::local_key_is_remembered,
@@ -551,9 +569,11 @@ pub fn run() {
             localkey::set_local_passphrase,
             localkey::set_local_key_remembered,
             localkey::decline_local_key,
+            localkey::forget_local_passphrase,
             e2ee_enrol::e2ee_status,
             e2ee_enrol::e2ee_register_device,
             e2ee_enrol::e2ee_enable,
+            e2ee_enrol::e2ee_reissue_recovery,
             e2ee_enrol::e2ee_approve_device,
             e2ee_enrol::e2ee_recover,
             e2ee_enrol::e2ee_acknowledge_recovery,
@@ -561,20 +581,15 @@ pub fn run() {
             e2ee_enrol::e2ee_conversion_progress,
             e2ee_enrol::e2ee_seal,
             e2ee_enrol::e2ee_create_access_key,
-            account_export::read_account_export,
-            account_export::import_account_export,
-            account_export::export_whole_account,
             handover::pick_files,
             handover::pick_save_path,
             handover::read_handed_over_file,
             handover::file_size,
             utils::is_windows_10,
             contexts::get_contexts,
-            contexts::save_contexts,
-            contexts::save_context,
-            contexts::import_contexts,
-            contexts::claim_pending_contexts,
-            contexts::mark_contexts_synced,
+            contexts::create_context,
+            contexts::update_context,
+            contexts::mark_context_used,
             contexts::delete_context,
             project_folders::get_context_folders,
             project_folders::pick_context_folder,
@@ -598,13 +613,12 @@ pub fn run() {
             utils::create_system_prompt_file,
             utils::open_system_prompt_file,
             sync::exchange_link_code_api,
-            sync::sync_stashes_api,
-            sync::sync_contexts_api,
-            sync::upload_attachment_to_cloud,
-            sync::convert_attachments_to_encrypted,
-            sync::download_attachment_from_cloud,
-            sync::connect_websocket,
-            sync::disconnect_websocket,
+            sync_host::cloud_sync_start,
+            sync_host::cloud_sync_status,
+            sync_host::cloud_sync_now,
+            sync_host::cloud_sync_authenticated,
+            sync_host::attachment_downloads,
+            sync_host::request_attachment,
             utils::get_installation_source,
             logging::log_frontend,
             browser_drop::read_dropped_image,

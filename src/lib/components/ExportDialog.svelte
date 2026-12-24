@@ -4,12 +4,12 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { _, locale } from "$lib/i18n";
     import { compareTimestamps, localTimeZone, now } from "$lib/utils/time";
     import { portal } from "$lib/actions/portal";
     import { trapFocus } from "$lib/actions/trapFocus";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-    import { attachmentSync } from "$lib/stores/attachment-sync.svelte";
     import { errorCode, errorText } from "$lib/errors";
     import type { Context, StashItem } from "$lib/types";
     import { getRelativeTime } from "$lib/utils/date";
@@ -22,12 +22,12 @@
         context,
         stashes,
         onClose,
-    } = $props<{
+    }: {
         open: boolean;
         context: Context;
         stashes: StashItem[];
         onClose: () => void;
-    }>();
+    } = $props();
 
     // Track selected stashes - active stashes checked by default, completed unchecked
     const adapter = new DesktopStorageAdapter();
@@ -222,7 +222,7 @@
                 const ids = missingAttachmentIds(e);
                 if (ids.length === 0) throw e;
                 isDownloading = true;
-                await Promise.all(ids.map((id) => attachmentSync.request(id, "")));
+                await Promise.all(ids.map((id) => adapter.requestAttachment(id)));
                 isDownloading = false;
                 await run();
             }
@@ -256,7 +256,7 @@
     }
 
     function handleKeydown(event: KeyboardEvent) {
-        if (open && event.key === "Escape") {
+        if (open && event.key === "Escape" && !isComposing(event)) {
             event.preventDefault();
             handleClose();
         }
@@ -303,7 +303,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[100] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -528,7 +528,7 @@
                         {#if isCalculatingSize}
                             <span
                                 class="text-xs text-muted-foreground animate-pulse"
-                                >{$_("common.calculating")}...</span
+                                >{$_("header.calculating")}</span
                             >
                         {:else if selectedIds.size > 0}
                             <span class="text-xs text-muted-foreground">

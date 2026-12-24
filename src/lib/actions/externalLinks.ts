@@ -14,38 +14,31 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import { log } from "$lib/utils/log";
-/**
- * Check whether the given URL string is an external link (http/https).
- */
-function isExternalUrl(url: string): boolean {
-    return url.startsWith("http://") || url.startsWith("https://");
-}
+/** What the system may open: a page, a mail or a call. */
+const OPENED_OUTSIDE = new Set(["http:", "https:", "mailto:", "tel:"]);
 
 /**
- * Walk up the DOM tree from the event target to find the nearest `<a>` element
- * within the action's root node.
- */
-function findAnchorElement(
-    target: EventTarget | null,
-    root: HTMLElement,
-): HTMLAnchorElement | null {
-    let el = target as HTMLElement | null;
-    while (el && el !== root) {
-        if (el.tagName === "A") {
-            return el as HTMLAnchorElement;
-        }
-        el = el.parentElement;
-    }
-    return null;
-}
-
-/**
- * Svelte action that intercepts clicks on external `<a>` links.
+ * The address of a link if the system may open it, or null.
  *
- * - **Always** prevents the default navigation for external URLs (they should
- *   never navigate inside the Tauri webview).
- * - Opens the link in the system's default browser only when the platform
+ * Read by the URL parser the browser itself uses. A comparison of the text missed
+ * `HTTPS://example.com`, `https:/example.com` and a scheme with a tab in it, and a click on
+ * one of those replaced the app with the page. Without a scheme it would point into the app.
+ */
+export function outsideAddress(href: string): string | null {
+    if (!URL.canParse(href)) return null;
+    const url = new URL(href);
+    return OPENED_OUTSIDE.has(url.protocol) ? url.href : null;
+}
+
+/**
+ * Svelte action for text that can contain links nobody vouches for.
+ *
+ * - **No** link in it ever navigates the window, whatever it points at.
+ * - One to an address outside opens in the system's browser, and only while the platform's
  *   modifier key is held (**Cmd** on macOS / **Ctrl** on Windows & Linux).
+ *
+ * Should text ever be shown without this, the window still refuses to leave the app: see
+ * `navigation_guard.rs`.
  *
  * Usage:
  * ```svelte
@@ -55,35 +48,28 @@ function findAnchorElement(
  * ```
  */
 export function externalLinks(node: HTMLElement) {
-    /**
-     * Handle click events on external links.
-     * Prevents default navigation and opens the URL via Tauri opener when
-     * the correct modifier key is held.
-     */
     function handleClick(e: MouseEvent) {
-        const anchor = findAnchorElement(e.target, node);
-        if (!anchor) return;
-
-        const href = anchor.getAttribute("href");
-        if (!href || !isExternalUrl(href)) return;
-
-        // Always prevent in-webview navigation for external links
+        const anchor = (e.target as Element | null)?.closest?.("a");
+        if (!anchor || !node.contains(anchor)) return;
         e.preventDefault();
-        e.stopPropagation();
 
-        // Open in default browser only when Cmd (macOS) / Ctrl (Win/Linux) is held
-        if (e.metaKey || e.ctrlKey) {
-            openUrl(href).catch((err) => {
-                log.error("Failed to open external URL:", href, err);
-            });
+        const address = outsideAddress(anchor.getAttribute("href") ?? "");
+        if (!address) return;
+        e.stopPropagation();
+        if (e.type === "click" && (e.metaKey || e.ctrlKey)) {
+            // Not the address in the log: it is part of a stash.
+            openUrl(address).catch((err) => log.error("Failed to open a link:", err));
         }
     }
 
     node.addEventListener("click", handleClick);
+    // The middle button, which would open a window of its own.
+    node.addEventListener("auxclick", handleClick);
 
     return {
         destroy() {
             node.removeEventListener("click", handleClick);
+            node.removeEventListener("auxclick", handleClick);
         },
     };
 }

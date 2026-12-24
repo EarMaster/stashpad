@@ -12,16 +12,13 @@
     "madeWith": "Made with Tauri and Svelte 5"
   },
   "common": {
-    "back": "Back",
     "save": "Save",
     "cancel": "Cancel",
     "delete": "Delete",
     "edit": "Edit",
-    "copy": "Copy",
     "copied": "Copied!",
     "clear": "Clear",
     "remove": "Remove",
-    "add": "Add",
     "loading": "Loading…",
     "active": "Active",
     "default": "Default",
@@ -30,7 +27,9 @@
     "minimize": "Minimize",
     "current": "Current",
     "imported": "Imported",
-    "select": "Select…"
+    "select": "Select…",
+    "previous": "Previous",
+    "next": "Next"
   },
   "header": {
     "autoContext": "Auto Context",
@@ -43,7 +42,6 @@
   "settings": {
     "title": "Settings",
     "backToStash": "Back to Stash",
-    "loadingSettings": "Loading settings…",
     "contextManagement": {
       "title": "Context Management",
       "manageContexts": "Manage Contexts",
@@ -61,8 +59,7 @@
       "language": {
         "label": "Language",
         "description": "Select your preferred language",
-        "automatic": "Automatic",
-        "automaticDescription": "Use system language settings"
+        "automatic": "Automatic"
       },
       "newStashPosition": {
         "label": "New Stash Position",
@@ -124,14 +121,15 @@
       },
       "clickToSet": "Click to set…",
       "pressShortcut": "Press shortcut…",
-      "clearShortcut": "Clear shortcut"
+      "clearShortcut": "Clear shortcut",
+      "needsModifier": "Add Ctrl or Alt…"
     },
     "clearCompleted": {
       "label": "Auto Clear Completed",
       "description": "Automatically remove completed stashes",
       "never": "Never",
       "onClose": "On Restart",
-      "afterNDays": "After {days} days",
+      "afterNDays": "{days, plural, one {After # day} other {After # days}}",
       "referencedHint": "Completed stashes that an open stash still references are kept until that stash is completed too."
     },
     "clearCompletedDays": {
@@ -159,18 +157,18 @@
         "description": "Your API key (optional)",
         "show": "Show API key",
         "hide": "Hide API key",
-        "savedPlaceholder": "Saved - type to replace"
+        "savedPlaceholder": "Saved - type to replace",
+        "remove": "Remove the saved API key"
       },
       "model": {
         "label": "Model Name",
-        "description": "The specific model to use (e.g., gpt-4o-mini)."
+        "description": "The specific model to use (e.g., gpt-4o-mini).",
+        "azure": "The name of your own deployment in Azure, which need not be the name of the model."
       },
       "systemPrompt": {
         "label": "System Prompt",
         "description": "The instructions used for AI enhancement. These are stored in an external file for easy editing.",
         "edit": "Edit Prompt File",
-        "create": "Create and Open",
-        "fallbackHint": "Using default fallback prompt. Create the file to customize instructions.",
         "reloaded": "System prompt reloaded from disk"
       },
       "appleIntelligence": {
@@ -178,8 +176,7 @@
       },
       "testConnection": "Test Connection",
       "testSuccess": "Connection successful!",
-      "testFailed": "Connection failed: {error}",
-      "corsHint": "(Check if 'Cross-Origin (CORS)' is enabled in LM Studio settings)"
+      "testFailed": "Connection failed: {error}"
     },
     "updates": {
       "checkForUpdates": "Check for Updates…",
@@ -211,12 +208,16 @@
         "freeNote": "Cloud sync requires a subscription",
         "free": "Free",
         "upgrade": "Upgrade",
-        "manage": "Manage"
+        "manage": "Manage",
+        "trialing": "Trial",
+        "past_due": "Payment overdue",
+        "paused": "Paused, nothing is synced",
+        "canceled": "Cancelled"
       },
       "usage": {
-        "attachments": "{count} attachments",
+        "attachments": "{count, plural, one {# attachment} other {# attachments}}",
         "records": "{stashes} stashes, {contexts} contexts",
-        "overQuota": "You are over your storage allowance. Nothing is blocked, but please remove attachments you no longer need."
+        "overQuota": "You are over your storage allowance. Text goes on syncing, new attachments do not. Remove attachments you no longer need to make room."
       },
       "title": "Cloud Sync",
       "beta": {
@@ -224,18 +225,9 @@
         "description": "Cloud sync is still in closed beta and will be available soon. Join the waitlist to get early access.",
         "waitlist": "Join the waitlist"
       },
-      "enable": {
-        "label": "Enable Cloud Sync",
-        "description": "Synchronize your stashes and contexts across devices"
-      },
-      "endpoint": {
-        "label": "API Endpoint",
-        "description": "The root API endpoint for the cloud service"
-      },
       "auth": {
         "login": "Login with GitHub",
         "logout": "Logout",
-        "loggedInAs": "Logged in as {email}",
         "status": "Cloud Sync",
         "authenticated": "Active",
         "notAuthenticated": "Not enabled",
@@ -255,13 +247,18 @@
         "syncError": "Sync failed",
         "attachmentUploadFailed": "Could not upload {fileName} — trying again in {minutes} min",
         "attachmentUploadFailedMany": "Could not upload {fileName} and {count} more — trying again in {minutes} min",
+        "changesRefused": "The server did not accept {count, plural, one {# change, which is} other {# changes, which are}} only on this device",
+        "recordsUnreadable": "{count, plural, one {# entry} other {# entries}} in the cloud cannot be decrypted on this device",
         "sessionExpired": "Session expired",
-        "loginAgain": "Log In Again",
+        "loginAgain": "Log in again",
         "logoutConfirm": {
           "title": "Sign out?",
           "description": "Sync stops on this device. Your stashes stay here.",
           "keepFolders": "Keep the project folders linked to your contexts on this device"
-        }
+        },
+        "syncNow": "Sync now",
+        "serverError": "The server did not answer properly. Try again, or enter the code by hand.",
+        "linkFailed": "The account could not be linked"
       }
     }
   },
@@ -280,7 +277,12 @@
     "unlockAction": "Unlock",
     "workLocally": "Work locally without one",
     "rememberedNotice": "Passphrase remembered on this machine — recoverable by anyone with access to your user account.",
-    "forgetRemembered": "Ask for it again at startup"
+    "forgetRemembered": "Ask for it again at startup",
+    "lockedNotice": "The passphrase for this installation has not been entered, so cloud sync and the AI provider key are not available.",
+    "forgotten": "Forgotten?",
+    "notNow": "Continue without it for now",
+    "forgetWarning": "Stashpad then forgets this passphrase and everything it protects: your cloud sign-in, the key of your AI provider and this installation's encryption key. Your stashes stay where they are. Afterwards you can set a new passphrase and sign in again. If your account is encrypted, this installation has to be approved again, or you use your recovery code.",
+    "forgetAction": "Start over without it"
   },
   "encryption": {
     "title": "Encryption",
@@ -300,9 +302,14 @@
     "recoveryIntro": "Write this down now, or put it in your password manager. It is shown once and cannot be shown again.",
     "recoveryWarning": "If you lose every installation and this code, your stashes cannot be recovered — not by you, and not by us. There is no exception we could make.",
     "copyCode": "Copy the recovery code",
-    "typeBackLabel": "Type the last group ({group}) to confirm you have it",
-    "typeBackMismatch": "That is not the last group of the code. Check what you wrote down.",
+    "typeBackLabel": "Now type the marked group from what you saved. It is number {number} after {prefix}.",
+    "typeBackMismatch": "That is not the group asked for. Check what you wrote down.",
     "confirmWrittenDown": "I have written it down",
+    "codeUnconfirmed": "You have not confirmed your recovery code yet, and nothing is synced until you do. The code from last time cannot be shown again, so make a new one. It replaces the old one.",
+    "newCode": "Make a new recovery code",
+    "leaveTitle": "Leave without confirming the code?",
+    "leaveDescription": "The recovery code disappears when you leave, and nothing is synced until you confirm one. You can make a new one here later.",
+    "leaveConfirm": "Leave",
     "converting": "Encrypting your stashes. {count} still to go — you can keep working, and it carries on where it left off if you close the app.",
     "convertingDone": "Everything is encrypted. Finish to seal the account.",
     "progressLabel": "Encryption progress",
@@ -319,9 +326,13 @@
     "confirmMatchHint": "If they differ, do not approve — someone else may be trying to get in.",
     "approve": "Approve this installation",
     "thisInstallation": "This installation",
-    "activeCount": "{count} installation(s) can read your stashes."
+    "activeCount": "{count, plural, one {# installation} other {# installations}} can read your stashes.",
+    "confirmCode": "Confirm",
+    "showCodeAgain": "Show the code again"
   },
   "contexts": {
+    "saveFailed": "The context could not be saved",
+    "deleteFailed": "The context could not be deleted",
     "title": "Contexts",
     "defaultContext": "Default",
     "back": "Back",
@@ -339,7 +350,6 @@
     "deleteConfirmMany": "Its {count} stashes are deleted with it.",
     "autoSwitchRules": "Auto-Switch Rules",
     "noRules": "No rules defined. This context will only be active if selected manually.",
-    "noContexts": "No custom contexts defined. Stashes will go to \"Default\".",
     "description": {
       "label": "Description",
       "placeholder": "Describe the project. Provide information about your project, your tech stack, conventions, etc.. This will be especially helpful if you use AI enhancement."
@@ -382,12 +392,12 @@
       "duplicateTooltip": "This stash appears to be a duplicate of an existing one",
       "noStashesFound": "No stashes found in this file.",
       "import": "Import Selected",
-      "selectedCount": "{count} stashes selected",
       "conflictTitle": "Metadata Conflict",
       "conflictDescription": "The imported context has different metadata than your current context. Please choose which values to keep.",
       "confirmImport": "Confirm Import",
       "fileFilter": "Stashpad export",
       "readFailed": "This file could not be read.",
+      "projectFolder": "Links this context to the project folder {path}",
       "importFailed": "The import failed. Nothing was imported.",
       "missingAttachments": "{count} attachment(s) this file links to are not in it and will be skipped: {names}"
     },
@@ -405,7 +415,6 @@
     "stats": {
       "stash": "stash",
       "stashes": "stashes",
-      "storage": "storage used",
       "used": "used",
       "lastUsed": "last used"
     },
@@ -435,6 +444,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "The stash could not be copied",
+    "moveFailed": "The stash could not be moved",
     "searchPlaceholder": "Search contexts…",
     "selectContext": "Select Context",
     "switchContext": "Switch Context",
@@ -470,10 +481,11 @@
     "noActiveStashesFound": "No active stashes found matching filters.",
     "restoreOrder": "Restore manual order",
     "completeAll": "Complete all",
-    "completeAllConfirm": "Are you sure you want to complete all active stashes in this context?",
+    "completeAllConfirm": "Complete {count, plural, one {the open stash} other {all # open stashes}} in “{name}”?",
     "sortOldest": "Date: Oldest first",
     "sortNewest": "Date: Newest first",
     "stashAdded": "Stash added",
+    "clearCompletedConfirm": "Delete {count, plural, one {the completed stash} other {all # completed stashes}} in “{name}”?",
     "filterStashes": "Filter stashes",
     "search": {
       "open": "Search ({shortcut})",
@@ -500,6 +512,7 @@
     }
   },
   "stashCard": {
+    "saveFailed": "The change could not be saved",
     "showMore": "Show more",
     "showLess": "Show less",
     "emptyStash": "-- empty --",
@@ -508,9 +521,7 @@
     "copied": "Copied!",
     "restoreToActive": "Restore to active queue",
     "markAsCompleted": "Mark as completed",
-    "dragToAIContext": "Drag to AI Context",
     "dragAllAttachments": "Drag all attachments",
-    "editPlaceholder": "Edit stash content…",
     "copyToClipboard": "Copy to clipboard",
     "editContent": "Edit content",
     "moveToTop": "Move to top",
@@ -520,9 +531,6 @@
     "deleteStashConfirm": "Delete this stash?",
     "shiftClickDelete": "Shift+Click to skip confirmation",
     "dragToReorder": "Drag to reorder",
-    "limitExceeded": "Limit Exceeded",
-    "fileTooLarge": "File too large. Maximum size is {limit}.",
-    "stashSizeExceeded": "Total stash size limit ({limit}) exceeded.",
     "enhanceWithAI": "Enhance with AI",
     "enhancing": "Enhancing…",
     "enhanceError": "Failed to enhance: {error}",
@@ -531,9 +539,16 @@
     "viewEnhanced": "View enhanced",
     "regenerateEnhanced": "Regenerate",
     "removeEnhanced": "Remove enhanced version",
-    "contentEdited": "Original content was edited. Regenerate enhanced version?",
     "regenerate": "Regenerate",
-    "keepEnhanced": "Keep current"
+    "conflict": {
+      "title": "Changed in the meantime",
+      "description": "While you were editing it, this stash was changed elsewhere: on another device or by an assistant. If you save, your text replaces this one. To keep it, go back and cancel your edit.",
+      "overwrite": "Replace it",
+      "keepEditing": "Keep editing"
+    },
+    "enhanced": "Enhanced",
+    "original": "Original",
+    "copyFailed": "The stash could not be copied"
   },
   "stashRef": {
     "stateOpen": "Open",
@@ -545,12 +560,14 @@
     "clearReferenced": "Some of them are still referenced by other stashes."
   },
   "editor": {
+    "saveFailed": "The stash could not be saved",
     "referenceStash": "Reference a stash",
-    "placeholder": "Type your stash here… (Cmd+Enter to save)",
+    "placeholder": "Type your stash here… ({shortcut} to save)",
     "addStash": "Stash",
     "saving": "Saving…",
     "dropFiles": "Drop attachment(s) to stash",
     "dragFilesHere": "or drag attachments here…",
+    "addingFiles": "Adding {count, plural, one {# attachment} other {# attachments}}…",
     "addFile": "Add attachments",
     "selectFilesTitle": "Select files to attach",
     "removeFile": "Remove file",
@@ -598,11 +615,11 @@
   },
   "filePreview": {
     "clickToPreview": "Click to preview attachment",
-    "dragOrClickToPreview": "Drag to export, click to preview",
     "openLocation": "Open location",
     "unsupportedType": "Preview not available for this attachment type",
     "videoNotSupported": "Your browser does not support video playback",
-    "selectLanguage": "Select language for syntax highlighting"
+    "selectLanguage": "Select language for syntax highlighting",
+    "failed": "This file could not be opened"
   },
   "attachments": {
     "syncing": "Syncing {name} from cloud…",
@@ -620,23 +637,31 @@
     "updateExternally": "This copy of Stashpad is managed outside the app. Update it the way you installed it."
   },
   "errors": {
+    "stash": {
+      "gone": "This stash no longer exists. It may have been deleted on another device.",
+      "context_gone": "This context no longer exists. It may have been deleted on another device."
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad has nowhere safe on this machine to keep an encryption key. Set a device passphrase under Settings, or use a machine with a system keychain.",
       "device_key_unopenable": "This installation's key could not be opened on this machine.",
-      "device_key_damaged": "This installation's key is damaged. Approve this machine again from one that can already read your stashes, or use your recovery code.",
+      "key_changed": "The server sent a different key than the one your account has, so Stashpad does not use it and does not sync. If you do not know why, please contact us. Your recovery code also lets this installation back in.",
       "device_key_wrong_size": "That installation published a key of the wrong size, so it was not approved.",
       "fingerprint_mismatch": "The codes do not match. That installation shows {shown}, so do not approve it.",
       "not_encrypted": "This account is not encrypted.",
+      "locked": "This installation cannot read your encrypted stashes yet, so it does not sync. Approve it from one that can, or use your recovery code.",
       "attachment_truncated": "This file is incomplete and cannot be opened.",
       "attachment_undecryptable": "This file could not be decrypted.",
       "wrong_account_key": "That key does not belong to this account.",
+      "proof_required": "Only an app that can read this account may do this. Unlock this installation first.",
+      "device_key_changed": "That installation has another key now. Compare the codes again.",
       "recovery_code_malformed": "That does not look like a recovery code. One starts with SP1- and has thirteen groups after it.",
       "recovery_code_typo": "That recovery code has a typo in it. Check it and try again.",
       "recovery_code_length": "A recovery code has {expected} characters after SP1-, and this one has {actual}.",
       "recovery_code_wrong_account": "That recovery code does not belong to this account."
     },
     "transfer": {
-      "attachments_missing": "{count} attachment(s) are not on this device and could not be fetched: {names}"
+      "attachments_missing": "{count} attachment(s) are not on this device and could not be fetched: {names}",
+      "archive_too_large": "This archive unpacks to more than Stashpad accepts, so it was not opened."
     },
     "localkey": {
       "passphrase_empty": "The passphrase cannot be empty.",
@@ -654,7 +679,21 @@
     },
     "cloud": {
       "subscription_required": "Cloud Sync needs a subscription. You can upgrade under Settings.",
-      "storage_full": "Your cloud storage is full. Remove attachments or upgrade to add more."
+      "recovery_unconfirmed": "Nothing is synced until you confirm your recovery code. Go to Encryption in the settings.",
+      "changes_refused": "The server did not accept some of your changes, so they are only on this device.",
+      "unreachable": "Stashpad Cloud cannot be reached right now. Check your connection and try again.",
+      "attachment_removed": "This attachment was removed on another device.",
+      "storage_full": "Your cloud storage is full, so new attachments stay on this device. Text goes on syncing. Remove attachments you no longer need to make room."
+    },
+    "ai": {
+      "cut_off": "The AI provider stopped before the text was finished, because it became too long. Nothing was changed."
+    },
+    "attachment": {
+      "too_large": "{name} is too large. A file can have up to {limit}."
+    },
+    "settings": {
+      "not_saved": "Your change works for now but could not be saved, so it will be gone after a restart: {reason}",
+      "key_not_removed": "The key could not be removed from this computer's credential store. Try again."
     }
   },
   "fileRef": {

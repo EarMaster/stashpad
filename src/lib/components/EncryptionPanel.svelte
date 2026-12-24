@@ -18,7 +18,8 @@ See the GNU Affero General Public License for more details.
 
     Four states, and the panel shows exactly one:
       off        - offer to turn it on, with what it costs stated before the button
-      recovery   - the code, shown once, with a forced type-back before anything converts
+      recovery   - the code, shown once, then hidden and a part of it asked for before anything
+                   converts
       converting - progress, and the button that finishes
       sealed     - the installation list, and the way to let another machine in
 
@@ -36,6 +37,14 @@ See the GNU Affero General Public License for more details.
     import DeviceKeyPrompt from "./DeviceKeyPrompt.svelte";
     import { errorText } from "$lib/errors";
 
+    let {
+        unconfirmedCode = $bindable(false),
+    }: {
+        /// Whether a recovery code is on screen that nobody has confirmed yet. It is gone for
+        /// good once this panel is.
+        unconfirmedCode?: boolean;
+    } = $props();
+
     const adapter = new DesktopStorageAdapter();
 
     /// What the panel is polling for, when it is polling at all.
@@ -49,6 +58,8 @@ See the GNU Affero General Public License for more details.
     // the point and has to be said on screen rather than discovered.
     let freshCode = $state("");
     let typeBack = $state("");
+    /// Which group of the code is asked for, or null while the code is on screen.
+    let askedGroup = $state<number | null>(null);
     // The sweep is carried by ordinary syncs, so nothing tells this panel when it moves.
     // It used to hold the one-off return of e2eeStartConversion, which meant the figure
     // froze at whatever the corpus was when conversion began and read 0 after a reload.
@@ -96,9 +107,18 @@ See the GNU Affero General Public License for more details.
     const pending = $derived(status?.devices.filter((d) => d.status === "pending") ?? []);
     const active = $derived(status?.devices.filter((d) => d.status === "active") ?? []);
 
-    /// The last group of the code, which is what the type-back asks for. Enough to show the
-    /// user actually has it in front of them without making them retype fifty characters.
-    const expectedGroup = $derived(freshCode.split("-").pop() ?? "");
+    /// The first one is the same in every code.
+    const codeGroups = $derived(freshCode.split("-"));
+
+    /// Nothing is encrypted, and so nothing is synced, before the code is confirmed. Without
+    /// one on screen the only way on is a new one.
+    const needsNewCode = $derived(
+        status?.state === "migrating" && status.unlocked && !status.recoveryAcknowledged,
+    );
+
+    $effect(() => {
+        unconfirmedCode = freshCode !== "";
+    });
 
     onMount(refresh);
 
@@ -216,8 +236,34 @@ See the GNU Affero General Public License for more details.
         });
     }
 
-    async function confirmWrittenDown() {
-        if (typeBack.trim().toUpperCase() !== expectedGroup.toUpperCase()) {
+    async function reissueCode() {
+        await run(async () => {
+            freshCode = await adapter.e2eeReissueRecovery();
+        });
+    }
+
+    /// Hides the code and asks for one of its groups, another one each time. Asked for with the
+    /// code still in sight, or by name, it only proved that someone can type.
+    function askForGroup() {
+        const random = crypto.getRandomValues(new Uint32Array(1))[0];
+        askedGroup = 1 + (random % (codeGroups.length - 1));
+        typeBack = "";
+        error = "";
+    }
+
+    function showCodeAgain() {
+        askedGroup = null;
+        error = "";
+    }
+
+    /// As the backend reads a code: no O, I or L is ever in one, so they are a 0 and a 1.
+    const asWritten = (group: string) =>
+        group.trim().toUpperCase().replaceAll("O", "0").replace(/[IL]/g, "1");
+
+    async function confirmWrittenDown(event: Event) {
+        event.preventDefault();
+        if (askedGroup === null) return;
+        if (asWritten(typeBack) !== asWritten(codeGroups[askedGroup])) {
             error = $_("encryption.typeBackMismatch");
             return;
         }
@@ -226,6 +272,7 @@ See the GNU Affero General Public License for more details.
             await adapter.e2eeStartConversion();
             freshCode = "";
             typeBack = "";
+            askedGroup = null;
             // `run` calls refresh() next, which reads the real count and starts the poll.
         });
     }
@@ -313,6 +360,55 @@ See the GNU Affero General Public License for more details.
         {/if}
 
     <!-- The recovery code, shown once. Nothing converts until it is acknowledged. -->
+    {:else if freshCode && askedGroup !== null}
+        <form
+            class="space-y-3 rounded-lg border border-primary/40 bg-card p-3"
+            onsubmit={confirmWrittenDown}
+        >
+            <label class="block text-xs" for="encryption-typeback">
+                {$_("encryption.typeBackLabel", {
+                    values: { number: askedGroup, prefix: codeGroups[0] },
+                })}
+            </label>
+            <p class="flex flex-wrap gap-1 font-mono text-xs" aria-hidden="true">
+                {#each codeGroups as group, i}
+                    <span
+                        class="rounded px-1 {i === askedGroup
+                            ? 'bg-primary/20 text-foreground ring-1 ring-primary'
+                            : 'text-muted-foreground'}"
+                        >{i === 0 ? group : i === askedGroup ? "????" : "••••"}</span
+                    >
+                {/each}
+            </p>
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+                id="encryption-typeback"
+                bind:value={typeBack}
+                disabled={busy}
+                autofocus
+                autocomplete="off"
+                class="w-32 rounded-md border border-border bg-background px-2 py-1 font-mono text-sm uppercase outline-none focus:ring-1 focus:ring-primary"
+            />
+
+            <div class="flex items-center gap-3">
+                <button
+                    type="submit"
+                    class="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50"
+                    disabled={busy || typeBack.trim() === ""}
+                >
+                    {#if busy}<Loader2 size={12} class="animate-spin" aria-hidden="true" />{/if}
+                    {$_("encryption.confirmCode")}
+                </button>
+                <button
+                    type="button"
+                    class="text-xs underline text-muted-foreground hover:text-foreground disabled:opacity-50"
+                    disabled={busy}
+                    onclick={showCodeAgain}
+                >
+                    {$_("encryption.showCodeAgain")}
+                </button>
+            </div>
+        </form>
     {:else if freshCode}
         <div class="space-y-3 rounded-lg border border-primary/40 bg-card p-3">
             <p class="text-xs text-muted-foreground">{$_("encryption.recoveryIntro")}</p>
@@ -336,25 +432,11 @@ See the GNU Affero General Public License for more details.
                 {$_("encryption.recoveryWarning")}
             </p>
 
-            <div class="space-y-1.5">
-                <label class="block text-xs" for="encryption-typeback">
-                    {$_("encryption.typeBackLabel", { values: { group: expectedGroup } })}
-                </label>
-                <input
-                    id="encryption-typeback"
-                    bind:value={typeBack}
-                    disabled={busy}
-                    class="w-32 rounded-md border border-border bg-background px-2 py-1 font-mono text-sm uppercase outline-none focus:ring-1 focus:ring-primary"
-                />
-            </div>
-
             <button
                 type="button"
                 class="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50"
-                disabled={busy}
-                onclick={confirmWrittenDown}
+                onclick={askForGroup}
             >
-                {#if busy}<Loader2 size={12} class="animate-spin" aria-hidden="true" />{/if}
                 {$_("encryption.confirmWrittenDown")}
             </button>
         </div>
@@ -380,7 +462,20 @@ See the GNU Affero General Public License for more details.
 
     {:else}
         <!-- Converting or sealed. -->
-        {#if status.state === "migrating"}
+        {#if needsNewCode}
+            <div class="space-y-3 rounded-lg border border-primary/40 bg-card p-3">
+                <p class="text-xs">{$_("encryption.codeUnconfirmed")}</p>
+                <button
+                    type="button"
+                    class="inline-flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-50"
+                    disabled={busy}
+                    onclick={reissueCode}
+                >
+                    {#if busy}<Loader2 size={12} class="animate-spin" aria-hidden="true" />{/if}
+                    {$_("encryption.newCode")}
+                </button>
+            </div>
+        {:else if status.state === "migrating"}
             <div class="space-y-2">
                 <p class="text-xs text-muted-foreground">
                     {#if remaining > 0}

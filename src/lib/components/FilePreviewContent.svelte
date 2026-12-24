@@ -28,13 +28,13 @@
         error,
         previewData,
         fileName,
-    } = $props<{
+    }: {
         isLoading: boolean;
         error: string;
         previewData: FilePreviewData | null;
         /** Shown when there is no preview to show it with. */
         fileName: string;
-    }>();
+    } = $props();
 
     function getVideoSrc(content: string): string {
         // Convert file path to Tauri asset URL for local files

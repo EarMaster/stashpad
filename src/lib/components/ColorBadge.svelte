@@ -21,12 +21,12 @@
     let {
         color,
         size = "sm"
-    } = $props<{
+    }: {
         /** The hex color string (e.g. #302919) */
         color: string;
         /** Size variant: 'xs' for compact, 'sm' for default */
         size?: "xs" | "sm";
-    }>();
+    } = $props();
 
     let sizeClasses = $derived(
         size === "xs"

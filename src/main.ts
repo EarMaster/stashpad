@@ -15,6 +15,8 @@ import { mount } from "svelte";
 import "./app.css";
 import App from "./App.svelte";
 import { queueCache } from "$lib/stores/queue-cache";
+import { editDrafts } from "$lib/stores/edit-drafts.svelte";
+import type { Drafts } from "$lib/stores/draft-keeper";
 import { setupI18n, type SupportedLocale } from "$lib/i18n";
 import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
 import { installGlobalErrorReporter } from "$lib/utils/error-reporting";
@@ -26,6 +28,7 @@ declare global {
     __app__?: unknown;
     __initialSettings__?: Settings;
     __initialContexts__?: Context[];
+    __initialDrafts__?: Drafts;
   }
 }
 
@@ -80,6 +83,22 @@ async function primeContexts(): Promise<void> {
 }
 
 /**
+ * Take up what was in the editors when the app ended: by a crash, or for an update.
+ *
+ * Before the queue is shown, so the card of a stash that was being edited opens as an
+ * editor right away.
+ */
+async function primeDrafts(): Promise<void> {
+  try {
+    const drafts = await new DesktopStorageAdapter().loadDrafts();
+    editDrafts.restore(drafts.edits);
+    window.__initialDrafts__ = drafts;
+  } catch (error) {
+    log.warn("Could not load the drafts:", error);
+  }
+}
+
+/**
  * Hides the splash screen with a smooth fade-out animation.
  * Called after the app is fully mounted and ready.
  */
@@ -115,6 +134,7 @@ async function initApp(): Promise<void> {
     loadInitialData(),
     primeStashes(),
     primeContexts(),
+    primeDrafts(),
   ]);
 
   // Store settings on window to avoid duplicate load in App.svelte

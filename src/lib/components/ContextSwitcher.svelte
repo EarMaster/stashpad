@@ -14,6 +14,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import type { Context } from "$lib/types";
     import { toEpochMs } from "$lib/utils/time";
     import { _, date as formatDate } from "$lib/i18n";
@@ -34,7 +35,7 @@
         onAutoContextToggle,
         onManageContexts,
         onClose,
-    } = $props<{
+    }: {
         contexts: Context[];
         currentContextId: string;
         autoContextDetection?: boolean;
@@ -46,7 +47,7 @@
         onAutoContextToggle?: (enabled: boolean) => void;
         onManageContexts?: () => void;
         onClose: () => void;
-    }>();
+    } = $props();
 
     let searchQuery = $state("");
     let sortBy = $state<"lastUsed" | "alpha" | "alphaDesc">("lastUsed");
@@ -110,15 +111,25 @@
         }
     });
 
+    let list = $state<HTMLDivElement | null>(null);
+
+    function select(index: number) {
+        if (totalItems === 0) return;
+        selectedIndex = (index + totalItems) % totalItems;
+        const row = list?.querySelectorAll<HTMLElement>("[data-row]")[selectedIndex];
+        // Someone who went into the list with Tab stays with the marked row, or Enter would
+        // press the one they left.
+        if (list?.contains(document.activeElement)) row?.focus();
+        row?.scrollIntoView?.({ block: "nearest" });
+    }
+
     // Public API for parent
     export function next() {
-        if (totalItems === 0) return;
-        selectedIndex = (selectedIndex + 1) % totalItems;
+        select(selectedIndex + 1);
     }
 
     export function prev() {
-        if (totalItems === 0) return;
-        selectedIndex = (selectedIndex - 1 + totalItems) % totalItems;
+        select(selectedIndex - 1);
     }
 
     export function confirm() {
@@ -168,7 +179,7 @@
     onclick={(e) => {
         if (e.target === e.currentTarget) onClose();
     }}
-    onkeydown={(e) => e.key === "Escape" && onClose()}
+    onkeydown={(e) => e.key === "Escape" && !isComposing(e) && onClose()}
 >
     <div
         class="bg-card border border-border rounded-lg shadow-xl w-[350px] overflow-hidden flex flex-col"
@@ -251,7 +262,7 @@
             </div>
         </div>
 
-        <div class="max-h-[300px] overflow-y-auto">
+        <div class="max-h-[300px] overflow-y-auto" bind:this={list}>
             {#each displayedContexts as ctx, i}
                 {@const isSelected = i === selectedIndex}
                 <button
@@ -259,7 +270,9 @@
                         ? 'bg-primary/20 text-foreground'
                         : ''}"
                     onclick={(e) => attemptSelection(ctx, e.shiftKey)}
+                    data-row
                     onmouseenter={() => (selectedIndex = i)}
+                    onfocus={() => (selectedIndex = i)}
                 >
                     <div class="flex flex-col">
                         <span>{ctx.name}</span>
@@ -297,8 +310,10 @@
                         ? 'bg-primary/20 text-foreground'
                         : 'text-muted-foreground hover:text-foreground'}"
                     onclick={() => onCreate?.(searchQuery.trim())}
+                    data-row
                     onmouseenter={() =>
                         (selectedIndex = displayedContexts.length)}
+                    onfocus={() => (selectedIndex = displayedContexts.length)}
                 >
                     <Plus size={14} class="shrink-0" />
                     <span

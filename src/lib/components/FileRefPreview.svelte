@@ -36,7 +36,7 @@
         x,
         y,
         position = "top",
-    } = $props<{
+    }: {
         contextId: string;
         path: string | null;
         resolve?: FileRefResolver;
@@ -44,7 +44,7 @@
         x: number;
         y: number;
         position?: "top" | "bottom";
-    }>();
+    } = $props();
 
     const display = $derived(path && resolve ? resolve(path) : undefined);
     const fileName = $derived(path ? path.slice(path.lastIndexOf("/") + 1) : "");
@@ -71,7 +71,7 @@
             (e) => {
                 if (path !== wanted) return;
                 log.error("Failed to load file preview:", e);
-                error = $_(errorText(e, "common.unknownError"));
+                error = errorText(e, $_("filePreview.failed"));
                 isLoading = false;
             },
         );

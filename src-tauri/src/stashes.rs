@@ -11,226 +11,161 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
 
-use crate::db::{DbManager, WriteOrigin};
-use crate::models::{Attachment, Context, SaveOptions, Settings, StashItem};
+use crate::db::DbManager;
+use crate::models::{Attachment, Settings, StashItem};
+use crate::stash_ops::{self, safe_component, NewStash, Place, StashChange};
 use crate::state::{DbState, SettingsState};
 use crate::uierror::UiError;
-use crate::utils::get_app_dir;
+use crate::utils::{get_app_dir, run_blocking};
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
-pub fn get_effective_position(invert: bool, default_pos: &str) -> &str {
-    if invert {
-        if default_pos == "bottom" {
-            "top"
-        } else {
-            "bottom"
-        }
-    } else {
-        default_pos
-    }
+/// Where attachments are kept.
+pub(crate) fn cache_dir() -> PathBuf {
+    get_app_dir().join("cache")
 }
 
-pub fn calculate_stash_update(
-    stash: &StashItem,
-    existing: Option<&StashItem>,
-    effective_position_str: &str,
-    min_pos: Option<f64>,
-) -> (StashItem, Option<f64>) {
-    let mut new_stash = stash.clone();
-    let position_val: Option<f64>;
+/// Where a stash goes that has just been created, completed or opened again.
+fn place(settings: &SettingsState, invert: bool) -> Place {
+    Place::new(&settings.lock_settings().new_stash_position, invert)
+}
 
-    if let Some(old) = existing {
-        let status_changed = old.completed != stash.completed;
+/// Create a stash from what is in the editor. `invert_position` puts it at the end of the
+/// queue that the settings do not name.
+#[tauri::command]
+pub async fn create_stash(
+    state: State<'_, Arc<DbState>>,
+    settings: State<'_, Arc<SettingsState>>,
+    stash: NewStash,
+    invert_position: bool,
+) -> Result<StashItem, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    let place = place(&settings, invert_position);
+    stash_ops::create(&mut state.lock_db(), stash, place, &cache_dir())
+}
 
-        if status_changed {
-            if new_stash.completed {
-                new_stash.completed_at = Some(crate::time::now_iso());
-            } else {
-                new_stash.completed_at = None;
-            }
-            // Status changed -> Move to top/bottom
-            if effective_position_str == "bottom" {
-                position_val = None; // Append to end
-            } else {
-                // Top: min pos - 1
-                position_val = Some(min_pos.unwrap_or(0.0) - 1.0);
-            }
-        } else if new_stash.completed && new_stash.completed_at.is_none() {
-            new_stash.completed_at = old.completed_at.clone();
-            position_val = None; // Keep existing pos
-        } else {
-            position_val = None; // Keep existing pos
-        }
-    } else {
-        // New item
-        if new_stash.completed && new_stash.completed_at.is_none() {
-            new_stash.completed_at = Some(crate::time::now_iso());
-        }
-
-        if effective_position_str == "bottom" {
-            position_val = None; // Append
-        } else {
-            // Top
-            position_val = Some(min_pos.unwrap_or(0.0) - 1.0);
-        }
+/// Change a stash's text, the AI's version of it, or its attachments.
+#[tauri::command]
+pub async fn update_stash(
+    state: State<'_, Arc<DbState>>,
+    id: String,
+    change: StashChange,
+) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    let unused = stash_ops::update(&mut state.lock_db(), &id, &change, &cache_dir())?;
+    if unused.is_empty() {
+        return Ok(());
     }
-    (new_stash, position_val)
+    run_blocking(move || {
+        stash_ops::delete_files(&cache_dir(), &unused);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn save_stash(
+pub async fn set_stash_completed(
     state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
-    options: SaveOptions,
+    settings: State<'_, Arc<SettingsState>>,
+    id: String,
+    completed: bool,
 ) -> Result<(), UiError> {
-    let stash = options.stash;
-    let invert = options.invert_position;
+    let _sync = crate::sync_host::SyncAfter;
+    let place = place(&settings, false);
+    stash_ops::set_completed(&mut state.lock_db(), &id, completed, place)
+}
 
-    // Position Logic for DB
-    let settings = settings_state.lock_settings();
-    let default_pos = settings.new_stash_position.clone();
-    drop(settings);
+/// File a stash under another context.
+#[tauri::command]
+pub async fn move_stash(
+    state: State<'_, Arc<DbState>>,
+    id: String,
+    context_id: String,
+) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    stash_ops::move_to(&mut state.lock_db(), &id, &context_id)
+}
 
-    let effective_position_str = get_effective_position(invert, &default_pos);
-
-    let mut db = state.lock_db();
-
-    // 1. Get existing stash to check changes
-    let existing: Option<StashItem> = db
-        .conn
-        .query_row(
-            "SELECT id, completed, completed_at FROM stashes WHERE id = ?1",
-            params![stash.id],
-            |row| {
-                // Minimal struct for check
-                Ok(StashItem {
-                    id: row.get(0)?,
-                    context_id: crate::models::DEFAULT_CONTEXT_ID.to_string(),
-                    content: "".into(),
-                    enhanced_content: None,
-                    files: vec![],
-                    attachments: vec![],
-                    created_at: "".into(),
-                    completed: row.get(1)?,
-                    completed_at: row.get(2)?,
-                    updated_at: None,
-                    deleted: false,
-                })
-            },
-        )
-        .optional()
-        .unwrap_or(None);
-
-    let min_pos: Option<f64> = if effective_position_str == "top" {
-        db.conn
-            .query_row(
-                "SELECT MIN(position) FROM stashes WHERE deleted=0",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or(None)
-    } else {
-        None
-    };
-
-    let (new_stash, position_val) =
-        calculate_stash_update(&stash, existing.as_ref(), effective_position_str, min_pos);
-
-    if let Err(e) = db.save_stash(&new_stash, position_val, WriteOrigin::LocalEdit) {
-        log::error!("Failed to save stash: {}", e);
+/// Copy a stash into a context, with files of its own. Files that are still in the cloud are
+/// fetched first, so a copy is never missing any.
+#[tauri::command]
+pub async fn duplicate_stash(
+    state: State<'_, Arc<DbState>>,
+    settings: State<'_, Arc<SettingsState>>,
+    id: String,
+    context_id: String,
+) -> Result<StashItem, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    let mut source = stash_ops::copy_source(&state.lock_db(), &id, &context_id)?;
+    for att in &mut source.attachments {
+        if att.file_path.trim().is_empty() || !Path::new(&att.file_path).exists() {
+            att.file_path = crate::sync_host::fetch_attachment(att.id.clone()).await?;
+        }
     }
-    Ok(())
+
+    let copy =
+        run_blocking(move || stash_ops::copy_with_files(source, &context_id, &cache_dir())).await?;
+    let copy_id = copy.id.clone();
+    let place = place(&settings, false);
+    let saved = stash_ops::insert(&mut state.lock_db(), copy, place);
+    if saved.is_err() {
+        stash_ops::remove_files(&cache_dir(), &[copy_id]);
+    }
+    saved
 }
 
 #[tauri::command]
 pub async fn load_stashes(state: State<'_, Arc<DbState>>) -> Result<Vec<StashItem>, UiError> {
-    Ok(state.lock_db().get_stashes().unwrap_or_default())
+    // An error, not an empty list: that would look like a queue somebody has emptied.
+    let stashes = state.lock_db().get_stashes();
+    stashes.map_err(|e| format!("Could not load the stashes: {}", e).into())
 }
 
-#[tauri::command]
-pub async fn load_stashes_for_sync(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<StashItem>, UiError> {
-    Ok(state.lock_db().get_stashes_for_sync().unwrap_or_default())
+pub fn get_stash_cache_path(id: &str, context_id: Option<&str>) -> PathBuf {
+    cache_dir()
+        .join(safe_component(context_id.unwrap_or("default")))
+        .join(safe_component(id))
 }
 
-#[tauri::command]
-pub async fn get_contexts_for_sync(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<Context>, UiError> {
-    Ok(state.lock_db().get_contexts_for_sync().unwrap_or_default())
-}
-
-#[tauri::command]
-pub async fn import_stashes(
-    state: State<'_, Arc<DbState>>,
-    stashes_list: Vec<StashItem>,
-) -> Result<(), UiError> {
+/// Delete stashes, and then what the cache holds for them. The files go last: if the deletion
+/// cannot be saved, the stashes still have them.
+async fn delete_with_files(state: &DbState, ids: Vec<String>) -> Result<(), UiError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     state
         .lock_db()
-        .import_stashes(&stashes_list)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
-pub fn get_stash_cache_path(id: &str, context_id: Option<&str>) -> std::path::PathBuf {
-    let cache_dir = get_app_dir().join("cache");
-    let ctx_id = context_id.unwrap_or("default");
-    // Sanitize path components to prevent directory traversal (including '..')
-    let safe_ctx = ctx_id.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '.'], "_");
-    let safe_stash_id = id.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '.'], "_");
-    cache_dir.join(safe_ctx).join(safe_stash_id)
+        .delete_stashes(&ids)
+        .map_err(|e| format!("Could not delete the stashes: {}", e))?;
+    run_blocking(move || {
+        stash_ops::remove_files(&cache_dir(), &ids);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn delete_stash(state: State<'_, Arc<DbState>>, id: String) -> Result<(), UiError> {
-    let mut db = state.lock_db();
-
-    // File cleanup logic (requires querying stash first)
-    // We can do a quick SELECT to get context_id
-    let stash_info: Option<(String, Option<String>)> = db
-        .conn
-        .query_row(
-            "SELECT id, context_id FROM stashes WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .unwrap_or(None);
-
-    if let Some((_, context_id)) = stash_info {
-        let stash_path = get_stash_cache_path(&id, context_id.as_deref());
-
-        // delete directory recursively
-        if stash_path.exists() {
-            if let Err(e) = fs::remove_dir_all(&stash_path) {
-                log::error!("Failed to delete stash attachments: {}", e);
-            }
-        }
-
-        // The files are gone, so the rows must stop claiming to hold them. Left as-is
-        // they point at paths that no longer exist, and the upload path then retries
-        // reading a missing file on every sync forever.
-        let _ = db.conn.execute(
-            "UPDATE attachments SET file_path = '' WHERE stash_id = ?1",
-            params![id],
-        );
-    }
-
-    if let Err(e) = db.delete_stash(&id) {
-        log::error!("Failed to delete stash from DB: {}", e);
-    }
-    Ok(())
+    let _sync = crate::sync_host::SyncAfter;
+    delete_with_files(&state, vec![id]).await
 }
 
-/// Sanitize one path component so a stash or context id cannot escape the cache dir.
-fn safe_component(value: &str) -> String {
-    value.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '.'], "_")
+/// Mark every open stash in a context as completed.
+#[tauri::command]
+pub async fn complete_open_stashes(
+    state: State<'_, Arc<DbState>>,
+    context_id: String,
+) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    state
+        .lock_db()
+        .complete_open_stashes(&context_id)
+        .map_err(|e| format!("Could not complete the stashes: {}", e))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -238,103 +173,20 @@ pub async fn delete_completed_stashes(
     state: State<'_, Arc<DbState>>,
     context_id: Option<String>,
 ) -> Result<(), UiError> {
-    // Collect under the lock, delete files with the lock released, then write back.
-    //
-    // This used to hold the global database mutex across a `remove_dir_all` per stash -
-    // so clearing a few hundred completed stashes with attachments blocked every other
-    // command for the duration. The `.unwrap()`s on the queries were worse: a panic
-    // there poisoned the mutex, and because Tauri does not catch panics in commands the
-    // caller's `invoke` never settled either. One failed query bricked the app.
-    let to_delete_data: Vec<(String, Option<String>)> = {
-        let db = state.lock_db();
-        let (sql, bind): (&str, Option<&String>) = match context_id.as_ref() {
-            Some(cid) => (
-                "SELECT id, context_id FROM stashes WHERE completed = 1 AND context_id = ?1 AND deleted = 0",
-                Some(cid),
-            ),
-            None => (
-                "SELECT id, context_id FROM stashes WHERE completed = 1 AND deleted = 0",
-                None,
-            ),
-        };
-
-        let mut stmt = db.conn.prepare(sql).map_err(|e| e.to_string())?;
-        let map_row = |row: &rusqlite::Row<'_>| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        };
-        let rows = match bind {
-            Some(cid) => stmt.query_map(params![cid], map_row),
-            None => stmt.query_map([], map_row),
-        }
-        .map_err(|e| e.to_string())?;
-
-        rows.filter_map(|r| r.ok()).collect()
-    };
-
-    // Filesystem work, off the lock and off the async worker.
-    let cache_dir = get_app_dir().join("cache");
-    let folders: Vec<std::path::PathBuf> = to_delete_data
-        .iter()
-        .map(|(id, ctx_id_opt)| {
-            let ctx_id = ctx_id_opt.as_deref().unwrap_or("default");
-            cache_dir
-                .join(safe_component(ctx_id))
-                .join(safe_component(id))
-        })
-        .collect();
-
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        for folder in folders {
-            if folder.exists() {
-                let _ = fs::remove_dir_all(folder);
-            }
-        }
-    })
-    .await;
-
-    {
-        let mut db = state.lock_db();
-        for (id, _) in &to_delete_data {
-            // Same as delete_stash: the rows outlive the files, so clear the paths rather
-            // than leave them pointing at a directory that was just removed.
-            let _ = db.conn.execute(
-                "UPDATE attachments SET file_path = '' WHERE stash_id = ?1",
-                params![id],
-            );
-        }
-
-        if let Err(e) = db.delete_completed_stashes(context_id) {
-            log::error!("Failed to delete completed stashes: {}", e);
-        }
-    }
-    Ok(())
+    let _sync = crate::sync_host::SyncAfter;
+    let ids = all_completed(&state.lock_db(), context_id.as_deref())
+        .map_err(|e| format!("Could not list the completed stashes: {}", e))?;
+    delete_with_files(&state, ids).await
 }
 
-/// Remove the files of stashes deleted because their context was, as
-/// [`DbManager::enforce_context_rules`] reports them.
-pub(crate) fn purge_deleted_stash_files(db: &DbManager, stashes: &[(String, String)]) {
-    let with_context: Vec<(String, Option<String>)> = stashes
-        .iter()
-        .map(|(id, context_id)| (id.clone(), Some(context_id.clone())))
-        .collect();
-    purge_stash_files(db, &with_context);
-}
-
-/// Remove the cache folders of the given stashes and clear the paths that pointed into
-/// them, so no attachment row is left claiming to hold a file that was just deleted.
-fn purge_stash_files(db: &DbManager, stashes: &[(String, Option<String>)]) {
-    for (id, context_id) in stashes {
-        let folder = get_stash_cache_path(id, context_id.as_deref());
-        if folder.exists() {
-            if let Err(e) = fs::remove_dir_all(&folder) {
-                log::warn!("Cleanup: could not remove {}: {}", folder.display(), e);
-            }
-        }
-        let _ = db.conn.execute(
-            "UPDATE attachments SET file_path = '' WHERE stash_id = ?1",
-            params![id],
-        );
-    }
+/// The completed stashes of a context, or of all of them.
+fn all_completed(db: &DbManager, context_id: Option<&str>) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.conn.prepare(
+        "SELECT id FROM stashes \
+         WHERE completed = 1 AND deleted = 0 AND (?1 IS NULL OR context_id = ?1)",
+    )?;
+    let ids = stmt.query_map(params![context_id], |row| row.get(0))?;
+    ids.collect()
 }
 
 /// Keeps auto-clear away from a completed stash that an open stash in the same context
@@ -358,131 +210,75 @@ const NOT_REFERENCED_BY_OPEN_STASH: &str = "AND NOT EXISTS (\
 
 /// Completed, not-yet-deleted stashes that auto-clear may remove, optionally only those
 /// completed before `cutoff` (an RFC3339 timestamp).
-fn completed_stashes(db: &DbManager, cutoff: Option<&str>) -> Vec<(String, Option<String>)> {
-    let result = match cutoff {
-        Some(before) => db
-            .conn
-            .prepare(&format!(
-                "SELECT s.id, s.context_id FROM stashes s \
-                 WHERE s.completed = 1 AND s.deleted = 0 AND s.completed_at IS NOT NULL \
-                 AND s.completed_at < ?1 {}",
-                NOT_REFERENCED_BY_OPEN_STASH
-            ))
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map(params![before], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                })?;
-                Ok(rows.filter_map(|r| r.ok()).collect::<Vec<_>>())
-            }),
-        None => db
-            .conn
-            .prepare(&format!(
-                "SELECT s.id, s.context_id FROM stashes s \
-                 WHERE s.completed = 1 AND s.deleted = 0 {}",
-                NOT_REFERENCED_BY_OPEN_STASH
-            ))
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                })?;
-                Ok(rows.filter_map(|r| r.ok()).collect::<Vec<_>>())
-            }),
+fn completed_stashes(db: &DbManager, cutoff: Option<&str>) -> Vec<String> {
+    let list = || -> rusqlite::Result<Vec<String>> {
+        let mut stmt = db.conn.prepare(&format!(
+            "SELECT s.id FROM stashes s WHERE s.completed = 1 AND s.deleted = 0 \
+             AND (?1 IS NULL OR s.completed_at < ?1) {}",
+            NOT_REFERENCED_BY_OPEN_STASH
+        ))?;
+        let ids = stmt.query_map(params![cutoff], |row| row.get(0))?;
+        ids.collect()
     };
-
-    result.unwrap_or_else(|e| {
+    list().unwrap_or_else(|e| {
         log::error!("Cleanup: could not list completed stashes: {}", e);
         Vec::new()
     })
 }
 
-/// Returns how many stashes were removed, so the caller can skip refreshing the UI when
-/// there was nothing to clean - the periodic trigger runs every five minutes and almost
-/// always has nothing to do.
-pub fn perform_startup_cleanup(db: &mut DbManager, settings: &Settings) -> usize {
-    match settings.clear_completed_strategy.as_str() {
-        "on-close" => {
-            let stale = completed_stashes(db, None);
-            log::info!(
-                "Startup cleanup: clearing {} completed stash(es)",
-                stale.len()
-            );
-            purge_stash_files(db, &stale);
-            // One by one rather than `delete_completed_stashes`, which clears every
-            // completed stash and would ignore the references that kept some back.
-            for (id, _) in &stale {
-                if let Err(e) = db.delete_stash(id) {
-                    log::error!("Cleanup: could not delete stash {}: {}", id, e);
-                }
-            }
-            stale.len()
-        }
+/// Delete the completed stashes whose time has come. Returns them, so the caller can remove
+/// their files once it has let go of the database: on a slow disk every other command waited
+/// for that.
+fn clear_completed(db: &mut DbManager, settings: &Settings) -> Vec<String> {
+    let stale = match settings.clear_completed_strategy.as_str() {
+        "on-close" => completed_stashes(db, None),
         "after-n-days" => {
-            // Previously an empty stub: the setting existed, was selectable, and did
-            // nothing at all. A setting that silently has no effect is worse than one
-            // that is not offered.
-            let days = settings.clear_completed_days as i64;
-            let cutoff = crate::time::days_ago_iso(days);
-
-            let stale = completed_stashes(db, Some(&cutoff));
-            if stale.is_empty() {
-                return 0;
-            }
-
-            log::info!(
-                "Startup cleanup: clearing {} stash(es) completed more than {} day(s) ago",
-                stale.len(),
-                days
-            );
-            purge_stash_files(db, &stale);
-
-            for (id, _) in &stale {
-                if let Err(e) = db.delete_stash(id) {
-                    log::error!("Cleanup: could not delete stash {}: {}", id, e);
-                }
-            }
-            stale.len()
+            let cutoff = crate::time::days_ago_iso(settings.clear_completed_days as i64);
+            completed_stashes(db, Some(&cutoff))
         }
-        _ => 0,
+        _ => return Vec::new(),
+    };
+    if stale.is_empty() {
+        return stale;
+    }
+
+    log::info!("Cleanup: clearing {} completed stash(es)", stale.len());
+    if let Err(e) = db.delete_stashes(&stale) {
+        log::error!("Cleanup: could not delete the stashes: {}", e);
+        return Vec::new();
+    }
+    stale
+}
+
+/// Bring the stashes and their files in order, before anything shows them.
+pub fn tidy_up_at_startup(db: &Arc<DbState>, settings: &Settings) {
+    let cache = cache_dir();
+    let mut gone = {
+        let mut db = db.lock_db();
+        if let Err(e) = db.adopt_cache(&cache) {
+            log::error!("[Attachments] Could not check where the files are: {}", e);
+        }
+        clear_completed(&mut db, settings)
+    };
+    match db.lock_db().release_deleted_files() {
+        Ok(ids) => gone.extend(ids),
+        Err(e) => log::error!("Cleanup: could not look for left-over files: {}", e),
+    }
+    if !gone.is_empty() {
+        tauri::async_runtime::spawn_blocking(move || stash_ops::remove_files(&cache, &gone));
     }
 }
 
-/// Write the full text of a referenced stash that was too long to copy inline, and
-/// return where it went.
-///
-/// The file lives in the referring stash's own cache folder, under `refs/`, so it is
-/// removed with that stash like any attachment. It is rewritten on every copy, so it
-/// always holds the target as it was when the copy was made.
+/// Store the order of the queue: `ids`, first to last.
 #[tauri::command]
-pub async fn write_reference_file(
-    context_id: String,
-    stash_id: String,
-    target_id: String,
-    content: String,
-) -> Result<String, UiError> {
-    let dir = get_stash_cache_path(&stash_id, Some(&context_id)).join("refs");
-    let path = dir.join(format!("{}.md", safe_component(&target_id)));
-    tauri::async_runtime::spawn_blocking(move || {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::write(&path, content).map_err(|e| e.to_string())?;
-        Ok::<_, String>(path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(UiError::from)
-}
-
-#[tauri::command]
-pub async fn save_stashes(
+pub async fn save_stash_order(
     state: State<'_, Arc<DbState>>,
-    stashes_list: Vec<StashItem>,
+    ids: Vec<String>,
 ) -> Result<(), UiError> {
-    // This is used for REORDERING, which rewrites a row per visible stash.
-    log::debug!("Saving stash order ({} items)", stashes_list.len());
-    let mut db = state.lock_db();
-    if let Err(e) = db.update_stash_positions(&stashes_list) {
-        log::error!("Failed to update stash positions: {}", e);
-    }
-    Ok(())
+    let _sync = crate::sync_host::SyncAfter;
+    log::debug!("Saving stash order ({} items)", ids.len());
+    let saved = state.lock_db().update_stash_positions(&ids);
+    saved.map_err(|e| format!("Could not save the order: {}", e).into())
 }
 
 #[tauri::command]
@@ -493,21 +289,22 @@ pub async fn trigger_auto_cleanup(
     // Copy the settings out before taking the database lock. Holding both at once was
     // the only place in the codebase that established the reverse ordering, and this
     // command fires every five minutes from the frontend, so it was a standing
-    // deadlock risk against `save_stash`, which takes settings then db.
+    // deadlock risk against the commands that take settings then db.
     let settings = settings_state.lock_settings().clone();
-    let mut db = state.lock_db();
-    Ok(perform_startup_cleanup(&mut db, &settings) as u32)
+    let removed = clear_completed(&mut state.lock_db(), &settings);
+    let count = removed.len() as u32;
+    // Only when something went: this runs every five minutes and usually finds nothing.
+    if count > 0 {
+        crate::sync_host::local_change();
+        run_blocking(move || {
+            stash_ops::remove_files(&cache_dir(), &removed);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(count)
 }
 
-/// Saves an asset file to the cache directory.
-///
-/// Files are organized in a hierarchical folder structure:
-/// - If both context_id and stash_id are provided: `cache/<context_id>/<stash_id>/<filename>`
-/// - If only context_id is provided: `cache/<context_id>/<filename>`
-/// - Otherwise: `cache/<filename>` (backwards compatibility)
-///
-/// This structure prevents file name collisions and allows for proper cleanup
-/// when stashes or contexts are deleted.
 /// Metadata that travels alongside a raw asset upload.
 ///
 /// Sent as one URI-encoded JSON header rather than as separate headers, because a
@@ -517,7 +314,7 @@ pub async fn trigger_auto_cleanup(
 struct AssetMeta {
     name: String,
     context_id: Option<String>,
-    stash_id: Option<String>,
+    stash_id: String,
     syntax: Option<String>,
 }
 
@@ -531,11 +328,12 @@ const ASSET_META_HEADER: &str = "x-stashpad-asset";
 /// multi-million-element JavaScript array that then had to be `JSON.stringify`d, all on
 /// the webview's main thread. That is the "app freezes when I paste an image" path. A
 /// raw body transfers the same bytes with no per-byte JavaScript work at all.
+///
+/// Like [`save_asset_from_path`] this only stores the file. It belongs to the stash once the
+/// editor saves, through `create_stash` or `update_stash`: recorded straight away it was sent
+/// with the next sync, and stayed on the other devices when the edit was discarded.
 #[tauri::command]
-pub async fn save_asset(
-    state: State<'_, Arc<DbState>>,
-    request: tauri::ipc::Request<'_>,
-) -> Result<Attachment, UiError> {
+pub async fn save_asset(request: tauri::ipc::Request<'_>) -> Result<Attachment, UiError> {
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err("Asset upload must send a raw body".into());
     };
@@ -552,275 +350,134 @@ pub async fn save_asset(
     let meta: AssetMeta = serde_json::from_str(&decoded)
         .map_err(|e| format!("Could not parse asset metadata: {}", e))?;
 
-    write_asset(state, meta, data.clone()).await
+    let data = data.clone();
+    let size = data.len() as u64;
+    store_asset(meta, size, move |path| fs::write(path, data)).await
 }
 
-/// Shared implementation: put `data` on disk under the stash's cache folder and record it.
-async fn write_asset(
-    state: State<'_, Arc<DbState>>,
-    meta: AssetMeta,
-    data: Vec<u8>,
-) -> Result<Attachment, UiError> {
+/// Put a file into the cache, at `<context>/<stash>/<name>`. `write` fills in its content,
+/// which is `size` bytes long.
+async fn store_asset<W>(meta: AssetMeta, size: u64, write: W) -> Result<Attachment, UiError>
+where
+    W: FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+{
     let AssetMeta {
         name,
         context_id,
         stash_id,
         syntax,
     } = meta;
-
-    log::info!(
-        "Saving asset: {} ({} bytes) context: {:?} stash: {:?}",
-        name,
-        data.len(),
-        context_id,
-        stash_id
+    // The last part only, whatever the name claims to be.
+    let file_name = Path::new(&name).file_name().map_or_else(
+        || "unknown_file".to_string(),
+        |n| n.to_string_lossy().into_owned(),
     );
+    crate::net::check_attachment_size(&file_name, size)?;
+    let folder = get_stash_cache_path(&stash_id, context_id.as_deref());
 
-    // Build the target directory based on provided IDs
-    let mut target_dir = get_app_dir().join("cache");
-
-    if let Some(ctx_id) = &context_id {
-        // Sanitize context ID to prevent path traversal
-        target_dir = target_dir.join(safe_component(ctx_id));
-
-        if let Some(s_id) = &stash_id {
-            // Sanitize stash ID to prevent path traversal
-            let safe_stash = s_id.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-            target_dir = target_dir.join(&safe_stash);
+    // Blocking, and an attachment is a whole file: not for an async worker.
+    run_blocking(move || {
+        // Reserved before it is written, or two attachments called `image.png` on one stash
+        // would share a file.
+        let path = crate::utils::reserve_unique_path(&folder, &file_name)
+            .map_err(|e| format!("Failed to create file: {}", e))?;
+        if let Err(e) = write(&path) {
+            // Do not leave the reservation behind as an empty file.
+            let _ = fs::remove_file(&path);
+            return Err(format!("Failed to write file: {}", e).into());
         }
-    }
+        let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as i64;
+        log::info!("Saved attachment {} ({} bytes)", path.display(), file_size);
 
-    // Basic sanitization of filename
-    let safe_name = std::path::Path::new(&name)
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("unknown_file"))
-        .to_string_lossy()
-        .into_owned();
-
-    // Directory creation and the write itself are blocking, and an attachment is a whole
-    // file, so they go to the blocking pool rather than parking an async worker.
-    let write_dir = target_dir.clone();
-    let desired_name = safe_name.clone();
-    let (file_path, file_size) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(std::path::PathBuf, i64), UiError> {
-            // Reserve the name before writing. This used to be `target_dir.join(name)`,
-            // so two attachments called `image.png` on one stash resolved to the same
-            // path: the second write replaced the first file's bytes while both rows went
-            // on pointing at it, one of them declaring a size the file no longer had.
-            let path = crate::utils::reserve_unique_path(&write_dir, &desired_name)
-                .map_err(|e| format!("Failed to create file: {}", e))?;
-            if let Err(e) = fs::write(&path, data) {
-                // Do not leave the reservation behind as a zero-byte file.
-                let _ = fs::remove_file(&path);
-                return Err(format!("Failed to write file: {}", e).into());
-            }
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as i64;
-            Ok((path, size))
-        },
-    )
-    .await
-    .map_err(|e| format!("Asset write task failed: {}", e))??;
-
-    let path_str = file_path.to_string_lossy().into_owned();
-
-    // If we have a stash_id, save metadata to DB
-    let Some(s_id) = stash_id else {
-        // Context-only or loose file: there is no attachment row to create, so report
-        // just enough for the caller to reference the file it asked us to write.
-        return Ok(Attachment {
-            id: String::new(),
-            stash_id: String::new(),
-            file_path: path_str,
-            file_name: safe_name,
-            file_size: 0,
-            mime_type: None,
-            syntax: None,
-            created_at: String::new(),
-        });
-    };
-
-    // Simple mime guess or default
-    let mime_type = mime_guess::from_path(&file_path)
-        .first()
-        .map(|m| m.to_string());
-    use uuid::Uuid;
-    let att_id = Uuid::new_v4().to_string();
-    let created_at = crate::time::now_iso();
-
-    {
-        let db = state.lock_db();
-        // Direct insert for simplicity - ideally this would be a method on DbManager
-        let res = db.conn.execute(
-            "INSERT INTO attachments (id, stash_id, file_path, file_name, file_size, mime_type, syntax, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                att_id,
-                s_id,
-                path_str,
-                safe_name,
-                file_size,
-                mime_type,
-                syntax,
-                created_at
-            ],
-        );
-
-        if let Err(e) = res {
-            log::warn!(
-                "Failed to save attachment metadata (likely due to missing stash parent): {}",
-                e
-            );
-            // Suppressed on purpose so the frontend still receives the Attachment object.
-            // The row is written when save_stash runs.
-        }
-    }
-
-    Ok(Attachment {
-        id: att_id,
-        stash_id: s_id,
-        file_path: path_str,
-        file_name: safe_name,
-        file_size,
-        mime_type,
-        syntax,
-        created_at,
+        Ok(Attachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            stash_id,
+            mime_type: mime_guess::from_path(&path).first().map(|m| m.to_string()),
+            file_path: path.to_string_lossy().into_owned(),
+            // The name the user sees; only the path carries a suffix.
+            file_name,
+            file_size,
+            syntax,
+            created_at: crate::time::now_iso(),
+        })
     })
+    .await
 }
 
-/// Imports an asset from an external file path into the cache directory.
-///
-/// Files are organized in a hierarchical folder structure:
-/// - If both context_id and stash_id are provided: `cache/<context_id>/<stash_id>/<filename>`
-/// - If only context_id is provided: `cache/<context_id>/<filename>`
-/// - Otherwise: `cache/<filename>` (backwards compatibility)
-#[tauri::command]
-pub async fn save_asset_from_path(
-    state: State<'_, Arc<DbState>>,
-    path: String,
+/// Copy a file the user dropped or picked into the cache - see handover.rs.
+async fn import_asset(
+    path: &str,
     context_id: Option<String>,
-    stash_id: Option<String>,
+    stash_id: String,
     syntax: Option<String>,
 ) -> Result<Attachment, UiError> {
-    log::info!(
-        "Importing asset from path: {} context: {:?} stash: {:?}",
-        path,
-        context_id,
-        stash_id
-    );
-    // Only a file the user dropped or picked - see handover.rs.
-    let source_path = &crate::handover::check(&path)?;
-    if !source_path.exists() {
+    let source = crate::handover::check(path)?;
+    if !source.exists() {
         return Err("File does not exist".into());
     }
-
-    // Build the target directory based on provided IDs
-    let mut target_dir = get_app_dir().join("cache");
-
-    if let Some(ctx_id) = &context_id {
-        // Sanitize context ID to prevent path traversal
-        target_dir = target_dir.join(safe_component(ctx_id));
-
-        if let Some(s_id) = &stash_id {
-            // Sanitize stash ID to prevent path traversal. Deliberately not
-            // `safe_component`, which also replaces '.': this has always matched
-            // `write_asset`, and widening it would move the cache folder of any dotted id
-            // and orphan the files already sitting under the old one.
-            let safe_stash = s_id.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-            target_dir = target_dir.join(&safe_stash);
-        }
-    }
-
-    let file_name = source_path
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("unknown_file"))
-        .to_string_lossy()
-        .into_owned();
-
-    // The copy is a whole file, so it belongs on the blocking pool rather than parking an
-    // async worker - same reasoning as `write_asset`.
-    let source = source_path.to_path_buf();
-    let desired_name = file_name.clone();
-    let copy_dir = target_dir.clone();
-    let (dest_path, file_size) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(std::path::PathBuf, i64), UiError> {
-            // `fs::copy` truncates whatever is at the destination and has no
-            // exclusive-create mode, so the destination has to be a name we already hold.
-            // Reserving it both picks a free name and keeps it: testing `exists()` and
-            // then copying leaves a window for a second import to choose the same one,
-            // which is how two drops of one screenshot came to share a single file.
-            let dest = crate::utils::reserve_unique_path(&copy_dir, &desired_name)
-                .map_err(|e| format!("Failed to create file: {}", e))?;
-            if let Err(e) = fs::copy(&source, &dest) {
-                let _ = fs::remove_file(&dest);
-                return Err(format!("Failed to copy file: {}", e).into());
-            }
-            let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) as i64;
-            Ok((dest, size))
-        },
-    )
-    .await
-    .map_err(|e| format!("Asset import task failed: {}", e))??;
-
-    let path_str = dest_path.to_string_lossy().into_owned();
-
-    // If we have a stash_id, save metadata to DB
-    let Some(s_id) = &stash_id else {
-        // Context-only fallback
-        return Ok(Attachment {
-            id: "".into(),
-            stash_id: "".into(),
-            file_path: path_str,
-            file_name,
-            file_size: 0,
-            mime_type: None,
-            syntax: None,
-            created_at: "".into(),
-        });
-    };
-
-    // Simple mime guess or default
-    let mime_type = mime_guess::from_path(&dest_path)
-        .first()
-        .map(|m| m.to_string());
-    use uuid::Uuid;
-    let att_id = Uuid::new_v4().to_string();
-    let created_at = crate::time::now_iso();
-
-    {
-        let db = state.lock_db();
-        let res = db.conn.execute(
-             "INSERT INTO attachments (id, stash_id, file_path, file_name, file_size, mime_type, syntax, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-             params![
-                 att_id,
-                 s_id,
-                 path_str,
-                 file_name, // The name the user sees; only the path carries a suffix.
-                 file_size,
-                 mime_type,
-                 syntax,
-                 created_at
-             ]
-        );
-
-        if let Err(e) = res {
-            log::warn!(
-                "Failed to save attachment metadata (likely due to missing stash parent): {}",
-                e
-            );
-            // Suppress error so frontend receives the Attachment object.
-            // The attachment will be saved to DB when save_stash is called.
-        }
-    }
-
-    Ok(Attachment {
-        id: att_id,
-        stash_id: s_id.clone(),
-        file_path: path_str,
-        file_name,
-        file_size,
-        mime_type,
+    let size = fs::metadata(&source).map_err(|e| e.to_string())?.len();
+    let meta = AssetMeta {
+        name: source.to_string_lossy().into_owned(),
+        context_id,
+        stash_id,
         syntax,
-        created_at,
-    })
+    };
+    store_asset(meta, size, move |path| fs::copy(&source, path).map(|_| ())).await
+}
+
+/// Add a dropped or picked file to what is in the editor.
+#[tauri::command]
+pub async fn save_asset_from_path(
+    path: String,
+    context_id: Option<String>,
+    stash_id: String,
+    syntax: Option<String>,
+) -> Result<Attachment, UiError> {
+    import_asset(&path, context_id, stash_id, syntax).await
+}
+
+/// Add a dropped or picked file to a stash in the queue.
+#[tauri::command]
+pub async fn attach_file(
+    state: State<'_, Arc<DbState>>,
+    stash_id: String,
+    path: String,
+) -> Result<Attachment, UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+    let stash = stash_ops::live_stash(&state.lock_db(), &stash_id)?;
+    let att = import_asset(&path, Some(stash.context_id), stash.id, None).await?;
+    if let Err(e) = stash_ops::attach(&mut state.lock_db(), &att) {
+        let _ = fs::remove_file(&att.file_path);
+        return Err(e);
+    }
+    Ok(att)
+}
+
+/// Where an attachment's file is on this device. Empty if it is not here.
+fn attachment_path(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<String> {
+    let path = conn
+        .query_row(
+            "SELECT file_path FROM attachments WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(path.unwrap_or_default())
+}
+
+/// The attachments whose file is at this path.
+fn attachments_at(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM attachments WHERE file_path = ?1")?;
+    let ids = stmt.query_map(params![path], |row| row.get(0))?;
+    ids.collect()
+}
+
+fn remove_rows(conn: &mut rusqlite::Connection, ids: &[String]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for id in ids {
+        stash_ops::remove_attachment(&tx, id)?;
+    }
+    tx.commit()
 }
 
 /// Deletes an asset file from the cache directory, and the row that referenced it.
@@ -839,66 +496,48 @@ pub async fn delete_asset(
     id: Option<String>,
     path: String,
 ) -> Result<(), UiError> {
+    let _sync = crate::sync_host::SyncAfter;
+
+    // The interface knows no path for an attachment whose file is still in the cloud, or has
+    // come in since it loaded the stash. The database does; if it has none either, there is
+    // only the row to remove.
+    let path = match id.as_deref() {
+        Some(id) if path.trim().is_empty() => {
+            let mut db = state.lock_db();
+            let stored = attachment_path(&db.conn, id).map_err(|e| e.to_string())?;
+            if stored.trim().is_empty() {
+                remove_rows(&mut db.conn, &[id.to_string()]).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            stored
+        }
+        _ => path,
+    };
     log::info!("Deleting asset: {}", path);
 
     let file_path = std::path::Path::new(&path);
 
     // Security check: ensure the file is within our cache directory
-    // `starts_with` compares components lexically, so `cache/../../x` passed it while
-    // naming a file anywhere. A path with a `..` in it is refused outright, which also
-    // covers a file that no longer exists and so cannot be canonicalized.
-    let cache_dir = get_app_dir().join("cache");
-    let walks_up = file_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir));
-    if walks_up || !file_path.starts_with(&cache_dir) {
+    if !stash_ops::is_inside(&cache_dir(), file_path) {
         return Err("Cannot delete files outside cache directory".into());
     }
 
     let path_str = file_path.to_string_lossy().into_owned();
 
-    // Scoped so the global database mutex is released before the unlink below: holding it
-    // across filesystem work is what made a bulk delete block every other command.
-    let still_referenced: i64 = {
-        let db = state.lock_db();
-
-        // Drop the row first, so the "is anyone else still using this file" count below
-        // sees the state after this deletion rather than before it.
-        match id.as_deref() {
-            Some(att_id) if !att_id.is_empty() => {
-                let _ = db
-                    .conn
-                    .execute("DELETE FROM attachments WHERE id = ?1", params![att_id]);
-            }
-            // An attachment the frontend is holding but never managed to insert -
-            // `write_asset` swallows the insert error for a stash that does not exist yet -
-            // has no row to find by id. Falling back to the path keeps the file cleanup
-            // working, which is the part that matters for a row that was never written.
-            _ => {
-                let _ = db.conn.execute(
-                    "DELETE FROM attachments WHERE file_path = ?1",
-                    params![path_str],
-                );
-            }
-        }
-
-        // Only unlink once nothing points at the file any more. Legacy rows still share
-        // paths, and deleting one of them must not take the other's bytes with it.
-        db.conn
-            .query_row(
-                "SELECT COUNT(*) FROM attachments WHERE file_path = ?1",
-                params![path_str],
-                |row| row.get(0),
-            )
-            .unwrap_or(0)
+    let still_used = {
+        let mut db = state.lock_db();
+        // A file added in an edit that is not saved yet has no row, and then this removes
+        // none.
+        let ids = match id.filter(|id| !id.is_empty()) {
+            Some(id) => vec![id],
+            None => attachments_at(&db.conn, &path_str).map_err(|e| e.to_string())?,
+        };
+        remove_rows(&mut db.conn, &ids).map_err(|e| e.to_string())?;
+        // Rows from before names were made unique can share a file.
+        stash_ops::is_used(&db.conn, &path_str).map_err(|e| e.to_string())?
     };
-
-    if still_referenced > 0 {
-        log::info!(
-            "Kept {} - {} other attachment(s) still reference it",
-            path,
-            still_referenced
-        );
+    if still_used {
+        log::info!("Kept {}: another attachment uses it", path);
         return Ok(());
     }
 
@@ -948,6 +587,19 @@ fn read_file_for_preview_blocking(path: String) -> Result<crate::models::FilePre
     }
 
     build_file_preview(file_path)
+}
+
+/// The most of a text file a preview shows, and the largest image it does.
+const MAX_PREVIEW_TEXT_BYTES: u64 = 10 * 1024;
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The start of a file, without reading the rest: a preview is of any file in a project folder,
+/// and those can be gigabytes.
+fn read_up_to(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(limit).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// The preview of a file the caller has already decided may be read.
@@ -1023,36 +675,29 @@ pub(crate) fn build_file_preview(
         _ => ("unsupported", "application/octet-stream"),
     };
 
+    // An image goes to the interface whole, as text. A huge one is named instead of shown.
+    let file_type = if file_type == "image" && file_size > MAX_PREVIEW_IMAGE_BYTES {
+        "unsupported"
+    } else {
+        file_type
+    };
+
     let content = match file_type {
         "image" => {
-            // Read image and convert to base64
-            match fs::read(file_path) {
-                Ok(data) => {
-                    use base64::{engine::general_purpose, Engine as _};
-                    let b64 = general_purpose::STANDARD.encode(&data);
-                    format!("data:{};base64,{}", mime_type, b64)
-                }
-                Err(e) => return Err(format!("Failed to read image: {}", e).into()),
-            }
+            use base64::{engine::general_purpose, Engine as _};
+            let data = read_up_to(file_path, MAX_PREVIEW_IMAGE_BYTES)
+                .map_err(|e| format!("Failed to read image: {}", e))?;
+            let b64 = general_purpose::STANDARD.encode(&data);
+            format!("data:{};base64,{}", mime_type, b64)
         }
         "video" => {
             // For videos, return the file path - frontend will convert to asset URL
             file_path.to_string_lossy().into_owned()
         }
         "text" => {
-            // Read text file content (limit to 10KB for preview)
-            match fs::read(file_path) {
-                Ok(data) => {
-                    let max_size = 10 * 1024; // 10KB
-                    let truncated = if data.len() > max_size {
-                        &data[..max_size]
-                    } else {
-                        &data
-                    };
-                    String::from_utf8_lossy(truncated).into_owned()
-                }
-                Err(e) => return Err(format!("Failed to read file: {}", e).into()),
-            }
+            let data = read_up_to(file_path, MAX_PREVIEW_TEXT_BYTES)
+                .map_err(|e| format!("Failed to read file: {}", e))?;
+            String::from_utf8_lossy(&data).into_owned()
         }
         _ => String::new(),
     };
@@ -1064,74 +709,6 @@ pub(crate) fn build_file_preview(
         mime_type: mime_type.into(),
         file_size,
     })
-}
-
-/// Stashes with local changes the server has not acknowledged yet.
-///
-/// Sync pushes only these instead of the whole table: with a few hundred stashes a full
-/// push means a database round-trip per record on the server, on every local edit.
-#[tauri::command]
-pub async fn claim_pending_stashes(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<StashItem>, UiError> {
-    Ok(state.lock_db().claim_pending_stashes().unwrap_or_default())
-}
-
-/// Clear the pending flag for stashes the server accepted.
-///
-/// `records` pairs each id with the `updated_at` that was sent, so a stash edited while
-/// the push was in flight keeps its flag and is retried.
-#[tauri::command]
-pub async fn mark_stashes_synced(
-    state: State<'_, Arc<DbState>>,
-    ids: Vec<String>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .mark_synced("stashes", &ids)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
-/// Orderings this device has changed and the server has not acknowledged.
-///
-/// Separate from `claim_pending_stashes` on purpose: a reorder must not drag the record's
-/// content along with it, or a cosmetic move can overwrite text written on another device.
-#[tauri::command]
-pub async fn claim_pending_positions(
-    state: State<'_, Arc<DbState>>,
-) -> Result<Vec<crate::models::StashPosition>, UiError> {
-    Ok(state
-        .lock_db()
-        .claim_pending_positions()
-        .unwrap_or_default())
-}
-
-/// Clear the pending flag for orderings the server accepted.
-#[tauri::command]
-pub async fn mark_positions_synced(
-    state: State<'_, Arc<DbState>>,
-    ids: Vec<String>,
-) -> Result<(), UiError> {
-    state
-        .lock_db()
-        .mark_positions_synced(&ids)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
-}
-
-/// Apply orderings received from other devices; resolves to how many rows moved.
-#[tauri::command]
-pub async fn import_positions(
-    state: State<'_, Arc<DbState>>,
-    positions: Vec<crate::models::StashPosition>,
-) -> Result<u32, UiError> {
-    state
-        .lock_db()
-        .import_positions(&positions)
-        .map(|n| n as u32)
-        .map_err(|e| e.to_string())
-        .map_err(UiError::from)
 }
 
 #[cfg(test)]
@@ -1167,10 +744,7 @@ mod reference_cleanup_tests {
     }
 
     fn clearable(db: &DbManager) -> Vec<String> {
-        let mut ids: Vec<String> = completed_stashes(db, Some("2026-06-01T00:00:00Z"))
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let mut ids: Vec<String> = completed_stashes(db, Some("2026-06-01T00:00:00Z"));
         ids.sort();
         ids
     }
@@ -1219,5 +793,29 @@ mod reference_cleanup_tests {
             )
             .unwrap();
         assert_eq!(clearable(&db), vec![B.to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_reads_no_more_than_it_shows() {
+        let folder = tempfile::tempdir().unwrap();
+        let text = folder.path().join("dump.sql");
+        fs::write(&text, "a".repeat(50_000)).unwrap();
+        let preview = build_file_preview(&text).unwrap();
+        assert_eq!(preview.content.len() as u64, MAX_PREVIEW_TEXT_BYTES);
+        assert_eq!(preview.file_size, 50_000);
+
+        let image = folder.path().join("scan.png");
+        let file = fs::File::create(&image).unwrap();
+        file.set_len(MAX_PREVIEW_IMAGE_BYTES + 1).unwrap();
+        let preview = build_file_preview(&image).unwrap();
+        assert_eq!(preview.file_type, "unsupported");
+        assert_eq!(preview.content, "");
+        file.set_len(3).unwrap();
+        assert_eq!(build_file_preview(&image).unwrap().file_type, "image");
     }
 }

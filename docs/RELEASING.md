@@ -19,14 +19,47 @@ which:
    agree; refuses if the tag or a release for it already exists; gates on the changelog;
    composes the release notes once.
 2. `test` — the full suite from `test.yml`, as a reusable workflow.
-3. `draft` — creates a **draft release**. No git tag exists at this point.
-4. `build` — six platforms, uploading into that draft by its numeric id.
-5. `publish` — verifies the assets, then publishes. **Publishing is what creates the tag.**
+3. `build` — six platforms, unsigned. Each leg leaves its bundles as an artifact of the run. It
+   holds no secret, because it runs the build scripts of every dependency.
+4. `sign` — waits for your approval (see [The two environments](#the-two-environments)), signs
+   the updater bundles, checks every signature against the public key installed apps carry, and
+   writes `latest.json`.
+5. `draft` — creates a **draft release** named *incomplete, do not publish* and attaches
+   everything. No git tag exists at this point.
+6. `publish` — verifies what is attached, then renames and publishes the release.
+   **Publishing is what creates the tag.**
 
-A build that fails leaves no tag. `cleanup` deletes the draft and the version stays
-re-releasable. This is the whole reason the workflow is shaped this way: v1.6.9 was tagged
-before it was built, two of four platforms then failed, and recovery needed a remote tag
-deleted by hand.
+A run by hand (`workflow_dispatch`) releases from `main` only. On any other branch it has to be a
+dry run, which stops after `build`, or carry a scratch tag, which has to start with `scratch-`. A
+scratch run signs, so it needs the branch to be allowed in the environment `release` as well.
+
+A build that fails leaves no tag, and the version stays re-releasable. This is the whole reason
+the workflow is shaped this way: v1.6.9 was tagged before it was built, two of four platforms
+then failed, and recovery needed a remote tag deleted by hand.
+
+A run that fails before `draft` leaves nothing on the releases page. One that fails after it leaves
+the draft with its *incomplete* name. See [When a job fails](#when-a-job-fails).
+
+## The two environments
+
+Secrets live in two GitHub environments, not in the repository. A repository secret goes to any
+workflow on any branch, so whoever can push a branch can bring a workflow that prints it.
+
+| Environment | Secrets | May run on | Approval |
+| --- | --- | --- | --- |
+| `release` | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | branch `main` | you |
+| `website` | `WEBSITE_SYNC_TOKEN` | tags `v*`, branch `main` | none |
+
+Both are set up under **Settings → Environments**: *Deployment branches and tags → Selected
+branches and tags* for the third column, *Required reviewers* for the fourth. The secrets of the
+same name under **Settings → Secrets and variables → Actions** have to be deleted, or the
+environments protect nothing: a workflow without `environment:` still gets those.
+
+GitHub creates a missing environment by itself the first time a job names it, without any
+protection. So a green run does not prove that this has been set up.
+
+The public half of the updater key is compiled into every installed app, which is why this key
+matters more than any other secret here: it cannot be replaced for apps that are already out.
 
 ## Verifying update signatures
 
@@ -37,12 +70,9 @@ both, installed apps **refuse** the update.
 gh release view "$VERSION" --json assets --jq '.assets[].name' | grep -E 'latest\.json|\.sig$'
 ```
 
-If they are missing, `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are
-unset in the repo secrets. Note the failure mode: `release.yml`'s signing step exports those
-into `$GITHUB_ENV` **only when they exist**, because a nonexistent secret expands to an empty
-string and an empty-but-set key fails the bundler outright. So an unsigned build *succeeds*
-with a `::warning::` rather than failing. The `publish` job now checks for the signatures
-before publishing, which is what turns that warning into a stop.
+A release without them cannot come out of the workflow: `sign` stops when the key is missing, and
+`scripts/updater-manifest.mjs` when a bundle is missing, is unsigned, or is signed with another key
+than the one in `src-tauri/tauri.conf.json`. `publish` looks at what is really attached once more.
 
 The updater endpoint is `plugins.updater.endpoints` in `src-tauri/tauri.conf.json`:
 
@@ -59,6 +89,21 @@ this repo private and every installed copy's updater starts getting a 404 - sile
 the updater has no way to report it and the release itself would still look perfectly fine.
 The `publish` job's endpoint check would catch it on the next release; nothing would catch it
 in between.
+
+## When a job fails
+
+Nothing is tagged and nothing is published. What to do depends on why it failed:
+
+- **Not the code** — the job never got a runner, a download timed out, GitHub had a bad moment:
+  use **Re-run failed jobs**. The legs that succeeded keep their bundles as artifacts of the run,
+  so only the missing ones build. v1.12.3 needed this on 2026-12-08, when two macOS jobs sat
+  without a runner and were cancelled after 15 minutes. The artifacts are kept for seven days;
+  after that, re-run everything.
+- **The code** — fix it on `develop` and merge again.
+
+A draft left on the releases page is deleted by the next run that gets as far as `draft`. Never
+publish one named *incomplete* by hand. `publish` verifies `latest.json` and every `.sig` first;
+the button on the releases page does not.
 
 ## When the changelog gate fails
 
@@ -95,7 +140,7 @@ for T in $TAGS; do gh release edit "$T" --notes-file "$OUT/$T.md"; done
 
 Both caveats are load-bearing. `unset MAC_SIGNING_IDENTITY` reproduces the condition the
 published bodies were written under — the script emits the macOS quarantine block only when
-that variable is unset, matching `release.yml`. And `tr -d '\r'` is **not optional**: the API
+that variable is unset, and `release.yml` does not set it. And `tr -d '\r'` is **not optional**: the API
 returns bodies with CRLF, so without it every line reports as different. `MISS` names a
 version with no `CHANGELOG.md` section.
 
@@ -123,35 +168,24 @@ disappears from the body and from every update popover.
 
 ## Changing how releases work
 
-- `releaseDraft` in the `tauri-action` step is **inert** while `releaseId` is set — both are
-  only read inside the action's `getOrCreateRelease`, which an id bypasses. The draft state is
-  set by `draft`. Editing that input will not change anything.
-- `tagName` is **deliberately not passed**, and that changed with tauri-action v1. Under v0 it
-  was required alongside `releaseId`: a draft's asset URLs read
-  `…/releases/download/untagged-<hash>/<asset>` and the action rewrote that segment to the tag.
-  v1 writes `api.github.com/…/releases/assets/<id>` URLs instead, which name no tag at all, so
-  the input has nothing left to do — and dropping it retires a footgun: `tagName` set while
-  `releaseId` is empty is the one combination that sends the action into `getOrCreateRelease`,
-  which is how a dry run could have created six racing releases.
-- **`publish` rewrites `latest.json` before publishing it**, in *Point the updater at github.com
-  rather than the API*. v1's `api.github.com` asset URLs would work — `tauri-plugin-updater`
-  sends `Accept: application/octet-stream` — but they put every installed app on an endpoint
-  that is rate limited to 60 requests an hour per unauthenticated IP and is blocked on some
-  networks that allow `github.com`. The step maps each asset id back to its name, composes
-  `…/releases/download/<tag>/<asset>`, and replaces the attached manifest. This is safe because
-  the `signature` fields sign the bundles, not the manifest. There is no input to turn the API
-  URLs off: tauri-action#1297 added them for private repos and #885 has asked for the opt-out
-  since 2024 — if that lands, this step becomes a no-op rather than wrong, since it passes
-  already tag-shaped URLs through untouched.
-- `uploadUpdaterJson` was called `includeUpdaterJson` before v1. The old spelling is ignored
-  rather than rejected, so a leg would go green having uploaded no manifest at all.
-- `releaseBody` is what becomes `latest.json`'s `notes`. The release page's body is written by
-  `draft` and is not touched from the matrix, so dropping `releaseBody` leaves the
-  page reading correctly while the update popover is blank.
-- `npm run sync-version` **does not run in CI.** `tauri-action` invokes
-  `npm run tauri -- build`, whose npm hook would be `pretauri`; `tauri.conf.json`'s
-  `beforeBuildCommand` is `npm run vite:build`, whose hook would be `previte:build`. Neither
-  exists, so `predev`/`prebuild` are never reached. CI builds whatever is committed, which is
+- **Nothing that runs code of a dependency may see a secret**, and that includes a step in the
+  same job as one that does: a build script can leave a process running. `build` is the job for
+  such code, `sign` installs the Tauri command line with `--ignore-scripts` and runs nothing else
+  from npm.
+- `tauri-action` is **no longer used**. It wants to build, sign and upload in one job, which is
+  what the split is about. With it went two repairs of its `latest.json`: entries lost when two
+  legs finished at the same time, and URLs on `api.github.com`, which allows 60 requests an hour
+  per address.
+- `scripts/updater-manifest.mjs` names every bundle in full. A new bundle target, or a new name
+  for an old one, has to be added there and in *Collect the bundles*; until then the release stops.
+- `latest.json`'s `notes` and the body of the release page are the same file, `release-notes.md`,
+  composed once in `prepare`.
+- Apple's signature needs a macOS job of its own between `build` and `sign`, because the `.dmg` and
+  the `.app.tar.gz` are packed after it. `release-notes.sh` leaves out the "damaged" notice when
+  `MAC_SIGNING_IDENTITY` is set, which `prepare` then has to do.
+- `npm run sync-version` **does not run in CI.** The workflow runs `npx tauri build`, which has
+  no npm hook; `tauri.conf.json`'s `beforeBuildCommand` is `npm run vite:build`, whose hook would
+  be `previte:build`. That does not exists, so `predev`/`prebuild` are never reached. CI builds whatever is committed, which is
   why `prepare` asserts the three version fields agree.
 - `src-tauri/Cargo.lock` carries the crate's own version and is part of every bump commit, but
   `sync-version.mjs` does not write it.

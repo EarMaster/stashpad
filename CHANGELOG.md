@@ -11,6 +11,313 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-24
+
+### Added
+
+- **What you are writing survives an update, a crash and Cmd+Q.** The text in the editor was only in
+  the window, so installing an update threw it away without asking, and so did quitting with the
+  keyboard on a Mac. Stashpad now keeps it on your device while you type, with its attachments and
+  with the stashes you are editing, and it is there again at the next start. If you close the window
+  yourself you are still asked, and what you discard is gone
+- **The key for your AI provider can be removed.** Emptying the field kept it, as the field never
+  shows the saved one. There is a button for it now, and the key is gone from the credential store,
+  the settings and the running app. After a look at another provider the field also no longer says a
+  key is saved when it is not
+
+### Changed
+
+- **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
+  decided in the part of the app that draws the interface, so a window that hung or was reloaded
+  took syncing down with it. It now runs in the background part, and so do downloading attachments,
+  putting together what a copy holds, and creating, changing and moving stashes. Nothing changes in
+  how you use it
+- **On a Mac, Stashpad has the window buttons every other app has.** Close, minimise and zoom are now
+  the system's own, on the left inside the header, and replace the two that Stashpad drew on the
+  right. The window gets the rounded corners that go with them and can fill the screen. On Windows
+  and Linux the buttons stay where they were
+- **Text is drawn in your system's own font.** Latin text came out in the font meant for Chinese,
+  such as Microsoft YaHei on Windows, because it was named first. It is now Segoe UI on Windows, San
+  Francisco on a Mac and whatever your desktop is set to on Linux. Chinese text looks as before
+- **The expanded editor and the dialogs leave the header free.** They used to cover it, so with the
+  editor expanded you could not move or close the window, nor switch the context. They now open
+  below it. The header of the settings and the contexts is as tall as the one of the main view
+- **An exported context comes back exactly as it was.** Importing one split a note at every heading
+  of the third level, removed its blank lines, dropped its horizontal rules and forgot the version
+  written by AI. The file now says where each stash ends. Exports you made since version 1.9 are read
+  better as well; older ones do not say which headings are yours, so they come in as before
+- **You put back a download of your account one context at a time.** The notes for 1.8.0 said that
+  Stashpad reads the `export.json` of the account page, but there never was a way to do it in the
+  app. The download now also has a file for each context, which you import like any other export. If
+  your account is encrypted, that is the readable download you get with your recovery code
+- **One limit for the size of a file: 256 MB.** Files over 20 MB were turned down by the button on a
+  stash and accepted everywhere else, and those too large for the cloud were tried again and again
+  without ever arriving. Whichever way a file comes in, it is now checked the same way, and you are
+  told right away
+- **Turning on encryption makes sure you have saved the recovery code.** The question named the
+  group to type and the whole code stood above it. The code is hidden for the question now, and it
+  asks for a different group each time. One click shows the code again
+
+### Fixed
+
+- **Changing accounts no longer encrypts your stashes with the old account's key.** If you signed out
+  of an encrypted account and linked another one without restarting Stashpad, everything was sent to
+  the new account sealed with a key it does not have, and no device could open it there. The key is
+  now tied to its account and is dropped with it
+- **Your settings can no longer be replaced by the defaults.** If the settings file could not be read
+  when Stashpad started, because a virus scanner held it for a moment for example, the next change
+  wrote the defaults over it, and you were signed out and without your AI provider. Stashpad now
+  tries again and keeps the old file next to the new one. Two changes shortly after one another also
+  no longer undo each other
+- **Without a system key store, sync works again once you have entered the passphrase.** On such a
+  Linux system you stayed signed out until the next start, and a change in the settings before you
+  entered it deleted the cloud sign-in and the AI key. If you have forgotten the passphrase you can
+  now start over, or go on without it for the time being
+- **A stash waits for its attachments.** If you saved while a large file or a picture was still being
+  added, the stash went without it. The file turned up in the next one, which then could not be saved.
+  The editor now shows what is still being added, and saving waits for it. If a file cannot be added
+  you see that before anything is saved. Text you type while a stash is being saved stays in the
+  editor for the next one
+- **An edit no longer overwrites what changed elsewhere.** If another device or an assistant changed a
+  stash while you were editing it, saving replaced their text without a word. Stashpad now shows you
+  the other text and asks
+- **“Clear completed” and “Complete all” act on what they name.** With automatic context detection the
+  context could change while the question was open, and the answer then went to the new one. The
+  question now names the context and says how many stashes it is about. With a filter or a search
+  active both are hidden, because they always meant the whole context
+- **Text in angle brackets is no longer missing on the card.** Something like `<instructions>` was not
+  shown, though it was there when you copied the stash, and after a `<title>` or `<script>` the whole
+  rest was gone. You now see it as you typed it
+- **Typing Chinese, Japanese and Korean no longer sets off shortcuts.** The Enter that takes a
+  suggestion of the input method also saved, picked a tag or jumped to the next search result, and
+  Escape closed the editor
+- **AI results are complete, and newer OpenAI models work.** A long stash came back cut off and
+  replaced the text on the card. The limit now grows with the text, and if the provider still stops
+  early you get a message instead of half a text. OpenAI's newer models refused every request because
+  of settings they no longer accept
+- **A single stash can no longer freeze the window.** Rendering a large log with many asterisks took
+  minutes, and again at every start. Such a text is now shown as it is
+- **Contexts changed on another device show up without a restart.** New ones were missing from the
+  list, and if the one in use had been deleted nothing could be saved in it any more. Stashpad now
+  changes to the default context
+- **A `stashpad://` link opens its stash once.** After the settings had been open it jumped to the
+  stash of the last link again, and a link that came in while they were open was lost
+- **A changed text no longer stays hidden behind the AI's version.** The card shows and copies the
+  version written by AI, and kept doing so after you had edited the stash, so your change was nowhere
+  to be seen. That version is now dropped when the text it was made from changes
+- The settings show the address of the account this installation is linked to
+- Videos play in the preview on Windows again
+- The preview opened from the editor can be paged through all files of the stash
+- **An installation whose key has been lost can be let back in.** When the key could no longer be
+  opened, neither an approval from another device nor the recovery code helped. It now gets a new one
+  and asks to be approved again
+- **The recovery code lets an installation in for good.** It only opened your stashes until you quit
+  Stashpad and was asked for again at every start. If your other computer was gone, you could never
+  approve a new installation again
+- **An attachment you add while editing belongs to the stash only when you save.** It was sent to your
+  other devices straight away and stayed there when you discarded the edit
+- **Starting Stashpad a second time no longer clears your completed stashes.** With "clear on
+  restart", the second start cleaned up the queue of the window that was already open
+- **You are told when the database cannot be opened.** Stashpad closed again on every start without a
+  word. It now shows what is wrong and where the file is, and leaves the file alone
+- **An edit you have not saved survives leaving the stash.** Switching the context, which also
+  happens by itself when another window matches a rule, opening the settings, searching or filtering
+  threw away what you had typed into a stash. It is now still there when you come back, and closing
+  the window asks first. It is kept until you quit Stashpad, not beyond that
+- **An edit on one device no longer deletes an attachment another device has just added.** A device
+  that had not heard of the file yet listed the stash without it, and the cloud took that for a
+  removal. Taking an attachment out is now sent as just that
+- **Turning on encryption can no longer leave you unable to sync.** If you left the settings before
+  confirming the recovery code, the code was gone, there was no way to get another one, and nothing
+  you changed reached the cloud while Stashpad reported success. You are now asked before leaving,
+  can make a new code at any time until one is confirmed, and are told when the cloud refuses
+  changes
+- **A large amount of changes no longer stops the sync for good.** Everything went out in one request,
+  and when that was too large the cloud refused it, every time anew. It is now sent in parts, so a
+  first sync that breaks off goes on where it stopped
+- **What you delete on one device stays deleted.** A device that had been away for longer than the
+  cloud remembers deletions kept the stash, and brought it back everywhere with the next edit. The
+  same went for an attachment you had taken out. Both now disappear there as well, and only what
+  that device has not sent yet is kept
+- **After you erase your cloud data, your devices send everything again.** They believed it was still
+  there, so the cloud stayed empty except for what you changed afterwards. Files are also uploaded to
+  an account you link later, which only got the stashes before
+- **Two edits within the same second no longer leave your devices with different texts.** Each kept
+  its own version and reported success. The one in the cloud now counts for all of them, and an edit
+  is always newer than the version you made it to, even if the clock of another device is ahead
+- **You are told when something in the cloud cannot be decrypted.** Such an entry was mentioned once
+  and then never again. The settings now keep saying how many there are, and Stashpad fetches them
+  again as soon as it has the right key. They also say how many changes the cloud refused
+- **A sync that failed is tried again soon.** After a short interruption it took up to 15 minutes until
+  you saw what had changed on another device
+- **Switching to a context no longer undoes changes made to it elsewhere.** The switch counted as an
+  edit, so an older name, description or set of rules replaced what another device or an agent had
+  just written, and a deleted context came back empty. When a context was last used now stays on
+  each device
+- **A stash that could not be saved stays in the editor.** If writing it down failed, Stashpad
+  emptied the editor as if all was well, and the text was gone. It now stays where it is and you are
+  told why. Completing, moving, sorting and deleting also say so when they did not work
+- **What you type while a sync is running is no longer lost.** If another device had changed the
+  same stash, its version could arrive a moment after you had started editing and replace what you
+  had just written, and the lost text was never sent anywhere. The same went for a context. The
+  newer version is now kept, and an attachment added on another device arrives without bringing an
+  older text along with it
+- **Completing or moving a stash changes nothing else about it.** Both also wrote back the text as
+  the window last knew it, which could undo an edit that had just arrived from another device
+- **A copy in another context has its attachments.** Holding Shift while moving a stash copied the
+  text and silently left the files behind. The copy now gets files of its own, and waits for those
+  that are still being downloaded. Copies you made earlier stay without them
+- **Changes made during a sync are sent right afterwards.** They could wait up to 15 minutes, as did
+  an account you had just switched to encryption
+- **"Complete all" completes your stashes again.** It asked for confirmation and then changed
+  nothing
+- **The empty editor names the right keys for saving.** It said Cmd+Enter on every system, also on
+  Windows and Linux, where it is Ctrl+Enter
+- **A dialog that is taller than the window can be scrolled.** On a Linux system without a key store,
+  the buttons for setting the passphrase lay below the edge of a window of the usual size
+- A tooltip no longer stays behind in the top left corner when you click a button right after
+  reaching it, as with the gear that opens the settings
+- **Linking a different account sends it all of your stashes.** When a session had expired and you
+  linked another account without signing out first, that account only ever received what you changed
+  from then on
+- **Copying without tags takes out the tags and nothing else.** A tag with an umlaut or in another
+  script lost only its first letters, so `#größe` left `öße` behind, while `#fff`, `#include` in a
+  code block and the end of a web address were removed although they are no tags. A stash that
+  mentioned `TAGS:` anywhere was cut off right there. Such tags now also get a proper badge, and are
+  found by the filter and the suggestions while you type
+- **Attachments that are still downloading are treated as attachments.** They could not be removed
+  from a stash, the attachment filter did not count them, and dragging or copying a stash passed on an
+  empty path for them. A copy now says which files are not on this device yet
+- **Files of a deleted stash are no longer downloaded again.** The next sync fetched the attachments
+  you had just got rid of, and they stayed on the disk
+- **An attachment you add and take out again before saving is really gone.** It came back on a stash
+  you were editing, and its file stayed on the disk
+- Deleting a stash that was moved from another context now also deletes its files from the disk
+- With new stashes set to go to the bottom, a stash you complete or open again goes there too,
+  instead of keeping its old place
+- The window for moving a stash has its title in your language
+- A subscription that ends while Stashpad is linked now stops syncing and shows the upgrade option,
+  instead of failing with the same error every few minutes
+- The first sync on a new device no longer sends everything twice, and no longer adds the two
+  introductory notes to an account that already has stashes
+- An attachment with a very long name, or one that Windows does not allow, can be saved and exported
+- When another device has changed an attachment, the old file stays usable until the new one is here
+- **A large attachment no longer holds up everything else.** Files were sent in the middle of a
+  sync, so while one was on its way your text went neither out nor in. They are now transferred
+  beside it. A large file on a slow line is no longer broken off after five minutes either, only to
+  begin again from the start
+- **You are told when your cloud storage is full.** It looked like an upload that would be tried
+  again in a minute. Stashpad now says what is wrong, for as long as it is, and that your text goes
+  on syncing
+- **Notifications from your other devices keep coming when Stashpad runs for weeks.** After 30 days
+  without a restart, a change made elsewhere took up to 15 minutes to arrive
+- **Files of a stash you deleted on another device are deleted here too.** The stash was gone from
+  the list, but its attachments stayed on the disk where nothing led to them any more. Those that
+  are left from before are removed at the next start
+- **A backup of the Stashpad folder works on another computer.** Under another user name every
+  attachment looked broken, although all of the files were there
+- A description you removed from a context on one device is now removed on the others as well
+- A device whose clock is far ahead no longer keeps every other device from changing the order of
+  the stashes
+- Clearing many completed stashes with attachments no longer holds up the rest of the app
+- While a subscription is paused, Stashpad shows that syncing rests instead of an error
+- **Calling off an import leaves everything as it was.** The name, description and rules you had
+  chosen to take over stayed in the context, and pressing Escape while the files were copied brought
+  in the stashes without them
+- **You are told when a setting could not be saved.** With the disk full or the file held by another
+  program the change worked until the next start and was then gone
+- **A machine without a credential store asks about a passphrase only once.** Whoever chose to work
+  without one was asked again at every start
+- The volume of the video preview is remembered. The next change of any setting used to put the old
+  one back
+- A preview reads only the part of a file it shows, so pointing at a huge file in a project folder
+  no longer loads all of it
+- A recovery code is accepted when the last group was written with an O for a zero, or an I or L for
+  a one
+- Checking a large import for duplicates is quicker, and files of an import that was broken off are
+  removed
+- **Shortcuts do what the settings say.** Switching contexts with a function key, an arrow, the
+  space bar or the Windows key was recorded and never worked, and one with Shift also answered
+  without it. A single letter is no longer accepted: as the shortcut that shows Stashpad, it could
+  not be typed in any other program
+- **The context switcher goes by what has the focus.** Whoever used Tab to reach a context and
+  pressed Enter got the one marked before, and a stash was moved to the wrong place. Calling off a
+  move in some ways also left it waiting for the next context you picked
+- **Tags have their colors in the installed app.** They were missing there in the text of a stash.
+  In the light theme on a system set to dark, the tags on a card are readable again
+- **The preview of an attachment tells you when it cannot show it.** It went on loading forever, or
+  kept the previous picture when you moved on to a file that is not on this device yet
+- **Clearing completed stashes no longer freezes the window** when a few hundred have piled up
+- The preset for Azure OpenAI has the complete address, and the field for the model says what Azure
+  expects there
+- An update you installed by hand is noticed, and an older version is no longer offered as an update
+- Enhancing a stash with AI no longer removes a line beginning with `tags:` from the middle of the
+  text
+- A filter for a tag goes when its last stash does, also when another tag begins the same way, and a
+  web address with a `#` no longer brings up the suggestions for tags
+- Edit, move and delete show up on a card when you reach them with the keyboard, an empty context
+  description can be started with it, and Enter on a link in a stash no longer copies the stash
+- Deleting a completed stash with Shift skips the question, as it does for the others
+- You are told when copying a stash did not work
+- The dialogs for the passphrase and for signing in have the focus from the start and keep it
+- Dates and sizes follow the language of the app, and a few texts that were always English or showed
+  an internal name are translated
+- An umlaut or an accent typed into the recovery code is reported as a wrong code. In one place of
+  the code it stopped the check altogether, and the encryption settings stayed locked until you
+  opened them again
+
+### Security
+
+- **The key of an AI provider is no longer sent to another one.** If you chose a different provider
+  without entering a key for it, the one of the provider before came back at the next start and went
+  out with your requests. It is now deleted when you switch
+- **Encryption no longer trusts whatever key the server hands out.** An installation believed the
+  server at every start about which key your account has, so somebody who had taken over the server
+  could have given it one of their own and read what you wrote from then on. It now remembers the key
+  and refuses any other. Only the first time, when you approve a new installation, does it still have
+  to believe the server
+- **A link in a stash can no longer take the place of the app.** A click on one that was written in an
+  unusual way, such as `HTTPS://` in capitals, opened the page in Stashpad's own window, with nothing
+  to tell the two apart. The window now refuses to show anything but Stashpad, and text in a stash
+  can no longer bring a layout of its own that covers the app
+- **Nothing is sent unencrypted from a device that is still waiting for approval.** On an encrypted
+  account, an installation without the key could send its stashes in plain text. It now waits for the
+  key, and remembers that the account is encrypted even if the server claims otherwise
+- **A device you removed no longer gets your encrypted stashes back.** Linking it again was enough,
+  nobody had to approve it. It now starts like a new one, and forgets the key as soon as the cloud
+  turns it away
+- **Nobody can lock you out of your encrypted account with a stolen session.** Being signed in was
+  enough to replace the recovery code and the key of every device with something useless. That now
+  takes the account's key itself, and what you have keeps working until its replacement is approved.
+  You also get an email when your recovery code was used
+- **Signing out also signs the device out in the cloud.** Its access stayed valid until you removed the
+  device on the account page. Without a connection you still have to do that yourself
+- **An import tells you which project folder it links.** A file from somebody else could connect the
+  context to any folder on your computer without a word. The folder is now shown before you import,
+  and folders on the network are left out
+- **On Linux, other users of the computer cannot read your Stashpad folder.** It could be open to them,
+  depending on the system. That is corrected at the next start
+- **On a Mac, an image dragged from a browser can only become an image.** The server it came from
+  could choose the ending of the file, and with a prepared one write a file of its choice into your
+  home folder. Only known image types are accepted now
+- **The log no longer contains anything you would not want to pass on.** The names of uploaded files
+  were in it, and after an interrupted transfer a link that opened the file for an hour. On Windows
+  and Linux so was the code from linking your account
+- **Signing out also forgets the passphrase of this device.** Where Stashpad was told to remember
+  it, the copy stayed on the computer, and with it the key to what else is stored there
+- **Your files are encrypted once, and only those you attached.** Every start asked the server again
+  for older files to encrypt, and took its word for what they were called. An attacker in control of
+  the server could have had a file of their own passed off as yours
+- A server that never stops sending can no longer fill the memory during a download
+- **A stash that begins like an encrypted one is encrypted as well.** Whoever pasted such a text
+  from a log and wrote underneath it had that stash sent in readable form, and it never synced
+- A small archive that unpacks to an enormous amount of data can no longer fill the disk while it is
+  only being looked at
+- **An update has to be signed for the very version it announces.** Whoever could change the list of
+  updates, but not sign one, was able to offer an older Stashpad with a known flaw as the newest
+- "Show in folder" opens only at files Stashpad keeps or you gave it, and the window can no longer
+  have programs started for it
+
 ## [1.12.3] - 2026-12-08
 
 ### Security

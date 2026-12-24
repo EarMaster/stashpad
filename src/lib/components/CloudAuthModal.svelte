@@ -14,6 +14,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { _ } from "$lib/i18n";
     import { untrack } from "svelte";
     import { fade } from "svelte/transition";
@@ -31,6 +32,7 @@
     } from "lucide-svelte";
     import type { Settings } from "$lib/types";
     import { errorText } from "$lib/errors";
+    import { trapFocus } from "$lib/actions/trapFocus";
 
     import { log } from "$lib/utils/log";
     let {
@@ -38,12 +40,12 @@
         settings = $bindable(),
         onSuccess,
         onCancel,
-    } = $props<{
+    }: {
         open: boolean;
         settings: Settings;
         onSuccess: () => void;
         onCancel: () => void;
-    }>();
+    } = $props();
 
     /**
      * Current phase of the authorization flow.
@@ -71,7 +73,7 @@
 
     /** Escape dismisses the modal, matching every other dialog in the app. */
     function handleKeydown(event: KeyboardEvent): void {
-        if (open && event.key === "Escape") {
+        if (open && event.key === "Escape" && !isComposing(event)) {
             event.preventDefault();
             onCancel();
         }
@@ -123,13 +125,13 @@
         const trimmed = raw.trim();
         // Detect HTML: starts with '<' or contains common HTML tags
         if (trimmed.startsWith("<") || /<html|<body|<!DOCTYPE/i.test(trimmed)) {
-            return "Server error. Please try again or enter the code manually.";
+            return $_("settings.cloudSync.auth.serverError");
         }
         // Truncate excessively long messages
         if (trimmed.length > 200) {
             return trimmed.slice(0, 200) + "…";
         }
-        return trimmed || "Failed to link account";
+        return trimmed || $_("settings.cloudSync.auth.linkFailed");
     }
 
     /**
@@ -240,12 +242,6 @@
             openBrowser();
         });
     });
-
-    // Move focus into the panel once it exists, so Escape and Tab act on the modal
-    // rather than on whatever was focused in the settings page behind it.
-    $effect(() => {
-        panel?.focus();
-    });
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -277,15 +273,15 @@
 
     <!-- Modal panel -->
     <div
-        bind:this={panel}
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-sm translate-x-[-50%] translate-y-[-50%] outline-none px-4"
+        use:trapFocus
+        class="fixed dialog-below-header z-[100] w-full max-w-sm outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby="cloud-auth-title"
         tabindex="-1"
     >
         <div
-            class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-hidden"
+            class="bg-popover text-popover-foreground border border-border shadow-xl rounded-xl overflow-y-auto"
         >
                 <!-- Header -->
                 <div class="flex items-center justify-between px-5 pt-5 pb-3">
@@ -378,7 +374,7 @@
                                             )}
                                             bind:value={linkCode}
                                             onkeydown={(e) => {
-                                                if (e.key === "Enter")
+                                                if (e.key === "Enter" && !isComposing(e))
                                                     exchangeLinkCode();
                                             }}
                                             autocomplete="off"

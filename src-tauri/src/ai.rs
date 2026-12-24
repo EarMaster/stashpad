@@ -48,8 +48,103 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// What `max_tokens` is called at OpenAI now. Its newer models refuse the old name, and
+    /// most other providers do not know this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     stream: bool,
+}
+
+impl<'a> ChatRequest<'a> {
+    /// `limit` includes what a reasoning model thinks before it answers.
+    fn new(
+        endpoint: &str,
+        model: &'a str,
+        system_prompt: &'a str,
+        user_content: &'a str,
+        limit: u32,
+    ) -> Self {
+        let renamed = speaks_openai(endpoint);
+        Self {
+            model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_content,
+                },
+            ],
+            temperature: (!fixes_temperature(model)).then_some(0.3),
+            max_tokens: (!renamed).then_some(limit),
+            max_completion_tokens: renamed.then_some(limit),
+            stream: false,
+        }
+    }
+
+    /// Leave out an optional setting that the provider's refusal names. Whether there was one.
+    ///
+    /// Which model takes which setting changes with every release and is not something this
+    /// app could keep a list of. The provider says it, so it is asked.
+    fn drop_refused(&mut self, refusal: &str) -> bool {
+        if self.temperature.is_some() && refusal.contains("temperature") {
+            self.temperature = None;
+            return true;
+        }
+        let limited = self.max_tokens.is_some() || self.max_completion_tokens.is_some();
+        if limited && (refusal.contains("max_tokens") || refusal.contains("max_completion_tokens"))
+        {
+            self.max_tokens = None;
+            self.max_completion_tokens = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// OpenAI itself, or OpenAI's models at Azure.
+fn speaks_openai(endpoint: &str) -> bool {
+    let host = provider_host(endpoint);
+    host == "api.openai.com"
+        || host.ends_with(".openai.azure.com")
+        || host.ends_with(".services.ai.azure.com")
+}
+
+/// OpenAI's reasoning models, which refuse any temperature but their own. A router puts the
+/// maker in front of the name, as in `openai/o3`.
+fn fixes_temperature(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let mut letters = name.chars();
+    let o_series =
+        letters.next() == Some('o') && letters.next().is_some_and(|c| c.is_ascii_digit());
+    o_series || name.starts_with("gpt-5")
+}
+
+/// Room for an answer to this text: rewriting it takes about as many tokens as it has, and
+/// a reasoning model spends some on thinking first.
+fn answer_limit(user_content: &str) -> u32 {
+    let own = u32::try_from(user_content.chars().count() / 2).unwrap_or(u32::MAX);
+    own.saturating_add(4096).min(16_384)
+}
+
+/// The text of an answer, unless it was cut off.
+fn answer_text(data: &serde_json::Value) -> Result<String, UiError> {
+    let choice = &data["choices"][0];
+    // Half a text looks like a whole one, and it would take the place of the stash's own.
+    if choice["finish_reason"] == "length" {
+        return Err(UiError::new(
+            "ai.cut_off",
+            "The AI provider stopped before the text was finished, because it became too long.",
+        ));
+    }
+    choice["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "No content in API response".into())
 }
 
 fn chat_url(endpoint: &str) -> String {
@@ -64,7 +159,7 @@ pub fn same_endpoint(a: &str, b: &str) -> bool {
 async fn post_chat(
     endpoint: &str,
     api_key: &str,
-    request: &ChatRequest<'_>,
+    mut request: ChatRequest<'_>,
 ) -> Result<serde_json::Value, UiError> {
     let client = reqwest::Client::builder()
         .connect_timeout(AI_CONNECT_TIMEOUT)
@@ -72,21 +167,28 @@ async fn post_chat(
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-    let mut builder = client.post(chat_url(endpoint)).json(request);
-    if !api_key.is_empty() {
-        builder = builder.bearer_auth(api_key);
-    }
-    let response = builder
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach the AI provider: {}", e))?;
+    let response = loop {
+        let mut builder = client.post(chat_url(endpoint)).json(&request);
+        if !api_key.is_empty() {
+            builder = builder.bearer_auth(api_key);
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach the AI provider: {}", e))?;
 
-    let status = response.status();
-    if !status.is_success() {
+        let status = response.status();
+        if status.is_success() {
+            break response;
+        }
         let body = response.text().await.unwrap_or_default();
+        // Ends, as each round leaves one setting less to refuse.
+        if matches!(status.as_u16(), 400 | 422) && request.drop_refused(&body) {
+            continue;
+        }
         let snippet: String = body.chars().take(300).collect();
         return Err(format!("{}: {}", status.as_u16(), snippet).into());
-    }
+    };
     response
         .json()
         .await
@@ -136,7 +238,6 @@ pub(crate) async fn complete(
     settings_state: &State<'_, Arc<SettingsState>>,
     system_prompt: &str,
     user_content: &str,
-    max_tokens: u32,
 ) -> Result<String, UiError> {
     let config = usable_config(settings_state)?;
     if is_apple_intelligence(&config) {
@@ -147,27 +248,14 @@ pub(crate) async fn complete(
         .await;
     }
 
-    let request = ChatRequest {
-        model: &config.model,
-        messages: vec![
-            ChatMessage {
-                role: "system",
-                content: system_prompt,
-            },
-            ChatMessage {
-                role: "user",
-                content: user_content,
-            },
-        ],
-        temperature: Some(0.3),
-        max_tokens,
-        stream: false,
-    };
-    let data = post_chat(&config.endpoint, &config.api_key, &request).await?;
-    data["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| "No content in API response".into())
+    let request = ChatRequest::new(
+        &config.endpoint,
+        &config.model,
+        system_prompt,
+        user_content,
+        answer_limit(user_content),
+    );
+    answer_text(&post_chat(&config.endpoint, &config.api_key, request).await?)
 }
 
 /// Improve a stash's text with the saved provider. The frontend supplies the prompt and the
@@ -183,7 +271,7 @@ pub async fn ai_enhance(
     if is_apple_intelligence(&config) {
         return Err("AI configuration is incomplete".into());
     }
-    complete(&settings_state, &system_prompt, &user_content, 1024).await
+    complete(&settings_state, &system_prompt, &user_content).await
 }
 
 /// The settings a connection test runs against: what the form currently shows, which may not
@@ -217,23 +305,16 @@ pub async fn ai_test_connection(
         test.api_key
     };
 
-    let request = ChatRequest {
-        model: &test.model,
-        messages: vec![
-            ChatMessage {
-                role: "system",
-                content: "You are a connection tester.",
-            },
-            ChatMessage {
-                role: "user",
-                content: "Say \"OK\" to confirm the connection works.",
-            },
-        ],
-        temperature: None,
-        max_tokens: 10,
-        stream: false,
-    };
-    post_chat(&test.endpoint, &api_key, &request)
+    // The same request an enhancement makes, so a test that passes means one will work.
+    let question = "Say \"OK\" to confirm the connection works.";
+    let request = ChatRequest::new(
+        &test.endpoint,
+        &test.model,
+        "You are a connection tester.",
+        question,
+        answer_limit(question),
+    );
+    post_chat(&test.endpoint, &api_key, request)
         .await
         .map(|_| ())
 }
@@ -276,6 +357,72 @@ mod tests {
         assert!(!is_apple_intelligence(&config));
         config.preset_id = None;
         assert!(!is_apple_intelligence(&config));
+    }
+
+    fn body(endpoint: &str, model: &str) -> serde_json::Value {
+        serde_json::to_value(ChatRequest::new(endpoint, model, "s", "u", 100)).unwrap()
+    }
+
+    #[test]
+    fn openai_is_told_the_limit_by_its_new_name() {
+        for endpoint in [
+            "https://api.openai.com/v1",
+            "https://mine.openai.azure.com/openai/v1",
+        ] {
+            let sent = body(endpoint, "gpt-4o");
+            assert_eq!(sent["max_completion_tokens"], 100);
+            assert!(sent.get("max_tokens").is_none());
+        }
+        let sent = body("http://localhost:11434/v1", "llama3");
+        assert_eq!(sent["max_tokens"], 100);
+        assert!(sent.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn a_reasoning_model_gets_no_temperature() {
+        for model in ["o3", "o4-mini", "gpt-5.1", "openai/o3"] {
+            assert!(body("https://x.example", model)
+                .get("temperature")
+                .is_none());
+        }
+        for model in ["gpt-4o", "olmo", "opus", "llama3"] {
+            assert!(body("https://x.example", model)
+                .get("temperature")
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn a_setting_the_provider_refuses_is_left_out_once() {
+        let mut request = ChatRequest::new("https://x.example", "m", "s", "u", 100);
+        assert!(!request.drop_refused("model not found"));
+        assert!(request.drop_refused("Unsupported parameter: 'max_tokens'"));
+        assert!(!request.drop_refused("Unsupported parameter: 'max_tokens'"));
+        assert!(request.drop_refused("temperature does not support 0.3"));
+        assert!(!request.drop_refused("temperature does not support 0.3"));
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_off_is_an_error() {
+        let answer = |reason: &str| {
+            serde_json::json!({ "choices": [{
+                "finish_reason": reason,
+                "message": { "content": "half a sen" },
+            }]})
+        };
+        assert_eq!(answer_text(&answer("stop")).unwrap(), "half a sen");
+        assert_eq!(
+            answer_text(&answer("length")).unwrap_err().code,
+            "ai.cut_off"
+        );
+        assert!(answer_text(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn a_long_text_gets_room_for_a_long_answer() {
+        assert_eq!(answer_limit(""), 4096);
+        assert_eq!(answer_limit(&"x".repeat(10_000)), 9096);
+        assert_eq!(answer_limit(&"x".repeat(1_000_000)), 16_384);
     }
 
     #[test]

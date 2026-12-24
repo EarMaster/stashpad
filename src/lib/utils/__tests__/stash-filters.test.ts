@@ -16,7 +16,6 @@ import type { Attachment, StashItem } from '../../types';
 import {
     attachmentKinds,
     countAttachmentFilters,
-    liveAttachments,
     matchesAttachmentFilters,
     matchesFilters,
     matchesTagFilters,
@@ -55,22 +54,6 @@ const withImageAndCode = stash('both', [
 ]);
 
 describe('stash filters', () => {
-    describe('liveAttachments', () => {
-        it('keeps attachments that still have a path', () => {
-            expect(liveAttachments(withImage)).toHaveLength(1);
-        });
-
-        it('drops tombstoned attachments, which keep their row but lose the path', () => {
-            const tombstoned = stash('removed', [attachment('gone.png', '')]);
-            expect(liveAttachments(tombstoned)).toEqual([]);
-        });
-
-        it('tolerates a stash with no attachments array', () => {
-            const bare = { ...plain, attachments: undefined } as unknown as StashItem;
-            expect(liveAttachments(bare)).toEqual([]);
-        });
-    });
-
     describe('attachmentKinds', () => {
         it('classifies by extension', () => {
             expect(attachmentKinds(withImage)).toEqual(new Set(['image']));
@@ -102,11 +85,15 @@ describe('stash filters', () => {
             expect(matchesAttachmentFilters(withImage, ['none'])).toBe(false);
         });
 
-        it('treats a stash whose only attachment was removed as having none', () => {
-            const tombstoned = stash('removed', [attachment('gone.png', '')]);
-            expect(matchesAttachmentFilters(tombstoned, ['none'])).toBe(true);
-            expect(matchesAttachmentFilters(tombstoned, ['any'])).toBe(false);
-            expect(matchesAttachmentFilters(tombstoned, ['image'])).toBe(false);
+        it('counts an attachment whose file has not been downloaded yet', () => {
+            const pending = stash('synced', [attachment('shot.png', '')]);
+            expect(matchesAttachmentFilters(pending, ['image'])).toBe(true);
+            expect(matchesAttachmentFilters(pending, ['none'])).toBe(false);
+        });
+
+        it('tolerates a stash with no attachments array', () => {
+            const bare = { ...plain, attachments: undefined } as unknown as StashItem;
+            expect(matchesAttachmentFilters(bare, ['none'])).toBe(true);
         });
 
         it('matches a single kind', () => {
@@ -142,6 +129,8 @@ describe('stash filters', () => {
         it('matches whole tags only', () => {
             expect(matchesTagFilters(stash('a #bug here'), ['#bug'])).toBe(true);
             expect(matchesTagFilters(stash('a #bugfix here'), ['#bug'])).toBe(false);
+            expect(matchesTagFilters(stash('a #bugé here'), ['#bug'])).toBe(false);
+            expect(matchesTagFilters(stash('see x.test/a#bug'), ['#bug'])).toBe(false);
         });
 
         it('ORs the selected tags', () => {

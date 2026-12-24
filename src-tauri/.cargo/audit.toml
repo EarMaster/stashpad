@@ -1,0 +1,16 @@
+# What `cargo audit` does not report, each with the reason it cannot matter here. Remove an
+# entry as soon as the crate can be raised.
+[advisories]
+ignore = [
+    # Only the AVX-512 code of curve25519-dalek 4, which needs a nightly compiler. Releases are
+    # built with stable.
+    "RUSTSEC-2026-0620",
+    # Needs a crafted database and WAL file beside each other. Stashpad opens only its own.
+    "RUSTSEC-2026-0459",
+    # quick-xml reads property lists of the app itself (Tauri) and X11 protocol files while
+    # building (xcb), never anything from outside.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # rkyv is in the lock file for an optional feature that is not compiled in.
+    "RUSTSEC-2026-0235",
+]

@@ -15,7 +15,8 @@
 
 <script lang="ts">
   import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-  import { nowIso, nowMs } from "$lib/utils/time";
+  import { showError } from "$lib/utils/show-error";
+  import { nowMs } from "$lib/utils/time";
   import type { StashItem, FilePreviewData, Attachment } from "$lib/types";
   import { detectLanguage } from "$lib/utils/language-detection";
   import { _ } from "$lib/i18n";
@@ -33,6 +34,7 @@
     ListOrdered,
     Code,
     Heading,
+    Loader2,
     Maximize2,
     Minimize2,
     TriangleAlert,
@@ -44,6 +46,7 @@
     rankRefCandidates,
     refLabel,
   } from "$lib/utils/stash-refs";
+  import { isHexColor, tagBeingTyped } from "$lib/utils/tags";
   import {
     findFileTrigger,
     formatFileRef,
@@ -64,22 +67,18 @@
   import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import Tooltip from "./Tooltip.svelte";
   import { fade } from "svelte/transition";
-  import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { convertFileSrc } from "@tauri-apps/api/core";
+  import { Listeners } from "$lib/utils/listeners";
   import { onMount, onDestroy, untrack, tick } from "svelte";
 
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
+  import type { AddedAsset } from "$lib/stores/edit-drafts.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
-  import {
-    checkAttachmentSizeLimits,
-    calculateTotalAttachmentSize,
-    formatBytes,
-  } from "$lib/utils/format";
-  import { locale } from "$lib/i18n";
   import { tooltip } from "$lib/actions/tooltip";
   import { resizeImage, getAttachmentKind } from "$lib/utils/files";
   import { reportError } from "$lib/utils/error-reporting";
   import { errorText } from "$lib/errors";
+  import { isComposing } from "$lib/utils/keyboard";
 
   import { log } from "$lib/utils/log";
   let {
@@ -88,6 +87,8 @@
     existingStashId,
     content = $bindable(""),
     files = $bindable([]),
+    addedAssets = $bindable([]),
+    removedAssets = $bindable([]),
     initialFiles = [],
     onSave,
     onCancel,
@@ -99,16 +100,34 @@
     resizeImages = true,
     minHeight,
     maxHeight,
-  } = $props<{
+  }: {
     onStash?: (stashId?: string) => void;
     currentContextId?: string;
     /** When editing an existing stash, pass its ID for proper file storage */
     existingStashId?: string;
     content?: string;
     files?: Attachment[];
+    /**
+     * Files added and removed since the edit began: the added ones are deleted when it is
+     * cancelled, the removed ones when it is saved.
+     *
+     * By id, not by path. Two attachments of one name used to share a path, so an
+     * `indexOf(filePath)` lookup found whichever came first - which meant removing the
+     * second one un-tracked the first, and the survivor's file was then deleted on save.
+     */
+    addedAssets?: AddedAsset[];
+    removedAssets?: string[];
     /** Original attachments when editing - used for tracking adds/removes */
     initialFiles?: Attachment[];
-    onSave?: (content: string, files: Attachment[]) => Promise<void> | void;
+    /**
+     * Save an existing stash. If this fails or resolves to false, the editor keeps what is
+     * in it.
+     */
+    onSave?: (
+      content: string,
+      removedAttachments: string[],
+      addedAttachments: Attachment[],
+    ) => Promise<boolean>;
     onCancel?: () => void;
     saveLabel?: string;
     autoFocus?: boolean;
@@ -120,7 +139,7 @@
     resizeImages?: boolean;
     minHeight?: number | string;
     maxHeight?: number | string;
-  }>();
+  } = $props();
 
   let minHeightValue = $derived.by(() => {
     if (typeof minHeight === 'number') return `${Math.max(200, minHeight)}px`;
@@ -134,7 +153,10 @@
   // Generate or use existing stash ID for file storage organization
   // This ensures files are stored in the correct folder structure before the stash is saved
   // Using $state so we can regenerate the ID after saving a new stash
-  let stashId = $state(untrack(() => existingStashId) ?? crypto.randomUUID());
+  // A draft that is picked up again keeps the id its files were saved under.
+  let stashId = $state(
+    untrack(() => existingStashId ?? files[0]?.stashId) ?? crypto.randomUUID(),
+  );
 
   $effect(() => {
     if (existingStashId && existingStashId !== stashId) {
@@ -191,13 +213,11 @@
   let pasteChoiceDialogOpen = $state(false);
   let pendingPasteText = $state<string | null>(null);
 
-  // Track files added/removed during edit session for deferred file operations
-  // Added files should be deleted on cancel, removed files should be deleted on save
-  // Tracked by id, not by path. Two attachments of one name used to share a path, so an
-  // `indexOf(filePath)` lookup found whichever came first - which meant removing the
-  // second one un-tracked the first, and the survivor's file was then deleted on save.
-  let addedAssets = $state<{ id: string; filePath: string }[]>([]);
-  let removedAssets = $state<{ id: string; filePath: string }[]>([]);
+  // Whatever the draft of a new stash already holds when it is picked up again was added
+  // to it as well.
+  untrack(() => {
+    if (!existingStashId) addedAssets = [...files];
+  });
 
   // Attachments that could not be added, shown as a warning chip next to the file list.
   // Not a dialog: a failed drop must not block typing, and the chip waits until it is
@@ -213,6 +233,105 @@
   /** The chip text for a file that could not be saved. */
   function saveFailedMessage(name: string, err: unknown): string {
     return $_("editor.attachmentErrors.saveFailed", { values: { name, reason: errorText(err) } });
+  }
+
+  // Files are added, and the stash is saved, one after another. A large file or a picture
+  // that is made smaller takes a while, and a stash saved in that time used to go without
+  // it: the file then turned up in the next one, which could not be saved because of it.
+  let adding = $state(0);
+  let queue: Promise<unknown> = Promise.resolve();
+  /** Moves on when the editor is emptied or left, which drops what is still being added. */
+  let session = 0;
+
+  function inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const result = queue.then(work);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  /** Add one file. `store` puts it into the cache under the id of the stash it is for. */
+  async function addFile(
+    name: string,
+    logContext: string,
+    store: (stashId: string) => Promise<Attachment>,
+  ) {
+    const started = session;
+    adding++;
+    try {
+      await inTurn(async () => {
+        if (started !== session) return;
+        const attachment = await store(stashId);
+        if (started !== session) {
+          await adapter.deleteAsset(attachment.id, attachment.filePath);
+          return;
+        }
+        files = [...files, attachment];
+        // Tracked so that it can be deleted again when the edit is cancelled.
+        addedAssets = [
+          ...addedAssets,
+          { id: attachment.id, filePath: attachment.filePath },
+        ];
+      });
+    } catch (err) {
+      noteAttachmentError(err, logContext, saveFailedMessage(name, err));
+    } finally {
+      adding--;
+    }
+  }
+
+  const IMAGE_TYPES: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+  };
+
+  /** The picture made smaller, or null if it is small enough or cannot be read. */
+  async function shrink(file: File): Promise<File | null> {
+    try {
+      const resized = await resizeImage(file);
+      if (resized === file) return null;
+      return new File([resized], file.name, {
+        type: resized.type,
+        lastModified: nowMs(),
+      });
+    } catch (err) {
+      log.warn("Failed to resize an image, keeping it as it is", err);
+      return null;
+    }
+  }
+
+  /** Add dropped files, making large pictures smaller if the settings say so. */
+  async function addPaths(paths: string[]) {
+    await Promise.all(
+      paths.map((path) => {
+        const name = path.split(/[\\/]/).pop() || "file";
+        const extension = name.split(".").pop()?.toLowerCase() ?? "";
+        return addFile(name, "Failed to save dropped asset", async (stash) => {
+          if (resizeImages && /^(jpe?g|png|webp|gif|bmp)$/.test(extension)) {
+            const smaller = await readImage(path, name, extension).then(
+              (image) => image && shrink(image),
+            );
+            if (smaller) {
+              return adapter.saveAsset(smaller, currentContextId, stash);
+            }
+          }
+          return adapter.saveAssetFromPath(path, currentContextId, stash);
+        });
+      }),
+    );
+  }
+
+  async function readImage(path: string, name: string, extension: string) {
+    try {
+      const data = await adapter.readHandedOverFile(path);
+      const type = IMAGE_TYPES[extension] ?? "application/octet-stream";
+      return new File([data], name, { type });
+    } catch (err) {
+      log.warn("Failed to read a dropped image for resizing", err);
+      return null;
+    }
   }
 
   // Clear confirmation dialog state
@@ -245,15 +364,14 @@
   const modLabel = isMacPlatform ? "⌘" : "Ctrl+";
   const altLabel = isMacPlatform ? "⌥" : "Alt+";
   const shiftLabel = isMacPlatform ? "⇧" : "Shift+";
+  const enterLabel = isMacPlatform ? "↩" : "Enter";
 
   const adapter = new DesktopStorageAdapter();
 
   // Tauri native drag-drop event listeners
-  let unlistenDrop: UnlistenFn | null = null;
-  let unlistenEnter: UnlistenFn | null = null;
-  let unlistenLeave: UnlistenFn | null = null;
+  const listeners = new Listeners();
 
-  onMount(async () => {
+  onMount(() => {
     // Track modifier key state for paste override
     window.addEventListener("keydown", handleShiftDown);
     window.addEventListener("keyup", handleShiftUp);
@@ -261,23 +379,23 @@
     window.addEventListener("resize", adjustTextareaHeight);
 
     // Listen for Tauri's native drag-drop events
-    unlistenEnter = await listen("tauri://drag-enter", () => {
+    listeners.on("tauri://drag-enter", () => {
       dragOver = true;
     });
 
-    unlistenLeave = await listen("tauri://drag-leave", () => {
+    listeners.on("tauri://drag-leave", () => {
       dragOver = false;
     });
 
-    unlistenDrop = await listen<{
+    listeners.on<{
       paths: string[];
       position: { x: number; y: number };
-    }>("tauri://drag-drop", async (event) => {
+    }>("tauri://drag-drop", async (drop) => {
       dragOver = false;
       // Every editor hears every drop, so exactly one may take it: the editor it landed
       // in, or - for a drop outside every editor and every stash card - the main one.
       // A drop on a card outside an editor is Queue.svelte's.
-      const { x, y } = event.payload.position;
+      const { x, y } = drop.position;
       const targetEditor = findEditorAtPosition(x, y);
       if (targetEditor) {
         if (targetEditor !== rootEl) return;
@@ -287,7 +405,7 @@
 
       // A browser drop carries no file paths: its image is read back from the drag
       // and handed over as a scratch file, so it takes the same path as a Finder drop.
-      let paths = event.payload.paths;
+      let paths = drop.paths;
       if (paths.length === 0) {
         try {
           paths = [await adapter.readDroppedImage()];
@@ -296,91 +414,7 @@
           return;
         }
       }
-      for (const path of paths) {
-        try {
-          // Check if it's an image and we need to resize
-          const isImage = /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(path);
-          if (resizeImages && isImage) {
-            try {
-              // Read the file manually to resize it
-              const data = await adapter.readHandedOverFile(path);
-              const blob = new Blob([data], { type: "image/jpeg" }); // mime type guess, resizeImage handles check
-
-              // resizeImage expects File or Blob.
-              // We need to name it correct so it can detect type from name if blob type is generic?
-              // Actually resizeImage checks file.type.
-              // Let's try to get mime from extension or just pass a File object
-              const fileName = path.split(/[\\/]/).pop() || "image.png";
-              // Simple mime mapping for the file creation
-              const ext = fileName.split(".").pop()?.toLowerCase();
-              let mime = "application/octet-stream";
-              if (ext === "png") mime = "image/png";
-              else if (ext === "jpg" || ext === "jpeg") mime = "image/jpeg";
-              else if (ext === "webp") mime = "image/webp";
-              else if (ext === "gif") mime = "image/gif";
-
-              const originalFile = new File([data], fileName, { type: mime });
-              const resizedBlob = await resizeImage(originalFile);
-
-              // If it was resized, it returns a Blob. If not, it returns original File.
-              // We need to save it.
-              // If it's the original file, we can use saveAssetFromPath (more efficient as it might copy/move?)
-              // BUT saveAssetFromPath invokes rust which reads file again.
-              // If we already read it, might as well use saveAsset.
-              // Actually, if resizeImage returns the original object, we can strictly check reference.
-
-              if (resizedBlob === originalFile) {
-                // No resize needed, use efficient path method
-                const attachment = await adapter.saveAssetFromPath(
-                  path,
-                  currentContextId,
-                  stashId,
-                );
-                files = [...files, attachment];
-                addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-              } else {
-                // Resized, save the new blob
-                // Need to convert Blob to File
-                const newFile = new File([resizedBlob], fileName, {
-                  type: resizedBlob.type,
-                  lastModified: nowMs(),
-                });
-
-                const attachment = await adapter.saveAsset(
-                  newFile,
-                  currentContextId,
-                  stashId,
-                );
-                files = [...files, attachment];
-                addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-              }
-            } catch (resizeErr) {
-              log.warn(
-                "Failed to resize image, falling back to original",
-                resizeErr,
-              );
-              const attachment = await adapter.saveAssetFromPath(
-                path,
-                currentContextId,
-                stashId,
-              );
-              files = [...files, attachment];
-              addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-            }
-          } else {
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              currentContextId,
-              stashId,
-            );
-            files = [...files, attachment];
-            // Track added file for cleanup on cancel
-            addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-          }
-        } catch (err) {
-          noteAttachmentError(err, "Failed to save dropped asset", saveFailedMessage(path.split(/[\\/]/).pop() ?? path, err));
-        }
-      }
+      await addPaths(paths);
     });
   });
 
@@ -390,9 +424,7 @@
     window.removeEventListener("blur", handleBlurReset);
     window.removeEventListener("resize", adjustTextareaHeight);
 
-    unlistenEnter?.();
-    unlistenLeave?.();
-    unlistenDrop?.();
+    listeners.stop();
   });
 
   function focusOnMount(node: HTMLTextAreaElement) {
@@ -496,16 +528,13 @@
 
     const cursorParams = getCursorParams();
     const textBeforeCursor = content.slice(0, cursorParams.end);
-    const wordMatch = textBeforeCursor.match(/#[\w-]*$/); // Match #word at end
+    const typed = tagBeingTyped(textBeforeCursor);
 
-    if (wordMatch) {
-      const query = wordMatch[0].slice(1).toLowerCase(); // remove #
-      const matchIndex = wordMatch[0].startsWith("#") ? wordMatch.index! : wordMatch.index! + 1;
-      const tagCandidate = wordMatch[0];
+    if (typed) {
+      const query = typed.text.slice(1).toLowerCase(); // remove #
 
-      // Option 1: Strict exclusion of hex colors from triggering autocomplete
-      const hexRule = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-      if (hexRule.test(tagCandidate)) {
+      // A color is not a tag, so it gets no suggestions.
+      if (isHexColor(typed.text)) {
         showSuggestions = false;
         return;
       }
@@ -517,7 +546,7 @@
       if (filteredTags.length > 0) {
         showSuggestions = true;
         focusedTagIndex = 0;
-        triggerStart = matchIndex;
+        triggerStart = typed.start;
 
         updateSuggestionPosition(cursorParams.end);
       } else {
@@ -622,37 +651,18 @@
     // Check for files first (skip when Shift is held to force inline paste)
     if (!forceInline && clipboardData.files && clipboardData.files.length > 0) {
       e.preventDefault();
-      for (let i = 0; i < clipboardData.files.length; i++) {
-        const file = clipboardData.files[i];
-        try {
-          let fileToSave = file;
-
-          if (resizeImages && file.type.startsWith("image/")) {
-            try {
-              const resizedBlob = await resizeImage(file);
-              if (resizedBlob !== file) {
-                fileToSave = new File([resizedBlob], file.name, {
-                  type: resizedBlob.type,
-                  lastModified: nowMs(),
-                });
-              }
-            } catch (e) {
-              log.warn("Failed to resize pasted image", e);
-            }
-          }
-
-          const attachment = await adapter.saveAsset(
-            fileToSave,
-            currentContextId,
-            stashId,
-          );
-          files = [...files, attachment];
-          // Track added file for cleanup on cancel
-          addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-        } catch (err) {
-          noteAttachmentError(err, "Failed to save pasted file", saveFailedMessage(file.name, err));
-        }
-      }
+      // All of them before the first wait: the list is empty once this event is over.
+      await Promise.all(
+        Array.from(clipboardData.files, (file) =>
+          addFile(file.name, "Failed to save pasted file", async (stash) => {
+            const smaller =
+              resizeImages && file.type.startsWith("image/")
+                ? await shrink(file)
+                : null;
+            return adapter.saveAsset(smaller ?? file, currentContextId, stash);
+          }),
+        ),
+      );
       return;
     }
 
@@ -689,9 +699,6 @@
    * Detects the programming language from content and uses the appropriate file extension.
    */
   async function saveTextAsAttachment(text: string) {
-    // Detect language from content to determine file extension
-    const detection = await detectLanguage(text);
-
     // Generate a filename based on first line or timestamp
     const firstLine = text.split("\n")[0].slice(0, 30).trim();
     const safeName = firstLine.replace(/[^a-zA-Z0-9_-]/g, "_") || "pasted_code";
@@ -705,19 +712,10 @@
     const blob = new Blob([text], { type: mimeType });
     const file = new File([blob], filename, { type: mimeType });
 
-    try {
-      const attachment = await adapter.saveAsset(
-        file,
-        currentContextId,
-        stashId,
-        detection.language ?? undefined,
-      );
-      files = [...files, attachment];
-      // Track added file for cleanup on cancel
-      addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-    } catch (err) {
-      noteAttachmentError(err, "Failed to save text as attachment", saveFailedMessage(filename, err));
-    }
+    await addFile(filename, "Failed to save text as attachment", async (stash) => {
+      const { language } = await detectLanguage(text);
+      return adapter.saveAsset(file, currentContextId, stash, language ?? undefined);
+    });
   }
 
   /**
@@ -758,64 +756,75 @@
     pasteChoiceDialogOpen = false;
   }
 
+  let isEmpty = $derived(!content.trim() && files.length === 0);
+
   async function save(e?: Event) {
-    if (!content.trim() && files.length === 0) return;
+    if (isSaving || (isEmpty && adding === 0)) return;
     const invertPosition = (e as KeyboardEvent | MouseEvent)?.shiftKey ?? false;
+    // The one on screen now. It can follow the window in front to another while this waits.
+    const contextId = currentContextId ?? "default";
+    const started = session;
+    const failures = attachmentErrors.length;
     isSaving = true;
     try {
-      // Delete files that were removed during the edit session
-      for (const asset of removedAssets) {
-        try {
-          await adapter.deleteAsset(asset.id, asset.filePath);
-        } catch (err) {
-          log.error("Failed to delete removed asset:", err);
-        }
-      }
-
-      if (onSave) {
-        await onSave(content, files);
-      } else {
-        if (!currentContextId) {
-          log.error("Context ID required for new stash");
-          return;
-        }
-        const stash: StashItem = {
-          id: stashId, // Use pre-generated ID for consistency with file storage
-          content,
-          files: [], // Deprecated
-          attachments: files.map((f) => ({
-            ...f,
-            id: f.id || crypto.randomUUID(),
-            stashId: stashId,
-          })),
-          createdAt: nowIso(),
-          contextId: currentContextId,
-        };
-        await adapter.saveStash(stash, { invertPosition });
-        content = "";
-        files = [];
-        // Collapse expanded editor after stashing
-        isExpanded = false;
-        // Generate a new ID for the next stash to avoid overwriting the one we just saved
-        stashId = crypto.randomUUID();
-        onStash?.(stash.id);
-      }
-
-      // Clear tracking arrays after successful save
-      addedAssets = [];
-      removedAssets = [];
-      attachmentErrors = [];
+      while (adding > 0) await queue;
+      // Nothing is saved if the editor was emptied or left meanwhile, nor without a file
+      // that could not be added: the warning about it says so, and saving again goes ahead.
+      if (session !== started || isEmpty || attachmentErrors.length > failures) return;
+      await inTurn(() => (onSave ? saveChanges() : saveNew(contextId, invertPosition)));
     } catch (e) {
-      log.error(e);
+      // What is in the editor stays there, so nothing is lost.
+      showError($_("editor.saveFailed"), e);
     } finally {
       isSaving = false;
     }
+  }
+
+  async function saveChanges() {
+    const added = new Set(addedAssets.map((asset: AddedAsset) => asset.id));
+    const saved = await onSave?.(
+      content,
+      removedAssets,
+      files.filter((file: Attachment) => added.has(file.id)),
+    );
+    if (!saved) return;
+    session++;
+    addedAssets = [];
+    removedAssets = [];
+    attachmentErrors = [];
+  }
+
+  async function saveNew(contextId: string, invertPosition: boolean) {
+    const text = content;
+    const saved = files;
+    const created = await adapter.createStash(
+      {
+        id: stashId,
+        contextId,
+        content: text,
+        attachments: saved,
+      },
+      invertPosition,
+    );
+    // Only what was saved goes. Whoever went straight on typing keeps it for the next one.
+    content = content.startsWith(text) ? content.slice(text.length) : content;
+    const ids = new Set(saved.map((file: Attachment) => file.id));
+    files = files.filter((file: Attachment) => !ids.has(file.id));
+    addedAssets = addedAssets.filter((asset: AddedAsset) => !ids.has(asset.id));
+    removedAssets = [];
+    attachmentErrors = [];
+    // Collapse expanded editor after stashing
+    isExpanded = false;
+    // The next stash needs an id of its own
+    stashId = crypto.randomUUID();
+    onStash?.(created.id);
   }
 
   /**
    * Handle cancel - clean up any files added during this edit session.
    */
   async function handleCancel() {
+    session++;
     // Delete files that were added during this edit session
     for (const asset of addedAssets) {
       try {
@@ -841,7 +850,7 @@
     const skipConfirm = e.shiftKey;
 
     // Only show clear if there's something to clear
-    if (!content.trim() && files.length === 0) return;
+    if (isEmpty && adding === 0) return;
 
     if (skipConfirm) {
       doClear();
@@ -854,6 +863,7 @@
    * Actually clear the editor content and attachments.
    */
   async function doClear() {
+    session++;
     // Delete all files that were added during this session
     for (const asset of addedAssets) {
       try {
@@ -874,6 +884,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (isComposing(e)) return;
     if (showFileSuggestions && fileSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1015,7 +1026,7 @@
     // which triggers a macOS permission prompt / context menu.
     if (e.key.toLowerCase() === "v" && mod && e.shiftKey) {
       e.preventDefault();
-      invoke<string>("read_clipboard_text")
+      adapter.readClipboardText()
         .then((text) => {
           if (!text || !textareaRef) return;
           const start = textareaRef.selectionStart;
@@ -1052,7 +1063,7 @@
   /**
    * Remove a file from the list.
    * If the file was originally part of the stash, track it for deletion on save.
-   * If it was added during this session, remove it from the added list.
+   * If it was added during this session, delete it.
    */
   function removeFile(index: number) {
     const attachment = files[index];
@@ -1061,18 +1072,18 @@
     // Check if this file was added during this edit session. Matched on the attachment
     // id: with two same-named attachments the path is not unique, and matching on it
     // un-tracked the wrong one - so the file the user meant to keep was deleted instead.
-    const addedIndex = addedAssets.findIndex((a) =>
+    const addedIndex = addedAssets.findIndex((a: AddedAsset) =>
       a.id && attachment.id ? a.id === attachment.id : a.filePath === attachment.filePath
     );
     if (addedIndex !== -1) {
-      // File was added during this session, just remove from tracking
-      addedAssets = addedAssets.filter((_, i) => i !== addedIndex);
+      // Added during this session and stored already, so it goes right away
+      addedAssets = addedAssets.filter((_: AddedAsset, i: number) => i !== addedIndex);
+      adapter.deleteAsset(attachment.id, attachment.filePath).catch((err) => {
+        log.error("Failed to delete a file that was taken out again:", err);
+      });
     } else {
-      // File was part of the original stash, track for deletion on save
-      removedAssets = [
-        ...removedAssets,
-        { id: attachment.id, filePath: attachment.filePath },
-      ];
+      // Part of the original stash: goes when the edit is saved
+      removedAssets = [...removedAssets, attachment.id];
     }
   }
 
@@ -1246,22 +1257,15 @@
     try {
       // The backend opens the dialog, so it knows these files were picked - see handover.rs.
       const paths = await adapter.pickFiles($_("editor.selectFilesTitle"), true);
-      if (paths.length > 0) {
-        for (const path of paths) {
-          try {
-            const attachment = await adapter.saveAssetFromPath(
-              path,
-              currentContextId,
-              stashId,
-            );
-            files = [...files, attachment];
-            // Track added file for cleanup on cancel
-            addedAssets = [...addedAssets, { id: attachment.id, filePath: attachment.filePath }];
-          } catch (err) {
-            noteAttachmentError(err, "Failed to save picked file", saveFailedMessage(path.split(/[\\/]/).pop() ?? path, err));
-          }
-        }
-      }
+      await Promise.all(
+        paths.map((path) =>
+          addFile(
+            path.split(/[\\/]/).pop() ?? path,
+            "Failed to save picked file",
+            (stash) => adapter.saveAssetFromPath(path, currentContextId, stash),
+          ),
+        ),
+      );
     } catch (err) {
       log.error("Failed to open file picker", err);
     }
@@ -1269,9 +1273,10 @@
 </script>
 
 {#if isExpanded}
-  <!-- Backdrop overlay — clicking it collapses the editor -->
+  <!-- Backdrop overlay — clicking it collapses the editor. Backdrop and editor stay below the
+       header and what it opens (z-50), which remain usable while the editor is expanded. -->
   <button
-    class="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm cursor-default"
+    class="fixed inset-0 z-30 bg-black/40 backdrop-blur-sm cursor-default"
     onclick={toggleExpand}
     tabindex="-1"
     aria-label={$_("editor.collapse")}
@@ -1283,7 +1288,7 @@
   bind:this={rootEl}
   data-editor-root
   class="{isExpanded
-    ? 'fixed inset-4 z-50 shadow-2xl'
+    ? 'fixed inset-x-4 top-[calc(var(--header-height)+0.5rem)] bottom-4 z-40 shadow-2xl'
     : 'relative'} flex flex-col rounded-xl border border-border bg-[var(--muted-editor)] text-card-foreground transition-all duration-200 overflow-hidden"
   style={isExpanded ? '' : `min-height: ${minHeightValue}; max-height: ${maxHeightValue};`}
   ondrop={handleDrop}
@@ -1393,9 +1398,10 @@
 
   <textarea
     class="flex-1 bg-transparent resize-none outline-none text-sm p-4 placeholder:text-muted-foreground/50 font-mono min-h-full"
-    placeholder={$_("editor.placeholder")}
+    placeholder={$_("editor.placeholder", { values: { shortcut: `${modLabel}${enterLabel}` } })}
     bind:value={content}
     bind:this={textareaRef}
+    readonly={isSaving && !!onSave}
     onkeydown={handleKeydown}
     oninput={handleInput}
     onpaste={handlePaste}
@@ -1633,7 +1639,16 @@
             <span>{attachmentErrors.length}</span>
           </button>
         {/if}
-        {#if files.length === 0 && attachmentErrors.length === 0}
+        {#if adding > 0}
+          <span
+            class="shrink-0 flex items-center gap-1 px-2 py-0.5 text-[10px] text-muted-foreground"
+            role="status"
+          >
+            <Loader2 size={10} class="animate-spin" aria-hidden="true" />
+            <span>{$_("editor.addingFiles", { values: { count: adding } })}</span>
+          </span>
+        {/if}
+        {#if files.length === 0 && attachmentErrors.length === 0 && adding === 0}
           <span class="text-[10px] text-muted-foreground/60 italic"
             >{$_("editor.dragFilesHere")}</span
           >
@@ -1653,7 +1668,7 @@
         <button
           class="bg-muted text-muted-foreground hover:bg-muted/80 px-3 py-1.5 rounded-md font-medium text-xs transition-colors shadow-sm disabled:opacity-50"
           onclick={handleClear}
-          disabled={!content.trim() && files.length === 0}
+          disabled={isEmpty && adding === 0}
           title={$_("contexts.shiftClickToSkip")}
           use:tooltip
         >
@@ -1663,7 +1678,7 @@
       <button
         class="bg-primary text-primary-foreground hover:bg-primary/90 px-3 py-1.5 rounded-md font-medium text-xs transition-colors shadow-sm disabled:opacity-50"
         onclick={save}
-        disabled={isSaving || (!content && files.length === 0)}
+        disabled={isSaving || (isEmpty && adding === 0)}
       >
         {isSaving ? $_("editor.saving") : saveLabel || $_("editor.addStash")}
       </button>
@@ -1674,7 +1689,7 @@
 <!-- File Preview Modal -->
 <FilePreviewModal
   bind:open={previewModalOpen}
-  {files}
+  files={files.map((file: Attachment) => file.filePath).filter((path) => path !== "")}
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />

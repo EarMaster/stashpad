@@ -38,11 +38,6 @@
 //! another, and binding the epoch stops one made for an older content key being presented
 //! as current. Neither is optional.
 
-// Ships ahead of its callers: enrolment and the conversion sweep are the next piece of
-// work, and this is the foundation they are built on. The tests below exercise every item,
-// so nothing here is unverified - only uncalled. The allow comes off when enrolment lands.
-#![allow(dead_code)]
-
 use crate::uierror::UiError;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rand::RngCore;
@@ -224,6 +219,7 @@ pub fn unwrap_with_device(
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| "bad key length")?;
     let plaintext = cipher
         .decrypt(XNonce::from_slice(nonce), ciphertext)
+        .map(Zeroizing::new)
         .map_err(|_| "this wrapped key is not for this installation".to_string())?;
 
     if plaintext.len() != 32 {
@@ -292,9 +288,21 @@ pub fn parse_recovery_code(input: &str) -> Result<Zeroizing<[u8; RECOVERY_SECRET
         .collect::<String>()
         .to_ascii_uppercase();
 
+    // The checksum is part of what was written down, so its letters are read the same way.
     let body = cleaned
         .strip_prefix("SP1")
-        .ok_or_else(|| "a recovery code starts with SP1".to_string())?;
+        .ok_or_else(|| "a recovery code starts with SP1".to_string())?
+        .replace(['I', 'L'], "1")
+        .replace('O', "0");
+
+    // Below, the length is in bytes and the text is cut at one of them, which must not be in the
+    // middle of an umlaut.
+    if !body.is_ascii() {
+        return Err(UiError::new(
+            "e2ee.recovery_code_malformed",
+            "this does not look like a recovery code",
+        ));
+    }
 
     let expected = RECOVERY_SECRET_BYTES * 8 / 5 + RECOVERY_CHECKSUM_CHARS;
     if body.len() != expected {
@@ -417,21 +425,24 @@ pub fn wrap_to_api_key(
     user_id: &str,
     epoch: u32,
 ) -> Result<(String, String), UiError> {
-    use hkdf::Hkdf;
-
     let salt: [u8; 16] = rand::random();
+    let key = api_key_wrap_key(api_key, &salt, user_id, epoch);
+    Ok((STANDARD.encode(salt), seal_key(&key, content_key)?))
+}
+
+fn api_key_wrap_key(api_key: &str, salt: &[u8], user_id: &str, epoch: u32) -> Zeroizing<[u8; 32]> {
+    use hkdf::Hkdf;
 
     let mut info = Vec::with_capacity(64);
     info.extend_from_slice(b"stashpad/e2ee/v1/apikey");
     info.extend_from_slice(user_id.as_bytes());
     info.extend_from_slice(&epoch.to_be_bytes());
 
-    let hk = Hkdf::<Sha256>::new(Some(&salt), api_key.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(salt), api_key.as_bytes());
     let mut key = Zeroizing::new([0u8; 32]);
     hk.expand(&info, key.as_mut())
         .expect("32 bytes is within the HKDF output limit");
-
-    Ok((STANDARD.encode(salt), seal_key(&key, content_key)?))
+    key
 }
 
 // ---------------------------------------------------------------------------------------
@@ -484,11 +495,23 @@ pub fn check_verifier(content_key: &ContentKey, verifier: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What shows the server that this installation holds the content key.
+///
+/// The server keeps a hash of it and asks for it before a way into the account is replaced.
+/// It says nothing about the key: it is derived one way, under a label of its own.
+pub fn key_proof(content_key: &ContentKey) -> String {
+    STANDARD.encode(derive_from(content_key, b"stashpad/e2ee/v1/key-proof"))
+}
+
 fn verifier_key(content_key: &ContentKey) -> Zeroizing<[u8; 32]> {
+    derive_from(content_key, b"stashpad/e2ee/v1/verify")
+}
+
+fn derive_from(content_key: &ContentKey, label: &[u8]) -> Zeroizing<[u8; 32]> {
     use hkdf::Hkdf;
     let hk = Hkdf::<Sha256>::from_prk(content_key.as_slice()).expect("32-byte PRK");
     let mut key = Zeroizing::new([0u8; 32]);
-    hk.expand(b"stashpad/e2ee/v1/verify", key.as_mut())
+    hk.expand(label, key.as_mut())
         .expect("32 bytes is within the HKDF output limit");
     key
 }
@@ -525,6 +548,7 @@ fn open_key(key: &[u8; 32], wrapped: &str) -> Option<ContentKey> {
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     let plaintext = cipher
         .decrypt(XNonce::from_slice(&raw[..24]), &raw[24..])
+        .map(Zeroizing::new)
         .ok()?;
     if plaintext.len() != 32 {
         return None;
@@ -738,6 +762,15 @@ mod tests {
     }
 
     #[test]
+    fn an_umlaut_in_a_recovery_code_is_an_error_and_not_a_crash() {
+        // 47 letters, one of two bytes and three more are the 52 bytes a code has, and the text
+        // is cut after 48: in the middle of the umlaut.
+        let typed = format!("SP1{}\u{fc}{}", "A".repeat(47), "A".repeat(3));
+        let err = parse_recovery_code(&typed).unwrap_err();
+        assert_eq!(err.code, "e2ee.recovery_code_malformed");
+    }
+
+    #[test]
     fn a_recovery_code_without_the_prefix_is_refused() {
         let code = new_recovery_code();
         let without = code.printed.trim_start_matches("SP1-").to_string();
@@ -789,6 +822,56 @@ mod tests {
         assert!(!check_verifier(&new_content_key(), &verifier));
         assert!(!check_verifier(&ck, "not base64 at all !!"));
         assert!(!check_verifier(&ck, ""));
+    }
+
+    const DEVICE_WRAP: &str = "bR950lH3j3uct8cBN50w2miUVszgTnsuUVuqU/Mq/EG4DlJPfxhygq5Ucl3PN/l7QTTKy8MnQ3R41XjlDgGewj5LSuPWYjr//UnQ5E1keXi9X7ISKdSS4EsT9t3mDCK2BwB3JCws+wo=";
+    const VERIFIER: &str =
+        "TDnppcgRI9es933upb4Fn4YMmoPoqtOftd6aGK1IKsOv6SWpXId1OFR/K8Z0NwRtY2EnVUUZUxxXryS5Clbr";
+    const KEY_PROOF: &str = "bA4SFAPu0pkkLyr3S43KSVZaic27Jo66RY7oIayKv58=";
+    const FINGERPRINT: &str = "8MSY-WF85-TTFB-H60X";
+    const RECOVERY_SALT: &str = "6/In2SbIfY9b1wLyKwR3XQ==";
+    const RECOVERY_WRAP: &str = "cYdI9OJOiCvtFsDvn+da4duY7MmRjR+65KLzQoFnrsyPIUKX/4rELJxWQmQOMVeXEePoNL1OXkHpnr1KR6DX7lXKtvocoNOi";
+    const ACCESS_KEY: &str = "sk_stashpad_fixture";
+    const ACCESS_KEY_SALT: &str = "JNVU+nMb+6PluBaX8s3KwQ==";
+    const ACCESS_KEY_WRAP: &str = "WPYT+o+5SdZNriFPwlvM/c22TAmI3gpoyGK42bqtxzcgx1ullIa6ZsB6byyLAzj1M6X9VmcMo4B8rYCEYxuojTe5rrBeBCjB";
+
+    /// Values a released version made. The other tests seal and open with the same code, so
+    /// they go on passing when a derivation changes - and nobody's key opens any more.
+    #[test]
+    fn values_from_a_released_version_still_open() {
+        let ck: ContentKey = Zeroizing::new([11u8; 32]);
+        let user = "11111111-1111-4111-8111-111111111111";
+        let device = DeviceKeypair::from_secret_bytes([5u8; 32]);
+        assert_eq!(
+            *unwrap_with_device(&device, DEVICE_WRAP, user, 1).unwrap(),
+            *ck
+        );
+        assert!(check_verifier(&ck, VERIFIER));
+        assert_eq!(key_proof(&ck), KEY_PROOF);
+        assert_eq!(fingerprint(user, &device.public_bytes()), FINGERPRINT);
+        // The same one is in `cloud/src/recovery.rs`.
+        let code = "SP1-TN5J-SKPV-CXRT-M05Y-Y8YC-YG6Q-GWQ3-7H15-S00X-9DYG-4GM6-71K7-BHF1";
+        assert_eq!(
+            *unwrap_with_recovery(code, RECOVERY_SALT, RECOVERY_WRAP, user, 1).unwrap(),
+            *ck
+        );
+        // The last group, too, as people read it: `BHF1`.
+        let misread = code
+            .replace('1', "l")
+            .replace('0', "o")
+            .replacen("SPl", "SP1", 1);
+        assert_eq!(
+            *parse_recovery_code(&misread).unwrap(),
+            *parse_recovery_code(code).unwrap()
+        );
+        // And this one in `cloud/src/middleware/api_key.rs`.
+        let kek = api_key_wrap_key(
+            ACCESS_KEY,
+            &STANDARD.decode(ACCESS_KEY_SALT).unwrap(),
+            user,
+            1,
+        );
+        assert_eq!(*open_key(&kek, ACCESS_KEY_WRAP).unwrap(), *ck);
     }
 
     // --- base32 ---

@@ -1,6 +1,6 @@
 {
   "name": "stashpad",
-  "version": "1.12.3",
+  "version": "1.13.0",
   "description": "The staging area for your AI context.",
   "author": {
     "name": "Nico Wiedemann",
@@ -27,6 +27,7 @@
     "check:changelog": "node scripts/check-changelog.mjs",
     "check:lockfiles": "node scripts/check-lockfiles.mjs",
     "check:temporal": "node scripts/check-temporal.mjs",
+    "check:types": "tsc --noEmit && svelte-check --threshold error",
     "predev": "npm run sync-version",
     "dev": "tauri dev",
     "vite:dev": "vite",
@@ -44,7 +45,7 @@
     "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^6.2.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tailwindcss/postcss": "^4.1.17",
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/cli": "^2.12.4",
@@ -60,10 +61,11 @@
     "playwright": "^1.63.0",
     "postcss": "^8.5.6",
     "svelte": "^5.57.2",
+    "svelte-check": "^4.8.1",
     "tailwindcss": "^4.1.17",
     "tailwindcss-animate": "^1.0.7",
     "typescript": "~5.9.3",
-    "vite": "^7.2.6",
+    "vite": "^8.4.4",
     "vitest": "^4.0.16"
   },
   "dependencies": {

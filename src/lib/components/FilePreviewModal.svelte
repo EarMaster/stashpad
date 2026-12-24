@@ -27,36 +27,38 @@
         Code,
     } from "lucide-svelte";
     import type { FilePreviewData } from "$lib/types";
-    import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+    import { convertFileSrc } from "@tauri-apps/api/core";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
     import {
         highlightCode,
         getLanguageForExtension,
         SUPPORTED_LANGUAGES,
     } from "$lib/utils/language-detection";
-    import markedInstance, { sanitizeHtml } from "$lib/utils/markdown";
+    import { escapeHtml, safeParse, sanitizeHtml } from "$lib/utils/markdown";
     import { formatBytes } from "$lib/utils/format";
     import { locale } from "$lib/i18n";
     import { tooltip } from "$lib/actions/tooltip";
     import { externalLinks } from "$lib/actions/externalLinks";
 
+    import { errorText } from "$lib/errors";
     import { log } from "$lib/utils/log";
     let {
         open = $bindable(false),
         files = [],
         filePath = $bindable(""),
         onClose,
-    } = $props<{
+    }: {
         open?: boolean;
         files?: string[];
         filePath?: string;
         onClose: () => void;
-    }>();
+    } = $props();
 
     let dialogRef = $state<HTMLDialogElement | null>(null);
     let contentRef = $state<HTMLDivElement | null>(null);
     let previewData = $state<FilePreviewData | null>(null);
     let loading = $state(false);
+    let loadError = $state("");
 
     /**
      * Convert file path to video source URL for Tauri.
@@ -72,15 +74,19 @@
     let saveTimeout: ReturnType<typeof setTimeout>;
 
     async function loadPreview(path: string) {
+        // Not the previous file any more, whatever comes of this one.
+        previewData = null;
+        loadError = "";
         if (!path) return;
         loading = true;
         try {
-            previewData = await adapter.readFileForPreview(path);
+            const preview = await adapter.readFileForPreview(path);
+            if (path === filePath) previewData = preview;
         } catch (err) {
             log.error("Failed to load file preview:", err);
-            previewData = null;
+            if (path === filePath) loadError = errorText(err, $_("filePreview.failed"));
         } finally {
-            loading = false;
+            if (path === filePath) loading = false;
         }
     }
 
@@ -133,9 +139,7 @@
 
         // For markdown files, render synchronously as HTML
         if (isMarkdown()) {
-            highlightedContent = sanitizeHtml(
-                markedInstance.parse(previewData.content) as string,
-            );
+            highlightedContent = safeParse(previewData.content);
             return;
         }
 
@@ -143,12 +147,14 @@
         highlightLoading = true;
         highlightCode(previewData.content, currentLanguage() ?? undefined)
             .then((result) => {
-                highlightedContent = result.html;
+                highlightedContent = sanitizeHtml(result.html);
                 highlightLoading = false;
             })
             .catch(() => {
                 // Fallback to plain text if highlighting fails
-                highlightedContent = previewData?.content ?? "";
+                highlightedContent = sanitizeHtml(
+                    escapeHtml(previewData?.content ?? ""),
+                );
                 highlightLoading = false;
             });
     });
@@ -185,10 +191,7 @@
         clearTimeout(saveTimeout);
         saveTimeout = setTimeout(async () => {
             try {
-                const s = await adapter.getSettings();
-                s.videoVolume = volume;
-                s.videoMuted = muted;
-                await adapter.saveSettings(s);
+                await adapter.saveVideoVolume(volume, muted);
             } catch (e) {
                 log.error("Failed to save volume setting", e);
             }
@@ -202,9 +205,7 @@
     });
 
     $effect(() => {
-        if (open && filePath) {
-            loadPreview(filePath);
-        }
+        if (open) loadPreview(filePath);
     });
 
     /**
@@ -258,7 +259,7 @@
      */
     async function openFileLocation() {
         try {
-            await invoke("show_in_folder", { path: filePath });
+            await adapter.showInFolder(filePath);
         } catch (err) {
             log.error("Failed to open file location", err);
         }
@@ -271,7 +272,7 @@
      */
     async function handleCopyPath() {
         try {
-            await invoke("copy_to_clipboard", { text: filePath });
+            await adapter.copyToClipboard(filePath);
             copied = true;
             setTimeout(() => {
                 copied = false;
@@ -305,7 +306,7 @@
         aria-modal="true"
     >
         <div
-            class="relative flex h-full w-full items-center justify-center p-4 md:p-8"
+            class="relative flex h-full w-full items-center justify-center px-4 pt-[calc(var(--header-height)+0.5rem)] pb-4 md:px-8"
             transition:fade={{ duration: 150 }}
         >
             <!-- Navigation Buttons -->
@@ -339,7 +340,7 @@
             <!-- Modal Content Container -->
             <div
                 bind:this={contentRef}
-                class="relative flex max-h-[90vh] max-w-[90vw] flex-col rounded-xl border border-border bg-card shadow-2xl overflow-hidden min-h-[300px] min-w-[300px]"
+                class="relative flex max-h-full max-w-[90vw] flex-col rounded-xl border border-border bg-card shadow-2xl overflow-hidden min-h-[300px] min-w-[300px]"
                 transition:scale={{ duration: 150, start: 0.95 }}
                 role="document"
             >
@@ -458,7 +459,7 @@
                                     class="w-full h-full max-h-[calc(90vh-12rem)] overflow-auto bg-muted/50 rounded-lg p-6 prose prose-sm dark:prose-invert max-w-none border border-border"
                                     use:externalLinks
                                 >
-                                    {@html sanitizeHtml(highlightedContent)}
+                                    {@html highlightedContent}
                                 </div>
                             {:else}
                                 <!-- Syntax Highlighted Code -->
@@ -478,9 +479,7 @@
                                     <pre
                                         class="p-4 text-xs font-mono text-foreground whitespace-pre min-w-max"><code
                                             class="hljs block"
-                                            >{@html sanitizeHtml(
-                                                highlightedContent,
-                                            )}</code
+                                            >{@html highlightedContent}</code
                                         ></pre>
                                 </div>
                             {/if}
@@ -522,6 +521,10 @@
                             </button>
                         </div>
                     </footer>
+                {:else if loadError}
+                    <div class="flex-1 flex items-center justify-center p-8">
+                        <p class="text-sm text-muted-foreground" role="alert">{loadError}</p>
+                    </div>
                 {:else}
                     <!-- Loading State (Initial) -->
                     <div class="flex-1 flex items-center justify-center p-8">

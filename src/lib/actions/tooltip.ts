@@ -234,6 +234,9 @@ export function tooltip(
     function show() {
         if (!title) return;
 
+        // A click asks twice, for the pointer and for the focus. hide() only knows the last
+        // timer, so an earlier one left running would outlive the element.
+        if (showTimeout) clearTimeout(showTimeout);
         showTimeout = setTimeout(() => {
             createTooltip();
             // Need to wait for the next frame to get accurate dimensions

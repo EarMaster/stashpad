@@ -15,6 +15,10 @@
   --electric-violet: #8b5cf6;
   --amber: #f59e0b;
 
+  /* What the header takes at the top of every view. On macOS the system's window buttons are
+     placed for the middle of it (src-tauri/tauri.macos.conf.json), so the two go together. */
+  --header-height: 52px;
+
   /* Light Mode Defaults */
   --background: #f9fafb;
   /* Zinc-50 */
@@ -79,12 +83,25 @@
 
 /* Tailwind Theme Extensions */
 @theme {
-  /* Inter has no CJK glyphs. Naming the system Chinese fonts before `system-ui` makes Chinese
-     render in PingFang (macOS), Microsoft YaHei (Windows) or Noto (Linux) rather than in whatever
-     the platform's generic fallback picks, while Latin text stays in Inter. */
-  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
-    "Noto Sans SC", system-ui, Avenir, Helvetica, Arial, sans-serif;
+  /* The system's own interface font: Segoe UI, San Francisco, or whatever a Linux desktop is
+     set to. It comes first because the fonts after it have Latin letters too and would draw
+     all text, not only the Chinese they are here for: naming PingFang (macOS), Microsoft
+     YaHei (Windows) and Noto (Linux) keeps the platform's generic fallback from picking. */
+  --font-sans: system-ui, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Noto Sans SC", sans-serif;
   --color-background: var(--background);
+}
+
+/* A dialog centred in what the header leaves free, and never tall enough to reach it: the
+   header is the title bar, with the window's buttons in it. A column, so that the box inside
+   shrinks to fit and what scrolls in it can scroll. */
+@utility dialog-below-header {
+  display: flex;
+  flex-direction: column;
+  top: calc(50% + var(--header-height) / 2);
+  left: 50%;
+  max-height: calc(100vh - var(--header-height) - 2rem);
+  translate: -50% -50%;
 }
 
 /* Base Layer Styles */
@@ -260,14 +277,6 @@
   background-color: var(--tag-bg-dark, var(--tag-bg));
   border-color: var(--tag-border-dark, var(--tag-border, transparent));
   color: var(--tag-text-dark, var(--tag-text));
-}
-
-@media (prefers-color-scheme: dark) {
-  :global(:not(.light)) .ai-tag {
-    background-color: var(--tag-bg-dark, var(--tag-bg));
-    border-color: var(--tag-border-dark, var(--tag-border, transparent));
-    color: var(--tag-text-dark, var(--tag-text));
-  }
 }
 
 /* Color badges rendered via safeParse() / injectBadges(). */

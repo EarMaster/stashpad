@@ -69,7 +69,7 @@ Two things bite when writing a `drive`:
 
 `.github/workflows/screenshots.yml` runs on a published release, captures the released
 tag, and commits the result into the website repo, which deploys on push. It needs the
-`WEBSITE_SYNC_TOKEN` secret — a fine-grained PAT with `contents: write` on
-`EarMaster/stashpad-website` — since a workflow's own token cannot reach another
+`WEBSITE_SYNC_TOKEN` secret in the environment `website` — a fine-grained PAT with
+`contents: write` on `EarMaster/stashpad-website` — since a workflow's own token cannot reach another
 repository. An unchanged UI produces byte-identical files and therefore no commit, so a
 release that did not touch the interface does not spend the website's deploy throttle.

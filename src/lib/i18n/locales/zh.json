@@ -12,16 +12,13 @@
     "madeWith": "使用 Tauri 和 Svelte 5 构建"
   },
   "common": {
-    "back": "返回",
     "save": "保存",
     "cancel": "取消",
     "delete": "删除",
     "edit": "编辑",
-    "copy": "复制",
     "copied": "已复制！",
     "clear": "清除",
     "remove": "移除",
-    "add": "添加",
     "loading": "正在加载…",
     "active": "活动",
     "default": "默认",
@@ -30,7 +27,9 @@
     "minimize": "最小化",
     "current": "当前",
     "imported": "已导入",
-    "select": "选择…"
+    "select": "选择…",
+    "previous": "上一个",
+    "next": "下一个"
   },
   "header": {
     "autoContext": "自动上下文",
@@ -43,7 +42,6 @@
   "settings": {
     "title": "设置",
     "backToStash": "返回暂存项",
-    "loadingSettings": "正在加载设置…",
     "contextManagement": {
       "title": "上下文管理",
       "manageContexts": "管理上下文",
@@ -61,8 +59,7 @@
       "language": {
         "label": "语言",
         "description": "选择你偏好的语言",
-        "automatic": "自动",
-        "automaticDescription": "使用系统语言设置"
+        "automatic": "自动"
       },
       "newStashPosition": {
         "label": "新暂存项位置",
@@ -124,7 +121,8 @@
       },
       "clickToSet": "点击设置…",
       "pressShortcut": "请按下快捷键…",
-      "clearShortcut": "清除快捷键"
+      "clearShortcut": "清除快捷键",
+      "needsModifier": "请加上 Ctrl 或 Alt…"
     },
     "clearCompleted": {
       "label": "自动清除已完成",
@@ -159,18 +157,18 @@
         "description": "你的 API 密钥（可选）",
         "show": "显示 API 密钥",
         "hide": "隐藏 API 密钥",
-        "savedPlaceholder": "已保存 - 输入以替换"
+        "savedPlaceholder": "已保存 - 输入以替换",
+        "remove": "移除已保存的 API 密钥"
       },
       "model": {
         "label": "模型名称",
-        "description": "要使用的具体模型（例如 gpt-4o-mini）。"
+        "description": "要使用的具体模型（例如 gpt-4o-mini）。",
+        "azure": "你在 Azure 中的部署名称，不一定与模型名称相同。"
       },
       "systemPrompt": {
         "label": "系统提示词",
         "description": "用于 AI 增强的指令。它们保存在一个外部文件中，方便编辑。",
         "edit": "编辑提示词文件",
-        "create": "创建并打开",
-        "fallbackHint": "正在使用默认的备用提示词。创建该文件即可自定义指令。",
         "reloaded": "已从磁盘重新加载系统提示词"
       },
       "appleIntelligence": {
@@ -178,8 +176,7 @@
       },
       "testConnection": "测试连接",
       "testSuccess": "连接成功！",
-      "testFailed": "连接失败：{error}",
-      "corsHint": "（请检查 LM Studio 设置中是否已启用“Cross-Origin (CORS)”）"
+      "testFailed": "连接失败：{error}"
     },
     "updates": {
       "checkForUpdates": "检查更新…",
@@ -211,12 +208,16 @@
         "freeNote": "云同步需要订阅",
         "free": "免费版",
         "upgrade": "升级",
-        "manage": "管理"
+        "manage": "管理",
+        "trialing": "试用中",
+        "past_due": "付款逾期",
+        "paused": "已暂停，不进行同步",
+        "canceled": "已取消"
       },
       "usage": {
         "attachments": "{count} 个附件",
         "records": "{stashes} 个暂存项，{contexts} 个上下文",
-        "overQuota": "你已超出存储配额。目前不会阻止任何操作，但请移除不再需要的附件。"
+        "overQuota": "你已超出存储配额。文本仍会继续同步，但新附件不会。请删除不再需要的附件以腾出空间。"
       },
       "title": "云同步",
       "beta": {
@@ -224,18 +225,9 @@
         "description": "云同步仍处于封闭测试阶段，即将推出。加入候补名单即可抢先体验。",
         "waitlist": "加入候补名单"
       },
-      "enable": {
-        "label": "启用云同步",
-        "description": "在多台设备之间同步你的暂存项和上下文"
-      },
-      "endpoint": {
-        "label": "API 端点",
-        "description": "云服务的根 API 端点"
-      },
       "auth": {
         "login": "使用 GitHub 登录",
         "logout": "退出登录",
-        "loggedInAs": "已登录为 {email}",
         "status": "云同步",
         "authenticated": "已启用",
         "notAuthenticated": "未启用",
@@ -255,13 +247,18 @@
         "syncError": "同步失败",
         "attachmentUploadFailed": "无法上传 {fileName}，将在 {minutes} 分钟后重试",
         "attachmentUploadFailedMany": "无法上传 {fileName} 及另外 {count} 个文件，将在 {minutes} 分钟后重试",
+        "changesRefused": "服务器未接受 {count} 项更改，它们只保存在此设备上",
+        "recordsUnreadable": "云端有 {count} 项内容无法在此设备上解密",
         "sessionExpired": "会话已过期",
         "loginAgain": "重新登录",
         "logoutConfirm": {
           "title": "退出登录？",
           "description": "这台设备将停止同步。你的暂存项会保留在这里。",
           "keepFolders": "在这台设备上保留与你的上下文关联的项目文件夹"
-        }
+        },
+        "syncNow": "立即同步",
+        "serverError": "服务器响应异常。请重试，或手动输入代码。",
+        "linkFailed": "无法关联账户"
       }
     }
   },
@@ -280,7 +277,12 @@
     "unlockAction": "解锁",
     "workLocally": "不设置，仅在本地工作",
     "rememberedNotice": "已在这台电脑上记住密码短语，任何能访问你用户账户的人都可以恢复它。",
-    "forgetRemembered": "启动时重新询问"
+    "forgetRemembered": "启动时重新询问",
+    "lockedNotice": "尚未输入此安装的密码短语，因此云同步和 AI 服务商密钥暂不可用。",
+    "forgotten": "忘记了？",
+    "notNow": "暂时不输入，继续使用",
+    "forgetWarning": "Stashpad 随后会忘记此密码短语及其保护的所有内容：你的云端登录、AI 服务商密钥以及此安装的加密密钥。你的暂存项会原样保留。之后你可以设置新的密码短语并重新登录。如果你的账户已加密，则需要重新批准此安装，或使用你的恢复码。",
+    "forgetAction": "重新开始"
   },
   "encryption": {
     "title": "加密",
@@ -300,9 +302,14 @@
     "recoveryIntro": "请现在把它写下来，或保存到你的密码管理器中。它只显示这一次，之后无法再次显示。",
     "recoveryWarning": "如果你丢失了所有安装以及这个恢复码，你的暂存项将无法恢复，无论是你还是我们都做不到。我们无法为任何人破例。",
     "copyCode": "复制恢复码",
-    "typeBackLabel": "输入最后一组（{group}），以确认你已保存它",
-    "typeBackMismatch": "这不是恢复码的最后一组。请检查你写下的内容。",
+    "typeBackLabel": "现在请根据你保存的内容输入标记的那一组，即 {prefix} 之后的第 {number} 组。",
+    "typeBackMismatch": "这不是所要求的那一组。请检查你写下的内容。",
     "confirmWrittenDown": "我已经写下来了",
+    "codeUnconfirmed": "你还没有确认恢复码，在确认之前不会同步任何内容。上次的恢复码无法再次显示，请创建一个新的，它会取代旧的恢复码。",
+    "newCode": "创建新的恢复码",
+    "leaveTitle": "不确认恢复码就离开？",
+    "leaveDescription": "离开后恢复码会消失，并且在你确认恢复码之前不会同步任何内容。你之后可以在这里创建新的恢复码。",
+    "leaveConfirm": "离开",
     "converting": "正在加密你的暂存项，还剩 {count} 个。你可以继续工作；如果关闭应用，下次会从中断处继续。",
     "convertingDone": "所有内容均已加密。点击“完成”以封存该账户。",
     "progressLabel": "加密进度",
@@ -319,9 +326,13 @@
     "confirmMatchHint": "如果两者不同，请不要批准，可能有其他人正在试图进入。",
     "approve": "批准此安装",
     "thisInstallation": "此安装",
-    "activeCount": "有 {count} 个安装可以读取你的暂存项。"
+    "activeCount": "有 {count} 个安装可以读取你的暂存项。",
+    "confirmCode": "确认",
+    "showCodeAgain": "再次显示恢复码"
   },
   "contexts": {
+    "saveFailed": "无法保存该上下文",
+    "deleteFailed": "无法删除该上下文",
     "title": "上下文",
     "defaultContext": "默认",
     "back": "返回",
@@ -339,7 +350,6 @@
     "deleteConfirmMany": "其中的 {count} 个暂存项将一并删除。",
     "autoSwitchRules": "自动切换规则",
     "noRules": "尚未定义规则。只有手动选择时，此上下文才会被激活。",
-    "noContexts": "尚未定义自定义上下文。暂存项将放入“默认”。",
     "description": {
       "label": "描述",
       "placeholder": "描述这个项目，例如项目信息、技术栈、约定等。如果你使用 AI 增强，这些信息会特别有帮助。"
@@ -382,12 +392,12 @@
       "duplicateTooltip": "此暂存项似乎与已有的暂存项重复",
       "noStashesFound": "此文件中没有找到暂存项。",
       "import": "导入所选项",
-      "selectedCount": "已选择 {count} 个暂存项",
       "conflictTitle": "元数据冲突",
       "conflictDescription": "导入的上下文与你当前上下文的元数据不同。请选择要保留的值。",
       "confirmImport": "确认导入",
       "fileFilter": "Stashpad 导出文件",
       "readFailed": "无法读取此文件。",
+      "projectFolder": "将此上下文关联到项目文件夹 {path}",
       "importFailed": "导入失败，未导入任何内容。",
       "missingAttachments": "此文件链接的 {count} 个附件不在文件中，将被跳过：{names}"
     },
@@ -405,7 +415,6 @@
     "stats": {
       "stash": "个暂存项",
       "stashes": "个暂存项",
-      "storage": "已用存储",
       "used": "已用",
       "lastUsed": "上次使用"
     },
@@ -435,6 +444,8 @@
     }
   },
   "contextSwitcher": {
+    "copyFailed": "无法复制该暂存项",
+    "moveFailed": "无法移动该暂存项",
     "searchPlaceholder": "搜索上下文…",
     "selectContext": "选择上下文",
     "switchContext": "切换上下文",
@@ -470,10 +481,11 @@
     "noActiveStashesFound": "没有符合筛选条件的活动暂存项。",
     "restoreOrder": "恢复手动排序",
     "completeAll": "全部完成",
-    "completeAllConfirm": "确定要将此上下文中所有活动的暂存项标记为完成吗？",
+    "completeAllConfirm": "将“{name}”中的全部 {count} 个未完成的暂存项标记为已完成？",
     "sortOldest": "日期：最早的在前",
     "sortNewest": "日期：最新的在前",
     "stashAdded": "已添加暂存项",
+    "clearCompletedConfirm": "删除“{name}”中的全部 {count} 个已完成的暂存项？",
     "filterStashes": "筛选暂存项",
     "search": {
       "open": "搜索（{shortcut}）",
@@ -500,6 +512,7 @@
     }
   },
   "stashCard": {
+    "saveFailed": "无法保存更改",
     "showMore": "显示更多",
     "showLess": "收起",
     "emptyStash": "-- 空 --",
@@ -508,9 +521,7 @@
     "copied": "已复制！",
     "restoreToActive": "恢复到活动队列",
     "markAsCompleted": "标记为已完成",
-    "dragToAIContext": "拖动到 AI 上下文",
     "dragAllAttachments": "拖动所有附件",
-    "editPlaceholder": "编辑暂存项内容…",
     "copyToClipboard": "复制到剪贴板",
     "editContent": "编辑内容",
     "moveToTop": "移到顶部",
@@ -520,9 +531,6 @@
     "deleteStashConfirm": "删除此暂存项？",
     "shiftClickDelete": "按住 Shift 点击可跳过确认",
     "dragToReorder": "拖动以重新排序",
-    "limitExceeded": "超出限制",
-    "fileTooLarge": "文件过大。最大大小为 {limit}。",
-    "stashSizeExceeded": "已超出暂存项总大小限制（{limit}）。",
     "enhanceWithAI": "使用 AI 增强",
     "enhancing": "正在增强…",
     "enhanceError": "增强失败：{error}",
@@ -531,9 +539,16 @@
     "viewEnhanced": "查看增强版",
     "regenerateEnhanced": "重新生成",
     "removeEnhanced": "移除增强版",
-    "contentEdited": "原始内容已被编辑。要重新生成增强版吗？",
     "regenerate": "重新生成",
-    "keepEnhanced": "保留当前版本"
+    "conflict": {
+      "title": "内容已在别处更改",
+      "description": "你编辑期间，此暂存项已在别处被更改：可能是在另一台设备上，或由助手更改。如果保存，你的文本将替换下面的内容。要保留它，请返回并取消编辑。",
+      "overwrite": "替换",
+      "keepEditing": "继续编辑"
+    },
+    "enhanced": "增强版",
+    "original": "原文",
+    "copyFailed": "无法复制该暂存项"
   },
   "stashRef": {
     "stateOpen": "未完成",
@@ -545,12 +560,14 @@
     "clearReferenced": "其中一些仍被其他暂存项引用。"
   },
   "editor": {
+    "saveFailed": "无法保存该暂存项",
     "referenceStash": "引用暂存项",
-    "placeholder": "在此输入暂存内容…（Cmd+Enter 保存）",
+    "placeholder": "在此输入暂存内容…（{shortcut} 保存）",
     "addStash": "暂存",
     "saving": "正在保存…",
     "dropFiles": "拖放附件以暂存",
     "dragFilesHere": "或将附件拖到此处…",
+    "addingFiles": "正在添加 {count} 个附件…",
     "addFile": "添加附件",
     "selectFilesTitle": "选择要附加的文件",
     "removeFile": "移除文件",
@@ -598,11 +615,11 @@
   },
   "filePreview": {
     "clickToPreview": "点击预览附件",
-    "dragOrClickToPreview": "拖动以导出，点击以预览",
     "openLocation": "打开所在位置",
     "unsupportedType": "此类附件不支持预览",
     "videoNotSupported": "你的浏览器不支持视频播放",
-    "selectLanguage": "选择语法高亮的语言"
+    "selectLanguage": "选择语法高亮的语言",
+    "failed": "无法打开该文件"
   },
   "attachments": {
     "syncing": "正在从云端同步 {name}…",
@@ -620,23 +637,31 @@
     "updateExternally": "此 Stashpad 副本由应用外部管理。请按照你的安装方式进行更新。"
   },
   "errors": {
+    "stash": {
+      "gone": "该暂存项已不存在，可能已在其他设备上删除。",
+      "context_gone": "该上下文已不存在，可能已在其他设备上删除。"
+    },
     "e2ee": {
       "nowhere_safe": "Stashpad 在这台电脑上找不到安全的地方来保存加密密钥。请在“设置”中设置设备密码短语，或使用带有系统钥匙串的电脑。",
       "device_key_unopenable": "无法在这台电脑上打开此安装的密钥。",
-      "device_key_damaged": "此安装的密钥已损坏。请在一个已能读取你暂存项的安装上重新批准这台电脑，或使用你的恢复码。",
+      "key_changed": "服务器发送的密钥与你账户原有的密钥不同，因此 Stashpad 不会使用它，也不会同步。如果你不清楚原因，请联系我们。你也可以用恢复码让此安装重新获得访问权限。",
       "device_key_wrong_size": "该安装发布的密钥大小不正确，因此未予批准。",
       "fingerprint_mismatch": "代码不一致。该安装显示的是 {shown}，请不要批准它。",
       "not_encrypted": "此账户未加密。",
+      "locked": "此安装还无法读取你的加密暂存项，因此不会同步。请在已能读取它们的安装上批准此安装，或使用你的恢复码。",
       "attachment_truncated": "此文件不完整，无法打开。",
       "attachment_undecryptable": "无法解密此文件。",
       "wrong_account_key": "该密钥不属于此账户。",
+      "proof_required": "只有能够读取此账户的应用才能执行此操作。请先解锁此安装。",
+      "device_key_changed": "该安装现在使用另一个密钥。请重新比对代码。",
       "recovery_code_malformed": "这看起来不像恢复码。恢复码以 SP1- 开头，后面有十三组字符。",
       "recovery_code_typo": "此恢复码中有输入错误。请检查后重试。",
       "recovery_code_length": "恢复码在 SP1- 之后应有 {expected} 个字符，而此恢复码有 {actual} 个。",
       "recovery_code_wrong_account": "此恢复码不属于此账户。"
     },
     "transfer": {
-      "attachments_missing": "有 {count} 个附件不在此设备上，且无法获取：{names}"
+      "attachments_missing": "有 {count} 个附件不在此设备上，且无法获取：{names}",
+      "archive_too_large": "此压缩包解压后的内容超出 Stashpad 可接受的范围，因此未打开。"
     },
     "localkey": {
       "passphrase_empty": "密码短语不能为空。",
@@ -654,7 +679,21 @@
     },
     "cloud": {
       "subscription_required": "云同步需要订阅。你可以在设置中升级。",
-      "storage_full": "你的云存储空间已满。请删除一些附件，或升级以获得更多空间。"
+      "recovery_unconfirmed": "在你确认恢复码之前不会同步任何内容。请前往设置中的“加密”。",
+      "changes_refused": "服务器未接受你的部分更改，它们只保存在这台设备上。",
+      "unreachable": "目前无法连接 Stashpad Cloud。请检查网络连接后重试。",
+      "attachment_removed": "此附件已在另一台设备上移除。",
+      "storage_full": "你的云存储空间已满，新附件只保留在这台设备上。文本仍会继续同步。请删除不再需要的附件以腾出空间。"
+    },
+    "ai": {
+      "cut_off": "文本过长，AI 提供商在完成之前就停止了。没有进行任何更改。"
+    },
+    "attachment": {
+      "too_large": "{name} 过大。单个文件不能超过 {limit}。"
+    },
+    "settings": {
+      "not_saved": "更改目前有效，但未能保存，重启后将会丢失：{reason}",
+      "key_not_removed": "无法从此电脑的凭据存储中移除密钥。请重试。"
     }
   },
   "fileRef": {

@@ -1,0 +1,33 @@
+name: Audit
+
+# Advisories appear without anything here changing, so a schedule finds most of them. A red run
+# mails whoever last changed the schedule, and blocks nothing.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    branches: [develop]
+    paths: [src-tauri/Cargo.lock, src-tauri/.cargo/audit.toml, .github/workflows/audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: RustSec advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # From crates.io with its own lock file, so no further action has to be trusted. What is
+      # ignored, and why, is in src-tauri/.cargo/audit.toml.
+      - name: Check Cargo.lock
+        working-directory: src-tauri
+        run: |
+          cargo install cargo-audit --locked --version 0.22.2
+          cargo audit

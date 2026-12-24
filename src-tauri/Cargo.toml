@@ -1,6 +1,6 @@
 [package]
 name = "stashpad"
-version = "1.12.3"
+version = "1.13.0"
 description = "The staging area for your AI context."
 authors = ["Nico Wiedemann <nico.wiedemann@gmail.com>"]
 repository = "https://github.com/EarMaster/stashpad"
@@ -38,9 +38,10 @@ tauri-plugin-global-shortcut = "2.3.1"
 # holds this shortcut" apart from other failures means rebuilding that exact message.
 global-hotkey = "0.7"
 tauri-plugin-dialog = "2.8.4"
+# The plugin's own dialog crate, for the one message shown before there is an app to show it.
+rfd = { version = "0.17", default-features = false }
 window-vibrancy = "0.5"
 tauri-plugin-window-state = "2.4.1"
-tauri-plugin-shell = "2.3.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 mime_guess = "2.0.5"
@@ -69,7 +70,7 @@ regex = "1.12.3"
 tokio-tungstenite = { version = "0.26.1", features = ["native-tls"] }
 futures-util = "0.3"
 urlencoding = "2.1.3"
-tokio = { version = "1.50.0", features = ["time", "macros"] }
+tokio = { version = "1.50.0", features = ["rt", "time", "macros"] }
 # Deflate only: the other backends (zstd, lzma, bzip2) pull in native toolchains we do
 # not need, and every archive we read or write uses deflate.
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -104,6 +105,8 @@ macos-apple-intelligence = ["fm-rs"]
 
 [dev-dependencies]
 tempfile = "3"
+# A clock the tests can move: the sync engine is mostly timers.
+tokio = { version = "1.50.0", features = ["test-util"] }
 
 # Dependencies are compiled without debug info; this crate keeps its own.
 #

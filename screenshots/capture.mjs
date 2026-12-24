@@ -303,6 +303,8 @@ async function main() {
     const server = await startDevServer();
     const browser = await chromium.launch({ headless: !args.headed });
     const manifest = [];
+    /** Commands of the app the fake backend has no answer for. */
+    const unanswered = new Set();
 
     // A blank page used as an image encoder; see `toWebp`.
     const encoder = await browser.newPage();
@@ -342,26 +344,24 @@ async function main() {
                 await page.mouse.move(2, VIEWPORT.height - 2);
                 await page.waitForTimeout(400);
 
-                // Then sweep up any tooltip that is still on screen.
-                //
-                // Clicking an icon button that changes the view strands its tooltip: the
-                // trigger unmounts while the tooltip is up, and with no element left to
-                // leave, nothing ever hides it. It parks itself in the top-left corner -
-                // "Settings" floating over the contexts page - and a real user sees the
-                // same thing after clicking the gear. Worth fixing in the app; until then
-                // a screenshot must not ship it.
-                await page.evaluate(() => {
-                    document.querySelectorAll('.tooltip').forEach((el) => el.remove());
-                });
-
                 const png = await page.screenshot({ animations: 'disabled' });
                 const name = `${scene.id}.webp`;
                 await writeFile(join(OUT_DIR, locale, name), await toWebp(encoder, png));
+                for (const command of await page.evaluate(() => window.unansweredCommands ?? [])) {
+                    unanswered.add(command);
+                }
                 manifest.push({ scene: scene.id, locale, file: `${locale}/${name}` });
                 process.stdout.write(`captured ${locale}/${name}\n`);
             }
 
             await context.close();
+        }
+
+        if (unanswered.size > 0) {
+            throw new Error(
+                `the demo has no answer for: ${[...unanswered].sort().join(', ')}. ` +
+                    'Add them to screenshots/mock-backend.ts',
+            );
         }
 
         await writeFile(

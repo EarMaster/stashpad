@@ -4,6 +4,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { _ } from "$lib/i18n";
     import { portal } from "$lib/actions/portal";
     import { trapFocus } from "$lib/actions/trapFocus";
@@ -19,7 +20,7 @@
         onConfirm,
         onCancel,
         children,
-    } = $props<{
+    }: {
         open: boolean;
         title: string;
         description: string;
@@ -30,7 +31,7 @@
         onCancel?: () => void;
         /** Extra controls under the description, such as an option the confirm applies. */
         children?: Snippet;
-    }>();
+    } = $props();
 
     let isConfirmed = $state(false);
     let confirmBtn = $state<HTMLButtonElement | null>(null);
@@ -67,7 +68,7 @@
     });
 
     function handleKeydown(event: KeyboardEvent) {
-        if (open && event.key === "Escape") {
+        if (open && event.key === "Escape" && !isComposing(event)) {
             event.preventDefault();
             handleCancel();
         }
@@ -117,7 +118,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-sm translate-x-[-50%] translate-y-[-50%] outline-none px-4"
+        class="fixed dialog-below-header z-[100] w-full max-w-sm outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -125,7 +126,7 @@
         tabindex="-1"
     >
         <div
-            class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg p-6 space-y-4"
+            class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg p-6 space-y-4 overflow-y-auto"
         >
             <div class="space-y-2">
                 <h2

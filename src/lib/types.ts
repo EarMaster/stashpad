@@ -12,6 +12,8 @@
 // See the GNU Affero General Public License for more details.
 
 import type { LogLevel } from './utils/log';
+import type { SyncStatusUpdate } from './services/cloud-sync';
+import type { Drafts } from './stores/draft-keeper';
 
 export interface Attachment {
     id: string;
@@ -39,6 +41,20 @@ export interface StashItem {
     updatedAt?: string | number; // ISO Date string (string) or Unix timestamp (number)
     isDndShadowItem?: boolean; // Added by svelte-dnd-action during drag operations
     deleted?: boolean;
+}
+
+/** A stash as the editor hands it over. The id is the one its files were saved under. */
+export type NewStash = Pick<StashItem, 'id' | 'contextId' | 'content' | 'attachments'>;
+
+/** What an edit changes. What is absent stays as it is. */
+export interface StashChange {
+    content?: string;
+    /** Empty removes the AI's version. */
+    enhancedContent?: string;
+    /** Ids of attachments to take off the stash. */
+    removedAttachments?: string[];
+    /** Files saved with `saveAsset` during the edit. They join the stash only here. */
+    addedAttachments?: Attachment[];
 }
 
 export interface AppContext {
@@ -154,24 +170,41 @@ export interface Settings {
     autoUpdateChecks?: boolean;
 }
 
-/** What one pass of re-encrypting older attachments achieved. */
-export interface AttachmentConversion {
-    converted: number;
-    remaining: number;
-    /** Files whose key was lost and that this installation holds no copy of. */
-    unrecoverable: number;
-}
-
 /** A file type a dialog offers. */
 export interface FileFilter {
     name: string;
     extensions: string[];
 }
 
+/** Where an attachment's download is at, as `DownloadUpdate` in `downloads.rs`. */
+export interface DownloadUpdate {
+    id: string;
+    state: 'queued' | 'downloading' | 'error' | 'ready';
+    /** Where the file is, once it is `ready`. */
+    path: string | null;
+}
+
 export interface IStorageService {
-    saveStash(stash: StashItem, options?: { invertPosition?: boolean }): Promise<void>;
-    saveStashes(stashes: StashItem[]): Promise<void>;
+    /** `invertPosition` puts it at the end of the queue that the settings do not name. */
+    createStash(stash: NewStash, invertPosition?: boolean): Promise<StashItem>;
+    updateStash(id: string, change: StashChange): Promise<void>;
+    setStashCompleted(id: string, completed: boolean): Promise<void>;
+    /** File a stash under another context. */
+    moveStash(id: string, contextId: string): Promise<void>;
+    /**
+     * Copy a stash into a context, with files of its own. Waits for the ones that are still
+     * in the cloud.
+     */
+    duplicateStash(id: string, contextId: string): Promise<StashItem>;
+    /** Store the order of the queue: stash ids, first to last. */
+    saveStashOrder(ids: string[]): Promise<void>;
+    /** Add a dropped or picked file to a stash in the queue. */
+    attachFile(stashId: string, path: string): Promise<Attachment>;
     loadStashes(): Promise<StashItem[]>;
+    /** What was in the editors when the app ended, without the files that are gone since. */
+    loadDrafts(): Promise<Drafts>;
+    /** Keep what is in the editors on this device, in place of what was kept before. */
+    saveDrafts(drafts: Drafts): Promise<void>;
     /**
      * Save an asset file to the cache directory.
      * Files are stored in a hierarchical structure: cache/<contextId>/<stashId>/<filename>
@@ -181,18 +214,16 @@ export interface IStorageService {
      * @param syntax - Optional detected syntax/language
      * @returns The saved attachment metadata
      */
-    saveAsset(file: File, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment>;
+    saveAsset(file: File, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment>;
     getPreviousAppInfo(): Promise<AppContext>;
     getSmartTransferTarget(): Promise<'GUI' | 'CLI'>;
     copyToClipboard(text: string): Promise<void>;
     /**
-     * Write the full text of a referenced stash that was too long to copy inline, into
-     * the referring stash's cache folder, and return the file's path.
+     * Copy a stash for pasting into an AI tool, with what it links to and where its files
+     * are. `enhanced` takes the AI's version, if there is one; `invert` does the opposite of
+     * what the settings say about keeping tags.
      */
-    writeReferenceFile(contextId: string, stashId: string, targetId: string, content: string): Promise<string>;
-    // WebSockets
-    connectWebSocket(): Promise<void>;
-    disconnectWebSocket(): Promise<void>;
+    copyStash(id: string, enhanced: boolean, invert: boolean): Promise<void>;
     startDrag(text: string, files: string[]): Promise<void>;
     /**
      * Import an asset from an external file path into the cache directory.
@@ -203,7 +234,7 @@ export interface IStorageService {
      * @param syntax - Optional detected syntax/language
      * @returns The saved attachment metadata
      */
-    saveAssetFromPath(path: string, contextId?: string, stashId?: string, syntax?: string): Promise<Attachment>;
+    saveAssetFromPath(path: string, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment>;
     /**
      * Turn the image in a browser drop - one that arrived with no file paths - into a
      * scratch file, and return its path for the same handling as a dropped file.
@@ -222,8 +253,16 @@ export interface IStorageService {
     deleteAsset(id: string, path: string): Promise<void>;
     readFileForPreview(path: string): Promise<FilePreviewData>;
     getSettings(): Promise<Settings>;
-    saveSettings(settings: Settings): Promise<void>;
+    /** Tells whether there is a key for the AI provider that is set now. */
+    saveSettings(settings: Settings): Promise<{ hasApiKey: boolean }>;
+    removeApiKey(): Promise<void>;
+    saveVideoVolume(volume: number, muted: boolean): Promise<void>;
+    showInFolder(path: string): Promise<void>;
+    readClipboardText(): Promise<string>;
+    getInstallationSource(): Promise<string>;
     deleteStash(id: string): Promise<void>;
+    /** Mark every open stash in a context as completed. */
+    completeOpenStashes(contextId: string): Promise<void>;
     deleteCompletedStashes(contextId?: string): Promise<void>;
     /** Runs the completed-stash cleanup; resolves to how many stashes were removed. */
     triggerAutoCleanup(): Promise<number>;
@@ -257,7 +296,6 @@ export interface IStorageService {
     /** The files in a context's linked folder; `refresh` walks the folder again. */
     listContextFiles(contextId: string, refresh: boolean): Promise<FileIndex>;
     isWindows10(): Promise<boolean>;
-    getDeviceName(): Promise<string>;
     /**
      * The stable identifier this installation is known by on the server.
      *
@@ -269,8 +307,11 @@ export interface IStorageService {
 
     // Context management
     getContexts(): Promise<Context[]>;
-    saveContexts(contexts: Context[]): Promise<void>;
-    saveContext(context: Context): Promise<void>;
+    createContext(name: string): Promise<Context>;
+    /** Save a context's name, description and rules. */
+    updateContext(context: Context): Promise<void>;
+    /** Note that a context has just been switched to; resolves to when that was. */
+    markContextUsed(id: string): Promise<string>;
     deleteContext(id: string): Promise<void>;
     setAutostart(enabled: boolean): Promise<void>;
     getAutostartEnabled(): Promise<boolean>;
@@ -282,27 +323,19 @@ export interface IStorageService {
     /** What this account is storing in the cloud. */
     fetchCloudUsage(): Promise<CloudUsage>;
 
-    // Cloud sync proxy methods
-    syncStashesApi(payload: unknown): Promise<unknown>;
-    syncContextsApi(payload: unknown): Promise<unknown>;
-    loadStashesForSync(): Promise<StashItem[]>;
-    getContextsForSync(): Promise<Context[]>;
-    importStashes(stashes: StashItem[]): Promise<void>;
-    /** Apply cloud contexts while preserving their server timestamps. */
-    importContexts(contexts: Context[]): Promise<void>;
-    /** Records changed locally, marked in flight so a concurrent edit stays queued. */
-    claimPendingStashes(): Promise<StashItem[]>;
-    claimPendingContexts(): Promise<Context[]>;
-    /** Mark records the server accepted as synced. */
-    markStashesSynced(ids: string[]): Promise<void>;
-    markContextsSynced(ids: string[]): Promise<void>;
-    /** Orderings this device changed, marked in flight. */
-    claimPendingPositions(): Promise<StashPosition[]>;
-    markPositionsSynced(ids: string[]): Promise<void>;
-    /** Apply orderings from other devices; resolves to how many rows moved. */
-    importPositions(positions: StashPosition[]): Promise<number>;
-    /** Fetch an attachment's bytes into the local cache; resolves to the file path. */
-    downloadAttachmentFromCloud(attachmentId: string): Promise<string>;
+    // Cloud sync runs in the backend. It reports through events - see services/cloud-sync.ts.
+    /** Start syncing. `legacyDeviceId` is what the webview kept before the backend did. */
+    startCloudSync(legacyDeviceId?: string): Promise<void>;
+    /** The last status it reported. */
+    cloudSyncStatus(): Promise<SyncStatusUpdate>;
+    /** Sync now; false when there was nothing to do or one was already running. */
+    cloudSyncNow(): Promise<boolean>;
+    /** The account was linked or unlinked. */
+    cloudSyncAuthenticated(): Promise<void>;
+    /** The attachment downloads that are waiting, running or failed. */
+    attachmentDownloads(): Promise<DownloadUpdate[]>;
+    /** Fetch an attachment ahead of all others; resolves to the file's path. */
+    requestAttachment(id: string): Promise<string>;
     /** Sign out of the cloud and erase the stored JWT from the OS keychain. */
     cloudLogout(): Promise<void>;
 
@@ -327,13 +360,6 @@ export interface IStorageService {
     checkSystemPromptExists(): Promise<boolean>;
     createSystemPromptFile(): Promise<void>;
     openSystemPromptFile(): Promise<void>;
-    /** Uploads the attachment's bytes. Resolves true only if bytes were actually sent. */
-    uploadAttachmentToCloud(attachmentId: string): Promise<boolean>;
-    /**
-     * Re-encrypts a few of the attachments an encrypted account still stores in plaintext -
-     * files uploaded before encryption was switched on. A no-op once none are left.
-     */
-    convertAttachmentsToEncrypted(): Promise<AttachmentConversion>;
 
     // Device passphrase - only ever anything but "notNeeded" on a machine with no OS
     // credential store, where a typed passphrase is the only real protection available.
@@ -344,6 +370,8 @@ export interface IStorageService {
     setLocalPassphrase(passphrase: string, remember: boolean): Promise<void>;
     setLocalKeyRemembered(remember: boolean): Promise<void>;
     declineLocalKey(): Promise<void>;
+    /** Drop a forgotten passphrase and what was sealed with it, so a new one can be set. */
+    forgetLocalPassphrase(): Promise<void>;
 
     // Content encryption. Every one of these is a no-op for an account that has not
     // turned it on, which is the default.
@@ -351,6 +379,8 @@ export interface IStorageService {
     e2eeRegisterDevice(): Promise<string>;
     /** Returns the recovery code, shown once and never retrievable again. */
     e2eeEnable(): Promise<E2eeEnableResult>;
+    /** A new recovery code, as long as none has been confirmed. Shown once like the first. */
+    e2eeReissueRecovery(): Promise<string>;
     e2eeApproveDevice(deviceId: string, expectedFingerprint: string): Promise<void>;
     e2eeRecover(code: string): Promise<void>;
     e2eeAcknowledgeRecovery(): Promise<void>;
@@ -484,20 +514,6 @@ export interface FileIndex {
 }
 
 /** What an account is storing in the cloud. Attachment bytes are the only capped part. */
-/**
- * One stash's place in the order.
- *
- * Travels apart from the record so a reorder never carries content with it: order and
- * content are merged independently, and a cosmetic move cannot overwrite an edit made
- * on another device.
- */
-export interface StashPosition {
-    id: string;
-    position: number;
-    /** Client clock, Unix seconds - the Last-Write-Wins discriminator for ordering. */
-    positionUpdatedAt: number;
-}
-
 export interface CloudUsage {
     stashes: number;
     contexts: number;
@@ -533,8 +549,8 @@ export interface ImportPreview {
 }
 
 export interface FilePreviewData {
-    /** Type of file: "image", "video", "text", or "unsupported" */
-    fileType: 'image' | 'video' | 'text' | 'unsupported';
+    /** Type of file; "withheld" is one named like a file that holds secrets */
+    fileType: 'image' | 'video' | 'text' | 'unsupported' | 'withheld';
     /** 
      * Content varies by type:
      * - image: base64 data URI

@@ -4,6 +4,7 @@
 -->
 
 <script lang="ts">
+    import { isComposing } from "$lib/utils/keyboard";
     import { loadContextFolders } from "$lib/stores/context-folders.svelte";
     import { _ } from "$lib/i18n";
     import { compareTimestamps } from "$lib/utils/time";
@@ -39,13 +40,13 @@
         existingStashes,
         onClose,
         onImportComplete,
-    } = $props<{
+    }: {
         open: boolean;
         context: Context;
         existingStashes: StashItem[];
         onClose: () => void;
         onImportComplete: () => void;
-    }>();
+    } = $props();
 
     interface Metadata {
         name?: string;
@@ -60,10 +61,14 @@
     let duplicateIds = $state<Set<string>>(new Set());
     /** Handle for the files Rust extracted; released on commit or on close. */
     let importToken = $state<string | null>(null);
+    /** Counts the archives read, so that one that arrives after closing is recognised. */
+    let readings = 0;
     /** Headings whose date could not be read; those stashes fall back to now. */
     let unreadableDates = $state(0);
     /** Attachments the document links to that the archive does not hold. */
     let missingAttachments = $state<string[]>([]);
+    /** The folder on this device the import will link the context to. */
+    let projectFolder = $state<string | undefined>();
     /** Why reading or importing failed. Both used to reach only the console. */
     let errorMessage = $state("");
     let isImporting = $state(false);
@@ -73,6 +78,8 @@
 
     // Metadata conflict state
     let importedMetadata = $state<Metadata | null>(null);
+    /** What the user takes over from the archive into the context itself. */
+    let changes: Metadata = {};
     let metadataConflict = $state<{
         name: boolean;
         description: boolean;
@@ -106,6 +113,7 @@
             importedFileName = "";
             isDragging = false;
             importedMetadata = null;
+            changes = {};
             conflictDialogOpen = false;
         } else if (hasOpened) {
             // Ensure parent state is synchronized when dialog is closed/dismissed
@@ -212,6 +220,9 @@
      * Load and parse a file from a path
      */
     async function loadFromPath(filePath: string) {
+        // One chosen earlier has unpacked its files already.
+        discardImport();
+        const reading = ++readings;
         isParsing = true;
         errorMessage = "";
         try {
@@ -222,12 +233,18 @@
             // the archive on the UI thread and comparing every parsed stash against
             // every existing one in JavaScript.
             const preview = await adapter.readImportArchive(filePath, context.id);
+            if (reading !== readings) {
+                // Closed in the meantime.
+                void adapter.discardImport(preview.token);
+                return;
+            }
 
             parsedStashes = preview.stashes;
             duplicateIds = new Set(preview.duplicateIds);
             importToken = preview.token;
             unreadableDates = preview.unreadableDates;
             missingAttachments = preview.missingAttachments ?? [];
+            projectFolder = preview.metadata?.projectFolder;
 
             const metadata: Metadata | undefined = preview.metadata
                 ? {
@@ -240,6 +257,8 @@
             // Check for metadata conflicts
             if (metadata) {
                 importedMetadata = metadata;
+                changes = {};
+                conflictChoices = { name: "current", description: "current", rules: "current" };
                 const hasConflicts = detectMetadataConflicts(metadata);
 
                 if (hasConflicts) {
@@ -269,9 +288,11 @@
             step = "preview";
         } catch (e) {
             log.error("Failed to parse file:", e);
-            errorMessage = errorText(e, $_("contexts.importDialog.readFailed"));
+            if (reading === readings) {
+                errorMessage = errorText(e, $_("contexts.importDialog.readFailed"));
+            }
         } finally {
-            isParsing = false;
+            if (reading === readings) isParsing = false;
         }
     }
 
@@ -311,22 +332,17 @@
     function resolveConflictAndImport() {
         if (!importedMetadata) return;
 
-        // Apply choices to a temporary resolved state or directly modify context if we want to preview it?
-        // We will store the pending context updates and apply them during the final import save.
-        // For now, let's just update the context object in memory so the UI reflects it (e.g. title)
-        // and we will save it to persistence in handleImport.
-
+        // Kept here until the import has gone through. The context belongs to the list behind
+        // this dialog: changed right away, it stayed changed when the import was called off.
+        changes = {};
         if (conflictChoices.name === "imported" && importedMetadata.name) {
-            context.name = importedMetadata.name;
+            changes.name = importedMetadata.name;
         }
-        if (
-            conflictChoices.description === "imported" &&
-            importedMetadata.description
-        ) {
-            context.description = importedMetadata.description;
+        if (conflictChoices.description === "imported") {
+            changes.description = importedMetadata.description ?? "";
         }
         if (conflictChoices.rules === "imported" && importedMetadata.rules) {
-            context.rules = importedMetadata.rules;
+            changes.rules = importedMetadata.rules;
         }
 
         conflictDialogOpen = false;
@@ -372,18 +388,16 @@
         isImporting = true;
         errorMessage = "";
         try {
-            // The conflict dialog may have edited the context in memory.
-            if (importedMetadata) {
-                await adapter.saveContext(context);
-            }
-
             await adapter.commitImport(context.id, selectedStashes, importToken);
             importToken = null;
+            if (Object.keys(changes).length > 0) {
+                await adapter.updateContext({ ...$state.snapshot(context), ...changes });
+            }
             // The import links the archive's project folder when it exists here.
             await loadContextFolders(true);
 
             onImportComplete();
-            handleClose();
+            open = false;
         } catch (e) {
             log.error("Import failed:", e);
             errorMessage = errorText(e, $_("contexts.importDialog.importFailed"));
@@ -403,7 +417,7 @@
      * Escape closes the conflict dialog first, since it sits on top of the import one.
      */
     function handleKeydown(event: KeyboardEvent) {
-        if (event.key !== "Escape") return;
+        if (event.key !== "Escape" || isComposing(event)) return;
 
         if (conflictDialogOpen) {
             event.preventDefault();
@@ -421,12 +435,19 @@
      * Handle dialog close
      */
     function handleClose() {
-        // An abandoned import leaves its extracted files behind otherwise.
-        if (importToken) {
-            void adapter.discardImport(importToken);
-            importToken = null;
-        }
+        // The files are being copied from where they were unpacked. Closing removes that, and
+        // the stashes came in without the ones that were still to come.
+        if (isImporting) return;
+        readings++;
+        discardImport();
         open = false;
+    }
+
+    /** An abandoned import leaves its extracted files behind otherwise. */
+    function discardImport() {
+        if (!importToken) return;
+        void adapter.discardImport(importToken);
+        importToken = null;
     }
 
     /**
@@ -465,7 +486,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[100] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[100] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -473,7 +494,7 @@
         tabindex="-1"
     >
             <div
-                class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg flex flex-col overflow-hidden"
+                class="bg-popover text-popover-foreground border-border border shadow-lg rounded-lg flex flex-col overflow-y-auto"
             >
                 <!-- Header -->
                 <div class="px-4 py-3 border-b border-border shrink-0">
@@ -759,6 +780,14 @@
                             </div>
                         {/if}
 
+                        {#if projectFolder}
+                            <div class="text-xs text-muted-foreground break-all">
+                                {$_("contexts.importDialog.projectFolder", {
+                                    values: { path: projectFolder },
+                                })}
+                            </div>
+                        {/if}
+
                         {#if errorMessage}
                             <div class="text-xs text-destructive" role="alert">
                                 {errorMessage}
@@ -771,6 +800,7 @@
                                 type="button"
                                 class="px-3 py-2 text-sm font-medium hover:bg-muted rounded-md transition-colors"
                                 onclick={handleClose}
+                                disabled={isImporting}
                             >
                                 {$_("common.cancel")}
                             </button>
@@ -803,7 +833,7 @@
     <div
         use:portal={"body"}
         use:trapFocus
-        class="fixed left-[50%] top-[50%] z-[200] w-full max-w-2xl translate-x-[-50%] translate-y-[-50%] outline-none px-4 max-h-[85vh] flex flex-col"
+        class="fixed dialog-below-header z-[200] w-full max-w-2xl outline-none px-4"
         role="dialog"
         aria-modal="true"
         aria-labelledby={conflictTitleId}

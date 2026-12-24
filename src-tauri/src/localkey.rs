@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::state::lock_or_recover;
 use crate::uierror::UiError;
-use crate::utils::get_app_dir;
+use crate::utils::{get_app_dir, write_private};
 
 /// Proves a passphrase is the right one without storing anything that reveals it.
 const VERIFIER_PLAINTEXT: &[u8] = b"stashpad-device-key-v1";
@@ -94,14 +94,34 @@ fn key_file_path() -> PathBuf {
     get_app_dir().join("local_key.json")
 }
 
-/// The remembered DKPK, wrapped by the machine key.
+/// The remembered DKPK, wrapped by [`remembered_wrap_key`].
 ///
-/// This file is the whole of what "remember on this machine" costs, and it is why the
-/// checkbox has to say what it says: the machine key is derivable by anything that can
-/// read the folder, so whatever is in here is recoverable by anything that can read the
-/// folder.
+/// This file and the one next to it are the whole of what "remember on this machine" costs,
+/// and it is why the checkbox has to say what it says: whatever is in here is recoverable by
+/// anything that can read the folder.
 fn remembered_path() -> PathBuf {
     get_app_dir().join("local_key.remembered")
+}
+
+/// 32 random bytes that go into the key the remembered copy is wrapped with.
+///
+/// The machine key alone is made of the hostname, the folder and a constant, so one leaked
+/// file was enough to rebuild it. With this it takes both files, from this installation.
+fn remembered_salt_path() -> PathBuf {
+    get_app_dir().join("local_key.salt")
+}
+
+fn read_remembered_salt() -> Option<Vec<u8>> {
+    let salt = fs::read(remembered_salt_path()).ok()?;
+    (salt.len() == 32).then_some(salt)
+}
+
+fn remembered_wrap_key(salt: &[u8]) -> Zeroizing<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(crate::keychain::derive_machine_key());
+    hasher.update(salt);
+    Zeroizing::new(hasher.finalize().into())
 }
 
 fn read_key_file() -> Option<KeyFile> {
@@ -110,11 +130,8 @@ fn read_key_file() -> Option<KeyFile> {
 }
 
 fn write_key_file(file: &KeyFile) -> Result<(), UiError> {
-    let path = key_file_path();
-    let temp = path.with_extension("json.tmp");
     let text = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
-    fs::write(&temp, text).map_err(|e| e.to_string())?;
-    fs::rename(&temp, &path).map_err(|e| e.to_string().into())
+    write_private(&key_file_path(), text.as_bytes()).map_err(|e| e.to_string().into())
 }
 
 /// Whether a passphrase has been configured on this machine.
@@ -267,20 +284,23 @@ pub fn unlock(passphrase: &str) -> Result<bool, UiError> {
     Ok(true)
 }
 
-/// Store the derived key, wrapped by the machine key, so startup does not prompt.
+/// Store the derived key on this machine, so startup does not prompt.
 ///
 /// Deliberately the **derived key and not the passphrase**. People reuse passphrases, so a
 /// leaked one can cost them something well outside Stashpad; a leaked device key costs
 /// this installation and nothing else, and revoking the installation settles it.
 fn remember_key(key: &[u8; 32]) -> Result<(), UiError> {
-    let wrapped = seal_with(&crate::keychain::derive_machine_key(), key.as_slice())?;
-    fs::write(remembered_path(), wrapped).map_err(|e| e.to_string().into())
+    let salt: [u8; 32] = rand::random();
+    let wrapped = seal_with(&remembered_wrap_key(&salt), key.as_slice())?;
+    write_private(&remembered_salt_path(), &salt).map_err(|e| e.to_string())?;
+    write_private(&remembered_path(), wrapped.as_bytes()).map_err(|e| e.to_string().into())
 }
 
 /// Remove the remembered key. Called when the user unticks the box, on cloud logout, and
 /// whenever the passphrase is replaced.
 pub fn forget_remembered() {
     let _ = fs::remove_file(remembered_path());
+    let _ = fs::remove_file(remembered_salt_path());
     if let Some(mut file) = read_key_file() {
         if file.remembered {
             file.remembered = false;
@@ -302,9 +322,20 @@ pub fn forget_remembered() {
 fn load_or_create_machine_key() -> bool {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    if let Some(existing) =
-        crate::keychain::get_secret_from_keychain(crate::keychain::create_local_key_entry)
-    {
+    let existing =
+        match crate::keychain::get_secret_from_keychain(crate::keychain::create_local_key_entry) {
+            Ok(existing) => existing,
+            Err(e) => {
+                // Not the same as "there is none": making one now would replace the key that
+                // the device key file is sealed with.
+                log::error!(
+                    "Could not read the local key from the credential store: {}",
+                    e
+                );
+                return false;
+            }
+        };
+    if let Some(existing) = existing {
         if let Ok(bytes) = STANDARD.decode(existing.trim()) {
             if bytes.len() == 32 {
                 let mut key = Zeroizing::new([0u8; 32]);
@@ -345,7 +376,13 @@ fn try_remembered() -> bool {
     let Ok(wrapped) = fs::read_to_string(remembered_path()) else {
         return false;
     };
-    let Some(bytes) = open_with(&crate::keychain::derive_machine_key(), wrapped.trim()) else {
+    let salted = read_remembered_salt()
+        .and_then(|salt| open_with(&remembered_wrap_key(&salt), wrapped.trim()));
+    // Written by a version that wrapped it with the machine key alone.
+    let is_old_format = salted.is_none();
+    let opened =
+        salted.or_else(|| open_with(&crate::keychain::derive_machine_key(), wrapped.trim()));
+    let Some(bytes) = opened else {
         // Usually means the folder moved or the machine was renamed, which changes the
         // machine key. The passphrase still works, so ask for it rather than failing.
         log::warn!("The remembered device key could not be opened; asking for the passphrase");
@@ -361,6 +398,11 @@ fn try_remembered() -> bool {
     // much worse way to discover the file is stale.
     match read_key_file() {
         Some(file) if open_with(&key, &file.verifier).as_deref() == Some(VERIFIER_PLAINTEXT) => {
+            if is_old_format {
+                if let Err(e) = remember_key(&key) {
+                    log::warn!("Could not renew the remembered device key: {}", e);
+                }
+            }
             *lock_or_recover(&LOCAL_KEY) = Some(key);
             true
         }
@@ -374,7 +416,14 @@ fn try_remembered() -> bool {
 /// design, and the provider key is asked for again next launch. Storing it under a key
 /// anyone can rebuild is not protection, so this says no rather than pretending.
 pub fn decline() {
+    forget();
     *lock_or_recover(&DECLINED) = true;
+}
+
+/// Drop the passphrase, so a new one can be set - the way on for somebody who has forgotten
+/// it. What was sealed with it cannot be opened any more.
+fn forget() {
+    *lock_or_recover(&DECLINED) = false;
     *lock_or_recover(&LOCAL_KEY) = None;
     let _ = fs::remove_file(key_file_path());
     forget_remembered();
@@ -400,6 +449,10 @@ pub fn initialize() -> LocalKeyStatus {
         log::error!("The credential store passed its probe but would not hold the local key");
     }
     if !is_configured() {
+        if crate::settings::is_local_key_declined() {
+            *lock_or_recover(&DECLINED) = true;
+            return LocalKeyStatus::Declined;
+        }
         return LocalKeyStatus::Unset;
     }
     if try_remembered() {
@@ -457,11 +510,48 @@ pub fn local_key_is_remembered() -> bool {
     is_remembered()
 }
 
+/// Enter the passphrase, and pick up everything that was waiting for it.
+///
+/// The settings were loaded while their secrets could not be opened, so without reading them
+/// again the app stayed signed out and without its AI key until the next start - and the next
+/// save wrote that down.
 #[tauri::command]
-pub async fn unlock_local_key(passphrase: String) -> Result<bool, UiError> {
-    tauri::async_runtime::spawn_blocking(move || unlock(&passphrase))
-        .await
-        .map_err(|e| format!("Could not run the key derivation: {}", e))?
+pub async fn unlock_local_key(
+    passphrase: String,
+    state: tauri::State<'_, std::sync::Arc<crate::state::SettingsState>>,
+) -> Result<bool, UiError> {
+    let settings = state.inner().clone();
+    let opened = tauri::async_runtime::spawn_blocking(move || -> Result<bool, UiError> {
+        let opened = unlock(&passphrase)?;
+        if opened {
+            crate::settings::reopen_secrets(&settings);
+        }
+        Ok(opened)
+    })
+    .await
+    .map_err(|e| format!("Could not run the key derivation: {}", e))??;
+    if !opened {
+        return Ok(false);
+    }
+
+    // Also seals what was entered while there was nothing to seal it with.
+    crate::settings::persist_settings_off_thread(&state).await;
+    crate::e2ee_enrol::unlock_in_background(&state);
+    crate::sync_host::settings_changed();
+    Ok(true)
+}
+
+/// The passphrase is forgotten: drop it and everything sealed with it, and start over.
+///
+/// The stashes are not protected by it and stay. This installation signs in again and, on an
+/// encrypted account, has to be approved again.
+#[tauri::command]
+pub async fn forget_local_passphrase(
+    state: tauri::State<'_, std::sync::Arc<crate::state::SettingsState>>,
+) -> Result<(), UiError> {
+    forget();
+    state.lock_settings().local_key_declined = false;
+    crate::settings::persist_settings(&state).await
 }
 
 /// Set or replace the passphrase, then re-save settings so the secrets already held in
@@ -476,9 +566,8 @@ pub async fn set_local_passphrase(
         .await
         .map_err(|e| format!("Could not run the key derivation: {}", e))??;
 
-    let settings = state.lock_settings().clone();
-    crate::settings::persist_settings_off_thread(settings).await;
-    Ok(())
+    state.lock_settings().local_key_declined = false;
+    crate::settings::persist_settings(&state).await
 }
 
 /// Turn "remember on this machine" on or off for an already-configured passphrase.
@@ -515,11 +604,10 @@ pub async fn decline_local_key(
     state: tauri::State<'_, std::sync::Arc<crate::state::SettingsState>>,
 ) -> Result<(), UiError> {
     decline();
+    state.lock_settings().local_key_declined = true;
     // Rewrite settings so anything previously held under the machine key stops being
     // written back. The secrets stay usable in memory for this session.
-    let settings = state.lock_settings().clone();
-    crate::settings::persist_settings_off_thread(settings).await;
-    Ok(())
+    crate::settings::persist_settings(&state).await
 }
 
 #[cfg(test)]

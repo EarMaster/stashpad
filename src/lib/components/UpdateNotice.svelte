@@ -34,14 +34,14 @@
     onSkip,
     onRemindLater,
     onClose,
-  } = $props<{
+  }: {
     update: UpdateInfo;
     busy?: boolean;
     onInstall: () => void;
     onSkip: () => void;
     onRemindLater: () => void;
     onClose: () => void;
-  }>();
+  } = $props();
 </script>
 
 <div

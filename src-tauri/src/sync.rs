@@ -11,9 +11,11 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
 
-use crate::models::{default_cloud_endpoint, Attachment, CloudConfig};
+use crate::models::{Attachment, CloudConfig};
+use crate::net;
 use crate::settings::persist_settings_off_thread;
 use crate::state::{lock_or_recover, DbState, SettingsState, WsState};
+use crate::sync_engine::RemoteListener;
 use crate::uierror::UiError;
 use crate::utils::get_app_dir;
 use rusqlite::params;
@@ -26,14 +28,14 @@ use tauri::State;
 /// How long a JSON API call may take before it is abandoned.
 ///
 /// Every HTTP client here used to be a bare `reqwest::Client::new()`, which has no
-/// timeout at all. Combined with the `isSyncing` guard in cloud-sync.ts, a single
+/// timeout at all. Combined with the engine's guard against a second sync, a single
 /// stalled socket wedged *all* syncing - stashes and contexts included - until the OS
 /// gave up on the connection, which reads to the user as the app hanging.
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Attachment transfers get a longer ceiling: they move whole files, not small JSON
-/// bodies, and the presigned URL they use is valid for an hour.
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a download may stand still before it is abandoned. For the whole of a transfer see
+/// [`net::transfer_timeout`].
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Connect phase is bounded separately - an unreachable host should fail fast even when
 /// the overall budget is generous.
@@ -42,28 +44,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of a failed response body to quote back in the error message.
 const ERROR_SNIPPET_CHARS: usize = 100;
 
-/// Quote the start of an error body, counting characters rather than bytes.
-///
-/// This used to be `&body[..100]`, which panics with "byte index 100 is not a char
-/// boundary" whenever byte 100 lands inside a multi-byte character - an umlaut in a
-/// German proxy page, an emoji echoed back from stash content, a typographic
-/// apostrophe in an HTML 500. Tauri does not `catch_unwind` command bodies, so that
-/// panic dropped the IPC responder without answering and the webview's `await
-/// invoke(...)` never settled. `cloud-sync.ts` therefore never ran its
-/// `finally { isSyncing = false }`, and its own guard refused every later sync for
-/// the rest of the session: sync died silently and stayed dead until a restart.
 /// A refusal the interface handles on its own rather than printing.
 ///
 /// The cloud answers `/sync/*` and `/attachments/*` with a coded 403 when the account has
 /// no cloud storage (`subscription_required`) or is out of it (`storage_full`). Passed on
-/// as a code, the frontend can switch to its upgrade state instead of showing a sync error
+/// as a code, the interface can switch to its upgrade state instead of showing a sync error
 /// it would then retry on every cycle.
 fn coded_refusal(status: reqwest::StatusCode, body: &str) -> Option<UiError> {
-    if status != reqwest::StatusCode::FORBIDDEN {
+    if status != reqwest::StatusCode::FORBIDDEN && status != reqwest::StatusCode::GONE {
         return None;
     }
     let json: serde_json::Value = serde_json::from_str(body).ok()?;
     match json["code"].as_str()? {
+        // Taken out on another device while this one still had it. The engine drops it here.
+        "attachment_removed" => Some(UiError::new(
+            "cloud.attachment_removed",
+            "This attachment was removed on another device.",
+        )),
         "subscription_required" => Some(UiError::new(
             "cloud.subscription_required",
             "Cloud sync needs a subscription.",
@@ -76,6 +73,26 @@ fn coded_refusal(status: reqwest::StatusCode, body: &str) -> Option<UiError> {
     }
 }
 
+/// What the cloud says about a request it refused, with the code to translate it by if it sent
+/// one.
+fn refusal_text(status: reqwest::StatusCode, body: &str) -> UiError {
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    match (json["error"].as_str(), json["code"].as_str()) {
+        (Some(message), Some(code)) => UiError::new(code, message),
+        (Some(message), None) => format!("{} ({})", message, status).into(),
+        _ => format!("{} ({})", error_snippet(body), status).into(),
+    }
+}
+
+/// Quote the start of an error body, counting characters rather than bytes.
+///
+/// This used to be `&body[..100]`, which panics with "byte index 100 is not a char
+/// boundary" whenever byte 100 lands inside a multi-byte character - an umlaut in a
+/// German proxy page, an emoji echoed back from stash content, a typographic
+/// apostrophe in an HTML 500. Tauri does not `catch_unwind` command bodies, so that
+/// panic dropped the IPC responder without answering, and the webview went on waiting
+/// for good. Sync, which was driven from there, then refused every later attempt for the
+/// rest of the session: it died silently until a restart.
 fn error_snippet(body: &str) -> String {
     let snippet: String = body.chars().take(ERROR_SNIPPET_CHARS).collect();
     if body.chars().nth(ERROR_SNIPPET_CHARS).is_some() {
@@ -95,14 +112,56 @@ fn api_client() -> Result<reqwest::Client, UiError> {
         .map_err(UiError::from)
 }
 
-/// Client for uploading and downloading attachment bytes.
+/// Client for uploading and downloading attachment bytes. Every request gives its own limit,
+/// from the size of the file.
 fn transfer_client() -> Result<reqwest::Client, UiError> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TRANSFER_TIMEOUT)
+        .read_timeout(STALL_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
         .map_err(UiError::from)
+}
+
+/// Where a request goes and who it is from.
+///
+/// Taken once per request, because the user may sign out, and into another account, before the
+/// answer is there.
+struct Access {
+    endpoint: String,
+    token: String,
+    user_id: String,
+}
+
+impl Access {
+    fn of(settings_state: &Arc<SettingsState>) -> Result<Self, UiError> {
+        let settings = settings_state.lock_settings();
+        let config = settings
+            .cloud_config
+            .as_ref()
+            .ok_or("Cloud config missing")?;
+        Ok(Self {
+            endpoint: config.endpoint.trim_end_matches('/').to_string(),
+            token: config.access_token.clone().ok_or("Not authenticated")?,
+            user_id: config.user_id.clone().unwrap_or_default(),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.endpoint, path)
+    }
+
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+}
+
+/// The code of a request that got no answer at all.
+const UNREACHABLE: &str = "cloud.unreachable";
+
+fn unreachable_cloud(error: reqwest::Error) -> UiError {
+    let message = format!("Could not reach Stashpad Cloud: {}", net::describe(error));
+    UiError::new(UNREACHABLE, message)
 }
 
 /// Header the server uses to hand back a replacement session token.
@@ -117,10 +176,13 @@ const REFRESHED_TOKEN_HEADER: &str = "x-stashpad-token";
 /// notice and store what came back. The token it replaces stays valid until its own
 /// expiry, so dropping one of these on the floor costs nothing but another few weeks.
 ///
-/// Must be called before the body is consumed, and never fails the call it rides on.
-async fn absorb_refreshed_token(settings_state: &Arc<SettingsState>, response: &reqwest::Response) {
-    let Some(new_token) = response
-        .headers()
+/// Never fails the call it rides on. `sent_with` is the token that call was made with.
+async fn absorb_refreshed_token(
+    settings_state: &Arc<SettingsState>,
+    sent_with: &str,
+    headers: &reqwest::header::HeaderMap,
+) {
+    let Some(new_token) = headers
         .get(REFRESHED_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
@@ -130,53 +192,61 @@ async fn absorb_refreshed_token(settings_state: &Arc<SettingsState>, response: &
 
     // Same shape as everywhere else in this file: mutate under the lock, then drop it
     // before the credential store and the settings file are touched.
-    let snapshot = {
+    {
         let mut settings = settings_state.lock_settings();
         let Some(ref mut config) = settings.cloud_config else {
             return;
         };
-        if config.access_token.as_deref() == Some(new_token.as_str()) {
+        if !replace_token(config, sent_with, new_token) {
             return;
         }
-        config.access_token = Some(new_token);
-        settings.clone()
-    };
+    }
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(settings_state).await;
 }
 
-/// Fetch account info from cloud service and update local subscription status
+/// Put a new token in the place of the one it was given for. Whether anything changed.
+///
+/// The answer can come after signing out, or after another account was linked. Stored then, it
+/// signed the installation back in, or gave one account the session of the other.
+fn replace_token(config: &mut CloudConfig, sent_with: &str, new_token: String) -> bool {
+    if config.access_token.as_deref() != Some(sent_with) || new_token == sent_with {
+        return false;
+    }
+    config.access_token = Some(new_token);
+    true
+}
+
 #[tauri::command]
 pub async fn fetch_cloud_account(
     settings_state: State<'_, Arc<SettingsState>>,
 ) -> Result<CloudConfig, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    refresh_cloud_account(&settings_state).await
+}
+
+/// Fetch account info from cloud service and update local subscription status
+pub async fn refresh_cloud_account(
+    settings_state: &Arc<SettingsState>,
+) -> Result<CloudConfig, UiError> {
+    let access = Access::of(settings_state)?;
 
     let client = api_client()?;
     let response = client
-        .get(format!("{}/account", endpoint.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {}", token))
+        .get(access.url("/account"))
+        .header("Authorization", access.bearer())
         .send()
         .await
         .map_err(|e| format!("Failed to fetch account: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended(settings_state, &access));
     }
 
     if !response.status().is_success() {
         return Err(format!("Failed to fetch account: {}", response.status()).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &access.token, response.headers()).await;
 
     let account: serde_json::Value = response
         .json()
@@ -186,12 +256,20 @@ pub async fn fetch_cloud_account(
     // Update local config with subscription info. The lock is dropped before the write:
     // holding it across the credential store and the settings file blocked every other
     // command that reads settings, each one parking its own Tokio worker.
-    let (updated_config, snapshot) = {
+    let updated_config = {
         let mut settings = settings_state.lock_settings();
         let Some(ref mut config) = settings.cloud_config else {
             return Err("Cloud config not found".into());
         };
+        // The answer is about the account that asked.
+        let asked_for = config.user_id.as_deref().unwrap_or_default() == access.user_id;
+        if config.access_token.is_none() || !asked_for {
+            return Err("The account was unlinked in the meantime".into());
+        }
         config.subscription_tier = account["subscriptionTier"].as_str().map(|s| s.to_string());
+        if let Some(email) = account["email"].as_str() {
+            config.email = Some(email.to_string());
+        }
         config.subscription_status = account["subscriptionStatus"]
             .as_str()
             .map(|s| s.to_string());
@@ -199,11 +277,12 @@ pub async fn fetch_cloud_account(
             .as_str()
             .map(|s| s.to_string());
         config.enterprise_owner_id = account["enterpriseOwnerId"].as_str().map(|s| s.to_string());
+        config.has_cloud_storage = account["hasCloudStorage"].as_bool();
 
-        (config.clone(), settings.clone())
+        config.clone()
     };
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(settings_state).await;
 
     let mut return_config = updated_config;
     return_config.access_token = None;
@@ -271,58 +350,123 @@ pub async fn exchange_link_code_api(
     let user_id_val = data["user_id"].as_str().map(|s| s.to_string());
 
     // Same as above: mutate under the lock, then release it before the blocking write.
-    let (config, snapshot) = {
+    let config = {
         let mut settings = settings_state.lock_settings();
-        let mut config = settings.cloud_config.clone().unwrap_or(CloudConfig {
-            enabled: false,
-            endpoint: default_cloud_endpoint(),
-            user_id: None,
-            email: None,
-            access_token: None,
-            subscription_tier: None,
-            subscription_status: None,
-            subscription_period_end: None,
-            enterprise_owner_id: None,
-            last_sync_at: None,
-        });
+        let mut config = settings.cloud_config.clone().unwrap_or_default();
+
+        // Linking a different account without signing out of the last one first, which is
+        // what an expired session leads to. What is cached describes that other account: its
+        // sync cursor above all, with which this one would only ever be sent what changes
+        // from now on, and never the stashes already here.
+        if config.user_id != user_id_val {
+            crate::e2ee_session::clear_content_key();
+            config.forget_account();
+        }
 
         config.access_token = Some(access_token_val);
         config.user_id = user_id_val;
+        // Shown in the settings, where it tells you when this is not the account you meant.
+        // Servers before December 2026 do not send it, and it then comes with the plan.
+        if let Some(email) = data["email"].as_str() {
+            config.email = Some(email.to_string());
+        }
         config.enabled = true;
 
         settings.cloud_config = Some(config.clone());
-        (config, settings.clone())
+        config
     };
 
-    persist_settings_off_thread(snapshot).await;
+    persist_settings_off_thread(&settings_state).await;
 
     let mut return_config = config;
     return_config.access_token = None;
     Ok(return_config)
 }
 
-#[tauri::command]
-pub async fn sync_stashes_api(
-    settings_state: State<'_, Arc<SettingsState>>,
+/// End this installation's session on the server, before the token is forgotten here.
+///
+/// Every token this installation was given, not only the current one. Linking it again later
+/// brings it back. Does not hold up signing out for long when the server cannot be reached.
+pub(crate) async fn revoke_this_installation(
+    settings_state: &Arc<SettingsState>,
+) -> Result<(), UiError> {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+    let (endpoint, token) = {
+        let settings = settings_state.lock_settings();
+        let Some(config) = settings.cloud_config.as_ref() else {
+            return Ok(());
+        };
+        let Some(token) = config.access_token.clone() else {
+            return Ok(());
+        };
+        (config.endpoint.clone(), token)
+    };
+    let device_id = crate::utils::get_device_id(None).await?;
+    let response = api_client()?
+        .delete(format!(
+            "{}/account/devices/{}?signOut=true",
+            endpoint.trim_end_matches('/'),
+            device_id
+        ))
+        .header("Authorization", format!("Bearer {}", token))
+        .timeout(PATIENCE)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("the server answered {}", response.status()).into());
+    }
+    Ok(())
+}
+
+/// What a request reports that the server refused for its session.
+///
+/// The installation may have been removed from the account, so the content key goes as well,
+/// and the copy of the device passphrase that opens it without asking. If only the session ran
+/// out, linking again brings the key back, and the passphrase can be entered.
+///
+/// Not when the session is another one by now: that one's key has nothing to do with it.
+fn session_ended(settings_state: &Arc<SettingsState>, access: &Access) -> UiError {
+    let is_current = {
+        let settings = settings_state.lock_settings();
+        let config = settings.cloud_config.as_ref();
+        config.is_some_and(|c| c.access_token.as_deref() == Some(&access.token))
+    };
+    if is_current {
+        crate::e2ee_session::clear_content_key();
+        crate::localkey::forget_remembered();
+    }
+    "Authentication expired. Please log in again.".into()
+}
+
+/// The id of the linked account, or nothing.
+pub(crate) fn account_id(settings_state: &Arc<SettingsState>) -> String {
+    settings_state
+        .lock_settings()
+        .cloud_config
+        .as_ref()
+        .and_then(|config| config.user_id.clone())
+        .unwrap_or_default()
+}
+
+/// Fails when the key went away while a sync was waiting for its answer, which is what signing
+/// out does. Whatever could not be opened for that reason is not to be reported as received.
+fn still_unlocked(had_key: bool, user_id: &str) -> Result<(), UiError> {
+    if had_key && !crate::e2ee_session::is_unlocked(user_id) {
+        return Err("The account was unlinked during this sync".into());
+    }
+    Ok(())
+}
+
+/// Push local stashes and receive what other devices changed, sealing and opening them on the
+/// way so that everything above this handles plaintext.
+pub async fn push_stashes(
+    settings_state: &Arc<SettingsState>,
     mut payload: serde_json::Value,
 ) -> Result<serde_json::Value, UiError> {
-    let (endpoint, token, user_id) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (
-            config.endpoint.clone(),
-            token,
-            config.user_id.clone().unwrap_or_default(),
-        )
-    };
+    let access = Access::of(settings_state)?;
+    let user_id = access.user_id.clone();
 
-    // Encrypt here rather than in the webview, so everything above the adapter goes on
-    // handling plaintext and no key crosses the IPC boundary. A no-op when this account
-    // has no content key.
     // Last line of defence against syncing while locked.
     //
     // Startup opens the content key, and a reconnect retries it, but neither covers a
@@ -334,27 +478,28 @@ pub async fn sync_stashes_api(
     // Free once unlocked - the call returns without touching the network - so this costs
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
-    if !crate::e2ee_session::is_unlocked() {
-        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(&settings_state).await {
+    if !crate::e2ee_session::is_unlocked(&user_id) {
+        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
 
     crate::e2ee_session::seal_stash_payload(&mut payload, &user_id)?;
+    let had_key = crate::e2ee_session::is_unlocked(&user_id);
 
     let client = api_client()?;
     let response = client
-        .post(format!("{}/sync/stashes", endpoint.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {}", token))
+        .post(access.url("/sync/stashes"))
+        .header("Authorization", access.bearer())
         .json(&payload)
         .send()
         .await
         .map_err(|e| format!("Failed to sync stashes: {}", e))?;
 
-    // Match the wording sync_contexts_api uses so the frontend can detect an expired
+    // Match the wording push_contexts uses so the engine can detect an expired
     // session from either call and surface the "log in again" path.
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended(settings_state, &access));
     }
 
     if !response.status().is_success() {
@@ -367,7 +512,7 @@ pub async fn sync_stashes_api(
         return Err(format!("Stash sync failed ({}): {}", status, snippet).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &access.token, response.headers()).await;
 
     let mut body: serde_json::Value = response
         .json()
@@ -378,6 +523,7 @@ pub async fn sync_stashes_api(
     // them. They must never reach a local row: stored as a placeholder and later edited,
     // an unopenable value is pushed back up as though it were the record.
     let unreadable = crate::e2ee_session::open_stash_response(&mut body, &user_id);
+    still_unlocked(had_key, &user_id)?;
     if !unreadable.is_empty() {
         log::warn!(
             "{} stash(es) in this sync could not be decrypted and were skipped",
@@ -398,27 +544,19 @@ pub async fn e2ee_get(
     settings_state: &Arc<SettingsState>,
     path: &str,
 ) -> Result<serde_json::Value, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    let access = Access::of(settings_state)?;
 
     let response = api_client()?
-        .get(format!("{}{}", endpoint.trim_end_matches('/'), path))
-        .header("Authorization", format!("Bearer {}", token))
+        .get(access.url(path))
+        .header("Authorization", access.bearer())
         .send()
         .await
-        .map_err(|e| format!("Could not reach Stashpad Cloud: {}", e))?;
+        .map_err(unreachable_cloud)?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("{} ({})", error_snippet(&body), status).into());
+        return Err(refusal_text(status, &body));
     }
 
     response
@@ -434,28 +572,20 @@ pub async fn e2ee_post(
     path: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    let access = Access::of(settings_state)?;
 
     let response = api_client()?
-        .post(format!("{}{}", endpoint.trim_end_matches('/'), path))
-        .header("Authorization", format!("Bearer {}", token))
+        .post(access.url(path))
+        .header("Authorization", access.bearer())
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Could not reach Stashpad Cloud: {}", e))?;
+        .map_err(unreachable_cloud)?;
 
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
-        return Err(format!("{} ({})", error_snippet(&text), status).into());
+        return Err(refusal_text(status, &text));
     }
 
     response
@@ -465,27 +595,16 @@ pub async fn e2ee_post(
         .map_err(UiError::from)
 }
 
-#[tauri::command]
 /// Push an attachment's bytes to the cloud.
 ///
-/// Returns `true` only when bytes were actually uploaded, so the caller can schedule a
-/// follow-up sync: confirming an upload publishes the file server-side but sends no
-/// WebSocket notification of its own, and other devices would otherwise not hear about
-/// it until the next fallback poll.
+/// Returns `true` only when bytes were actually uploaded. Confirming the upload is also what
+/// tells the other devices, so nothing has to be synced afterwards.
 pub async fn upload_attachment_to_cloud(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings_state: &Arc<SettingsState>,
     attachment_id: String,
 ) -> Result<bool, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    let access = Access::of(settings_state)?;
 
     let (mut attachment, already_uploaded) = {
         let db = state.lock_db();
@@ -530,9 +649,8 @@ pub async fn upload_attachment_to_cloud(
     // upload being retried on every single sync forever.
     if !std::path::Path::new(&attachment.file_path).exists() {
         log::warn!(
-            "[Attachment] {} references a file that no longer exists: {}",
-            attachment.id,
-            attachment.file_path
+            "[Attachment] The file of {} no longer exists",
+            attachment.id
         );
         let db = state.lock_db();
         db.conn
@@ -570,8 +688,8 @@ pub async fn upload_attachment_to_cloud(
         .map(|m| m.len() as i64)
         .map_err(|e| {
             let msg = format!(
-                "Failed to read the size of attachment file {}: {}",
-                attachment.file_path, e
+                "Failed to read the size of the file of attachment {}: {}",
+                attachment.id, e
             );
             log::error!("[Attachment] {}", msg);
             msg
@@ -596,7 +714,9 @@ pub async fn upload_attachment_to_cloud(
         attachment.file_size = disk_size;
     }
 
-    let client = transfer_client()?;
+    // One from before there was a limit. Reading and sealing it only to be refused again would
+    // go on for as long as it exists.
+    net::check_attachment_size(&attachment.file_name, attachment.file_size.max(0) as u64)?;
 
     // 1. Read the file, and seal it when this account is encrypted.
     //
@@ -610,21 +730,12 @@ pub async fn upload_attachment_to_cloud(
         .map_err(|e| format!("Attachment read task failed: {}", e))?
         .map_err(|e| {
             let msg = format!(
-                "Failed to read attachment file {}: {}",
-                attachment.file_path, e
+                "Failed to read the file of attachment {}: {}",
+                attachment.id, e
             );
             log::error!("[Attachment] {}", msg);
             msg
         })?;
-
-    let user_id = {
-        let settings = settings_state.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
 
     let sealed = crate::e2ee_session::seal_attachment(
         &plaintext,
@@ -632,7 +743,7 @@ pub async fn upload_attachment_to_cloud(
         attachment.mime_type.as_deref(),
         attachment.syntax.as_deref(),
         &attachment.id,
-        &user_id,
+        &access.user_id,
     )?;
 
     let is_sealed = sealed.is_some();
@@ -664,12 +775,10 @@ pub async fn upload_attachment_to_cloud(
         "syntax": declared_syntax,
     });
 
+    let client = api_client()?;
     let upload_url_resp = client
-        .post(format!(
-            "{}/attachments/upload",
-            endpoint.trim_end_matches('/')
-        ))
-        .header("Authorization", format!("Bearer {}", token))
+        .post(access.url("/attachments/upload"))
+        .header("Authorization", access.bearer())
         .json(&upload_req)
         .send()
         .await
@@ -687,7 +796,9 @@ pub async fn upload_attachment_to_cloud(
         }
         let msg = format!(
             "Cloud rejected upload request for {}: {} - {}",
-            attachment.id, status, resp_text
+            attachment.id,
+            status,
+            error_snippet(&resp_text)
         );
         log::error!("[Attachment] {}", msg);
         return Err(msg.into());
@@ -704,8 +815,9 @@ pub async fn upload_attachment_to_cloud(
     // declared there has to be the stored size.
 
     // 3. PUT file to R2
-    let put_resp = client
+    let put_resp = transfer_client()?
         .put(upload_url)
+        .timeout(net::transfer_timeout(file_content.len() as u64))
         .header(
             "Content-Type",
             upload_content_type(is_sealed, attachment.mime_type.as_deref()),
@@ -713,7 +825,7 @@ pub async fn upload_attachment_to_cloud(
         .body(file_content)
         .send()
         .await
-        .map_err(|e| format!("Failed to upload file to storage: {}", e))?;
+        .map_err(|e| format!("Failed to upload file to storage: {}", net::describe(e)))?;
 
     if !put_resp.status().is_success() {
         let msg = format!(
@@ -728,12 +840,8 @@ pub async fn upload_attachment_to_cloud(
     // 4. Confirm the upload. Until this lands the server keeps the row invisible to
     // sync, so no other device is shown a file whose bytes are not in storage yet.
     let confirm_resp = client
-        .post(format!(
-            "{}/attachments/{}/confirm",
-            endpoint.trim_end_matches('/'),
-            attachment.id
-        ))
-        .header("Authorization", format!("Bearer {}", token))
+        .post(access.url(&format!("/attachments/{}/confirm", attachment.id)))
+        .header("Authorization", access.bearer())
         .send()
         .await
         .map_err(|e| format!("Failed to confirm upload: {}", e))?;
@@ -741,19 +849,20 @@ pub async fn upload_attachment_to_cloud(
     if !confirm_resp.status().is_success() {
         let status = confirm_resp.status();
         let body = confirm_resp.text().await.unwrap_or_default();
+        if let Some(refusal) = coded_refusal(status, &body) {
+            return Err(refusal);
+        }
         let msg = format!(
             "Cloud rejected upload confirmation for {}: {} - {}",
-            attachment.id, status, body
+            attachment.id,
+            status,
+            error_snippet(&body)
         );
         log::error!("[Attachment] {}", msg);
         return Err(msg.into());
     }
 
-    log::info!(
-        "[Attachment] Uploaded {} ({})",
-        attachment.id,
-        attachment.file_name
-    );
+    log::info!("[Attachment] Uploaded {}", attachment.id);
 
     // 5. Record locally so we never re-upload these bytes.
     {
@@ -769,34 +878,67 @@ pub async fn upload_attachment_to_cloud(
     Ok(true)
 }
 
+/// Where the key of a file that is about to be downloaded is: in the descriptor the server
+/// keeps, or in the one a sync left in the row.
+///
+/// The row loses its descriptor to the real name with the first download, and a device that
+/// uploaded the file never had it there. So the server's comes first. One that sends none, on
+/// an encrypted account, leaves no way to tell what the file is. Saved as it is, the encrypted
+/// bytes would pass for the picture.
+fn file_descriptor<'a>(
+    from_server: Option<&'a str>,
+    in_row: &'a str,
+    encrypted: bool,
+) -> Result<&'a str, UiError> {
+    match from_server {
+        Some(name) => Ok(name),
+        None if encrypted && !crate::envelope::is_envelope(in_row) => Err(UiError::new(
+            "e2ee.attachment_undecryptable",
+            "The server did not say how this file is encrypted",
+        )),
+        None => Ok(in_row),
+    }
+}
+
+/// Fetch a file from the object store. `size` is what is known of its length.
+async fn fetch_file(url: &str, size: i64) -> Result<Vec<u8>, UiError> {
+    let size = (size.max(0) as u64).min(net::MAX_ATTACHMENT_BYTES);
+    let response = transfer_client()?
+        .get(url)
+        .timeout(net::transfer_timeout(size))
+        .send()
+        .await
+        .map_err(|e| {
+            let message = format!("Failed to download attachment: {}", net::describe(e));
+            UiError::new(UNREACHABLE, message)
+        })?;
+    if !response.status().is_success() {
+        return Err(format!("Attachment download failed: {}", response.status()).into());
+    }
+    net::read_body(response, size + net::SEAL_OVERHEAD)
+        .await
+        .map_err(|e| format!("Failed to read attachment body: {}", e).into())
+}
+
 /// Download an attachment's bytes from the cloud into the local cache.
 ///
 /// Sync previously only ever uploaded. A device receiving a stash got attachment
 /// metadata with an empty `file_path`, so the UI showed a file that could never be
 /// opened - and then tried to re-upload it, failing on `fs::read("")` every cycle.
-#[tauri::command]
 pub async fn download_attachment_from_cloud(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings_state: &Arc<SettingsState>,
     attachment_id: String,
 ) -> Result<String, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    let access = Access::of(settings_state)?;
 
     // Resolve where this file belongs: cache/<context_id>/<stash_id>/<file_name>
-    let (file_name, stash_id, context_id, existing_path) = {
+    let (file_name, stash_id, context_id, existing_path, file_size) = {
         let db = state.lock_db();
         let mut stmt = db
             .conn
             .prepare(
-                "SELECT a.file_name, a.stash_id, s.context_id, a.file_path \
+                "SELECT a.file_name, a.stash_id, s.context_id, a.file_path, a.file_size \
                  FROM attachments a LEFT JOIN stashes s ON s.id = a.stash_id \
                  WHERE a.id = ?",
             )
@@ -807,6 +949,7 @@ pub async fn download_attachment_from_cloud(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })
         .optional()
@@ -819,15 +962,9 @@ pub async fn download_attachment_from_cloud(
         return Ok(existing_path);
     }
 
-    let client = transfer_client()?;
-
-    let meta_resp = client
-        .get(format!(
-            "{}/attachments/{}",
-            endpoint.trim_end_matches('/'),
-            attachment_id
-        ))
-        .header("Authorization", format!("Bearer {}", token))
+    let meta_resp = api_client()?
+        .get(access.url(&format!("/attachments/{}", attachment_id)))
+        .header("Authorization", access.bearer())
         .send()
         .await
         .map_err(|e| format!("Failed to request download URL: {}", e))?;
@@ -839,7 +976,12 @@ pub async fn download_attachment_from_cloud(
         .map_err(|e| format!("Failed to read download URL response: {}", e))?;
 
     if !status.is_success() {
-        return Err(format!("Cloud rejected download request: {} - {}", status, body).into());
+        return Err(format!(
+            "Cloud rejected download request: {} - {}",
+            status,
+            error_snippet(&body)
+        )
+        .into());
     }
 
     let data: serde_json::Value = serde_json::from_str(&body)
@@ -847,21 +989,19 @@ pub async fn download_attachment_from_cloud(
     let download_url = data["downloadUrl"]
         .as_str()
         .ok_or_else(|| "No download URL in response".to_string())?;
+    let descriptor = file_descriptor(
+        data["fileName"].as_str(),
+        &file_name,
+        crate::e2ee_session::is_encrypted(&access.user_id),
+    )?
+    .to_string();
 
-    let file_resp = client
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download attachment: {}", e))?;
-
-    if !file_resp.status().is_success() {
-        return Err(format!("Attachment download failed: {}", file_resp.status()).into());
-    }
-
-    let bytes = file_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read attachment body: {}", e))?;
+    // The server knows best how much it stores; the row may be from before the file was sealed.
+    let size = data["fileSize"]
+        .as_i64()
+        .unwrap_or(file_size)
+        .max(file_size);
+    let bytes = fetch_file(download_url, size).await?;
 
     // Decrypt, when this row's details arrived sealed. `file_name` holds the whole
     // descriptor in that case - name, type, syntax and the key for these bytes - so the
@@ -870,44 +1010,18 @@ pub async fn download_attachment_from_cloud(
     // A file that will not open is an error rather than something written to the cache:
     // half a picture on disk looks like a complete download forever, because every later
     // check only tests whether the path exists.
-    let user_id = {
-        let settings = settings_state.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
+    let details = crate::e2ee_session::open_attachment_metadata(
+        &descriptor,
+        &attachment_id,
+        &access.user_id,
+    )?;
 
-    let details =
-        crate::e2ee_session::open_attachment_metadata(&file_name, &attachment_id, &user_id)?;
-
-    let (bytes, file_name) = match details {
-        Some(details) => {
-            let plaintext = crate::e2ee_session::open_attachment_bytes(&details, &bytes)?;
-            let name = details.file_name.clone();
-
-            // The row still carries the sealed descriptor in its name column, so put the
-            // real values back now that they are known. Other devices did the same on their
-            // own merge; this is simply where this one finds out.
-            let db = state.lock_db();
-            db.conn
-                .execute(
-                    "UPDATE attachments SET file_name = ?1, mime_type = ?2, syntax = ?3, \
-                     file_size = ?4 WHERE id = ?5",
-                    params![
-                        name,
-                        details.mime_type,
-                        details.syntax,
-                        details.plaintext_size,
-                        attachment_id
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-
-            (plaintext, name)
-        }
-        None => (bytes.to_vec(), file_name),
+    let (bytes, file_name) = match &details {
+        Some(details) => (
+            crate::e2ee_session::open_attachment_bytes(details, &bytes)?,
+            details.file_name.clone(),
+        ),
+        None => (bytes, file_name),
     };
 
     // Mirror the layout save_asset uses so cleanup on delete keeps working.
@@ -979,6 +1093,25 @@ pub async fn download_attachment_from_cloud(
 
     {
         let db = state.lock_db();
+        // The row still carries the sealed descriptor in its name column, so put the real
+        // values there. Only now that the file is in place: the descriptor holds the key, and
+        // overwritten any earlier, a download that failed on a full disk could not be tried
+        // again.
+        if let Some(details) = &details {
+            db.conn
+                .execute(
+                    "UPDATE attachments SET file_name = ?1, mime_type = ?2, syntax = ?3, \
+                     file_size = ?4 WHERE id = ?5",
+                    params![
+                        details.file_name,
+                        details.mime_type,
+                        details.syntax,
+                        details.plaintext_size,
+                        attachment_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         // uploaded_at is set too: the bytes demonstrably already exist in the cloud, so
         // this device must not push them back up.
         db.conn
@@ -992,24 +1125,14 @@ pub async fn download_attachment_from_cloud(
     Ok(path_str)
 }
 
-#[tauri::command]
-pub async fn sync_contexts_api(
-    settings_state: State<'_, Arc<SettingsState>>,
+/// Push local contexts and receive what other devices changed, sealing and opening them on the
+/// way so that everything above this handles plaintext.
+pub async fn push_contexts(
+    settings_state: &Arc<SettingsState>,
     mut payload: serde_json::Value,
 ) -> Result<serde_json::Value, UiError> {
-    let (endpoint, token, user_id) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (
-            config.endpoint.clone(),
-            token,
-            config.user_id.clone().unwrap_or_default(),
-        )
-    };
+    let access = Access::of(settings_state)?;
+    let user_id = access.user_id.clone();
 
     // Last line of defence against syncing while locked.
     //
@@ -1022,25 +1145,26 @@ pub async fn sync_contexts_api(
     // Free once unlocked - the call returns without touching the network - so this costs
     // nothing on the ordinary path. A failure is left to `seal_*` below, which is where
     // being locked is already handled.
-    if !crate::e2ee_session::is_unlocked() {
-        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(&settings_state).await {
+    if !crate::e2ee_session::is_unlocked(&user_id) {
+        if let Err(e) = crate::e2ee_enrol::unlock_this_installation(settings_state).await {
             log::warn!("Could not open the content key before syncing: {}", e);
         }
     }
 
     crate::e2ee_session::seal_context_payload(&mut payload, &user_id)?;
+    let had_key = crate::e2ee_session::is_unlocked(&user_id);
 
     let client = api_client()?;
     let response = client
-        .post(format!("{}/sync/contexts", endpoint.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {}", token))
+        .post(access.url("/sync/contexts"))
+        .header("Authorization", access.bearer())
         .json(&payload)
         .send()
         .await
         .map_err(|e| format!("Failed to sync contexts: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended(settings_state, &access));
     }
 
     if !response.status().is_success() {
@@ -1053,7 +1177,7 @@ pub async fn sync_contexts_api(
         return Err(format!("Context sync failed ({}): {}", status, snippet).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &access.token, response.headers()).await;
 
     let mut body: serde_json::Value = response
         .json()
@@ -1061,6 +1185,7 @@ pub async fn sync_contexts_api(
         .map_err(|e| format!("Failed to parse sync response: {}", e))?;
 
     let unreadable = crate::e2ee_session::open_context_response(&mut body, &user_id);
+    still_unlocked(had_key, &user_id)?;
     if !unreadable.is_empty() {
         log::warn!(
             "{} context(s) in this sync could not be decrypted and were skipped",
@@ -1072,34 +1197,30 @@ pub async fn sync_contexts_api(
     Ok(body)
 }
 
-// --- WebSocket Sync Commands ---
+// --- WebSocket ---
 
-#[tauri::command]
-pub async fn connect_websocket(
-    app: tauri::AppHandle,
-    settings_state: State<'_, Arc<SettingsState>>,
-    ws_state: State<'_, Arc<WsState>>,
+/// Listen for changes made on other devices, reconnecting for as long as it takes.
+///
+/// `on_remote_change` is called with the id of the device that caused each one.
+pub fn connect_websocket(
+    settings_state: &Arc<SettingsState>,
+    ws_state: &Arc<WsState>,
+    on_remote_change: RemoteListener,
 ) -> Result<(), UiError> {
     // End any existing connection
-    disconnect_websocket(ws_state.clone()).await?;
+    disconnect_websocket(ws_state);
 
-    let (endpoint, token, enabled) = {
+    let endpoint = {
         let settings = settings_state.lock_settings();
         let config = settings
             .cloud_config
             .as_ref()
             .ok_or("Cloud config missing")?;
-        (
-            config.endpoint.clone(),
-            config.access_token.clone(),
-            config.enabled,
-        )
+        if !config.enabled || config.access_token.is_none() {
+            return Ok(()); // Nothing to do if disabled or not logged in
+        }
+        config.endpoint.clone()
     };
-
-    if !enabled || token.is_none() {
-        return Ok(()); // Nothing to do if disabled or not logged in
-    }
-    let token = token.unwrap();
 
     // Convert http(s):// to ws(s)://
     let ws_endpoint = endpoint
@@ -1109,17 +1230,14 @@ pub async fn connect_websocket(
     // The token travels in the upgrade request's Authorization header. It used to be in
     // the query string, where every proxy and CDN on the way could write it to a log.
     let ws_url = format!("{}/ws", ws_endpoint.trim_end_matches('/'));
-    let bearer = format!("Bearer {}", token);
 
     // Spawn a persistent task for the WebSocket connection with reconnect logic
-    let task_app = app.clone();
     // The socket coming up is the app's own definition of "the network is back", so it is
     // also the moment to retry anything that needed the network at startup and did not get
     // it - see the unlock below.
-    let task_settings: Arc<SettingsState> = (*settings_state).clone();
+    let task_settings = settings_state.clone();
     let handle = tauri::async_runtime::spawn(async move {
         use futures_util::{SinkExt, StreamExt};
-        use tauri::Emitter;
         use tokio_tungstenite::connect_async;
 
         // How often to ping the server. Idle WebSockets through a NAT or proxy are
@@ -1134,8 +1252,17 @@ pub async fn connect_websocket(
         const HEALTHY_CONNECTION: std::time::Duration = std::time::Duration::from_secs(60);
 
         let mut retry_backoff = 1;
+        // Whether there was a time without a connection. Nobody is told afterwards what was
+        // announced during it, so it has to be asked for.
+        let mut was_disconnected = false;
 
         loop {
+            // Every time anew. The other requests renew the token, and with the one from the
+            // start the server refused every reconnect once that had run out.
+            let Ok(access) = Access::of(&task_settings) else {
+                log::info!("[WebSocket] No account is linked any more");
+                return;
+            };
             log::info!("[WebSocket] Attempting to connect to {}", ws_endpoint);
 
             // Bounded, unlike the bare `connect_async` this replaces. A black-holed
@@ -1148,7 +1275,8 @@ pub async fn connect_websocket(
                     .as_str()
                     .into_client_request()
                     .map_err(|e| e.to_string())?;
-                let value = bearer
+                let value = access
+                    .bearer()
                     .parse()
                     .map_err(|_| "the token is not a valid header value".to_string())?;
                 request.headers_mut().insert("Authorization", value);
@@ -1159,8 +1287,9 @@ pub async fn connect_websocket(
             }
             .await;
             match connected {
-                Ok((ws_stream, _)) => {
+                Ok((ws_stream, response)) => {
                     log::info!("[WebSocket] Connected successfully");
+                    absorb_refreshed_token(&task_settings, &access.token, response.headers()).await;
 
                     // Open the content key now if startup could not.
                     //
@@ -1172,7 +1301,7 @@ pub async fn connect_websocket(
                     // A no-op once unlocked: the call returns immediately without touching
                     // the network, so the ordinary reconnect costs nothing. Spawned so a slow
                     // response cannot hold up the read loop below.
-                    if !crate::e2ee_session::is_unlocked() {
+                    if !crate::e2ee_session::is_unlocked(&account_id(&task_settings)) {
                         let unlock_settings = task_settings.clone();
                         tauri::async_runtime::spawn(async move {
                             match crate::e2ee_enrol::unlock_this_installation(&unlock_settings)
@@ -1188,6 +1317,9 @@ pub async fn connect_websocket(
                                 ),
                             }
                         });
+                    }
+                    if was_disconnected {
+                        on_remote_change(None);
                     }
                     let connected_at = std::time::Instant::now();
 
@@ -1207,12 +1339,12 @@ pub async fn connect_websocket(
                                 };
                                 match msg {
                                     Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
-                                        // Parse the JSON and emit to the frontend
                                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
                                             if let Some(msg_type) = json.get("type").and_then(|v| v.as_str()) {
                                                 if msg_type == "sync_available" {
                                                     log::debug!("[WebSocket] Received sync notification: {:?}", json);
-                                                    let _ = task_app.emit("cloud:sync-notification", json);
+                                                    let source = json["source_device"].as_str();
+                                                    on_remote_change(source.map(str::to_string));
                                                 }
                                             }
                                         }
@@ -1249,6 +1381,7 @@ pub async fn connect_websocket(
                 }
             }
 
+            was_disconnected = true;
             // Exponential backoff, max 60 seconds
             log::info!("[WebSocket] Reconnecting in {} seconds...", retry_backoff);
             tokio::time::sleep(std::time::Duration::from_secs(retry_backoff)).await;
@@ -1260,13 +1393,11 @@ pub async fn connect_websocket(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn disconnect_websocket(ws_state: State<'_, Arc<WsState>>) -> Result<(), UiError> {
+pub fn disconnect_websocket(ws_state: &Arc<WsState>) {
     if let Some(handle) = lock_or_recover(&ws_state.task_handle).take() {
         log::info!("[WebSocket] Disconnecting client...");
         handle.abort();
     }
-    Ok(())
 }
 
 /// What this account is storing in the cloud.
@@ -1289,33 +1420,26 @@ pub struct CloudUsage {
 pub async fn fetch_cloud_usage(
     settings_state: State<'_, Arc<SettingsState>>,
 ) -> Result<CloudUsage, UiError> {
-    let (endpoint, token) = {
-        let settings = settings_state.lock_settings();
-        let config = settings
-            .cloud_config
-            .as_ref()
-            .ok_or("Cloud config missing")?;
-        let token = config.access_token.clone().ok_or("Not authenticated")?;
-        (config.endpoint.clone(), token)
-    };
+    let settings_state = settings_state.inner();
+    let access = Access::of(settings_state)?;
 
     let client = api_client()?;
     let response = client
-        .get(format!("{}/account/usage", endpoint.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {}", token))
+        .get(access.url("/account/usage"))
+        .header("Authorization", access.bearer())
         .send()
         .await
         .map_err(|e| format!("Failed to fetch usage: {}", e))?;
 
     if response.status() == 401 {
-        return Err("Authentication expired. Please log in again.".into());
+        return Err(session_ended(settings_state, &access));
     }
 
     if !response.status().is_success() {
         return Err(format!("Failed to fetch usage: {}", response.status()).into());
     }
 
-    absorb_refreshed_token(&settings_state, &response).await;
+    absorb_refreshed_token(settings_state, &access.token, response.headers()).await;
 
     response
         .json()
@@ -1328,11 +1452,30 @@ pub async fn fetch_cloud_usage(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_late_token_does_not_sign_anybody_in() {
+        let linked = |token: Option<&str>| CloudConfig {
+            access_token: token.map(str::to_string),
+            ..CloudConfig::default()
+        };
+        let mut same = linked(Some("old"));
+        assert!(replace_token(&mut same, "old", "new".into()));
+        assert_eq!(same.access_token.as_deref(), Some("new"));
+
+        let mut signed_out = linked(None);
+        assert!(!replace_token(&mut signed_out, "old", "new".into()));
+        assert_eq!(signed_out.access_token, None);
+
+        let mut other = linked(Some("of another account"));
+        assert!(!replace_token(&mut other, "old", "new".into()));
+        assert_eq!(other.access_token.as_deref(), Some("of another account"));
+    }
+
     /// Regression test for the panic that used to kill sync outright.
     ///
     /// `&body[..100]` panics when byte 100 lands inside a multi-byte character. Because
     /// Tauri does not catch panics in commands, the IPC responder was dropped without
-    /// answering, so cloud-sync.ts never cleared `isSyncing` and refused every later
+    /// answering, so the sync service never cleared its guard and refused every later
     /// sync for the rest of the session.
     #[test]
     fn an_error_body_is_truncated_on_a_character_boundary() {
@@ -1401,27 +1544,87 @@ mod tests {
 // Re-encrypting attachments written before encryption was switched on
 // ---------------------------------------------------------------------------------------
 
-/// Set once this session has done all the attachment conversion it can: everything is
-/// sealed, or what is left is nothing this installation can fix. Saves a listing request -
-/// and a storage check per file on the server - on every later sync.
-static ATTACHMENTS_SETTLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// What this session has done about re-encrypting older attachments.
+#[derive(Debug, Default)]
+struct ConversionState {
+    user_id: String,
+    /// There is nothing left this installation can do. Saves a listing request - and a storage
+    /// check per file on the server - after every later sync.
+    is_settled: bool,
+    /// The attachments that had their turn. One that fails is not tried again before the next
+    /// start, or a few broken ones would stand in the way of all the others.
+    tried: std::collections::HashSet<String>,
+}
 
-/// Most attachments re-encrypted in one sync cycle.
+static CONVERSION: std::sync::Mutex<Option<ConversionState>> = std::sync::Mutex::new(None);
+
+/// Look at the state for this account. Another account's is forgotten.
+fn with_conversion<T>(user_id: &str, body: impl FnOnce(&mut ConversionState) -> T) -> T {
+    let mut state = lock_or_recover(&CONVERSION);
+    let state = state.get_or_insert_with(ConversionState::default);
+    if state.user_id != user_id {
+        *state = ConversionState {
+            user_id: user_id.to_string(),
+            ..ConversionState::default()
+        };
+    }
+    body(state)
+}
+
+/// Most attachments one round tries to re-encrypt.
 ///
-/// Each is a download or a disk read, an encryption and an upload, and a sync cycle should
-/// stay short: the rest are picked up by the next one, and the one after.
-const MAX_CONVERSIONS_PER_CYCLE: usize = 5;
+/// Each is a download or a disk read, an encryption and an upload. New files are looked for
+/// between the rounds, so they do not wait for all the old ones.
+const MAX_CONVERSIONS_PER_ROUND: usize = 5;
 
-/// What one pass achieved, for the log and the sync panel.
-#[derive(Debug, Default, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// What one round achieved.
+#[derive(Debug, Default)]
 pub struct AttachmentConversion {
     pub converted: usize,
-    /// Plaintext attachments the account still has, as the server counted before this pass.
+    /// Plaintext attachments the account still has, as the server counted before this round.
     pub remaining: i64,
     /// Sealed bytes whose key was lost, that this installation holds no copy of.
     pub unrecoverable: usize,
+    /// Whether another round has something to do.
+    pub more: bool,
+}
+
+/// An attachment that is to be re-encrypted, as this installation knows it.
+#[derive(Debug, PartialEq)]
+struct Convertible {
+    path: String,
+    name: String,
+    mime_type: Option<String>,
+    syntax: Option<String>,
+    size: i64,
+}
+
+/// What is known here of an attachment the server lists as unencrypted. `None` for one that is
+/// not in any stash of this installation.
+///
+/// Name, type and size are taken from here and not from the list. What this installation seals
+/// passes for the user's own on every device, so a server that could name a file of its own
+/// would get a genuine attachment made of it.
+fn known_attachment(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> rusqlite::Result<Option<Convertible>> {
+    conn.query_row(
+        "SELECT a.file_path, a.file_name, a.mime_type, a.syntax, a.file_size \
+         FROM attachments a JOIN stashes s ON s.id = a.stash_id \
+         WHERE a.id = ?1 AND s.deleted = 0",
+        params![id],
+        |row| {
+            Ok(Convertible {
+                path: row.get(0)?,
+                name: row.get(1)?,
+                mime_type: row.get(2)?,
+                syntax: row.get(3)?,
+                size: row.get(4)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// Where the readable bytes of an attachment come from.
@@ -1436,11 +1639,13 @@ enum PlaintextSource {
     Unrecoverable,
 }
 
-fn plaintext_source(local_path: Option<&str>, damaged: bool) -> PlaintextSource {
-    match local_path.filter(|path| !path.trim().is_empty() && std::path::Path::new(path).exists()) {
-        Some(path) => PlaintextSource::Local(path.to_string()),
-        None if damaged => PlaintextSource::Unrecoverable,
-        None => PlaintextSource::Server,
+fn plaintext_source(local_path: &str, damaged: bool) -> PlaintextSource {
+    if !local_path.trim().is_empty() && std::path::Path::new(local_path).exists() {
+        PlaintextSource::Local(local_path.to_string())
+    } else if damaged {
+        PlaintextSource::Unrecoverable
+    } else {
+        PlaintextSource::Server
     }
 }
 
@@ -1460,59 +1665,55 @@ fn upload_content_type(sealed: bool, mime_type: Option<&str>) -> &str {
 /// Records are converted by the sync sweep, but an uploaded file is never uploaded again, so
 /// files attached before encryption was switched on stayed plaintext on the server - bytes,
 /// name and type - indefinitely. This works through the server's list of them a few at a
-/// time, on every sync, until none are left, and then records that on the account.
+/// time until none are left, records that on the account, and never asks again.
 ///
 /// Each file is proposed, uploaded to a staging key and confirmed, and the server swaps it
-/// in only on confirmation (`cloud/src/routes/attachments.rs`), so an interrupted pass costs
-/// nothing and the next one simply tries again.
-#[tauri::command]
+/// in only on confirmation (`cloud/src/routes/attachments.rs`), so an interrupted round costs
+/// nothing.
+///
+/// A file this installation has no copy of comes from the server, and only its length can be
+/// checked. That ends with the conversion: once it is done, nothing from there is sealed.
 pub async fn convert_attachments_to_encrypted(
-    state: State<'_, Arc<DbState>>,
-    settings_state: State<'_, Arc<SettingsState>>,
+    state: &Arc<DbState>,
+    settings: &Arc<SettingsState>,
 ) -> Result<AttachmentConversion, UiError> {
-    use std::sync::atomic::Ordering;
-
     let mut report = AttachmentConversion::default();
-    if ATTACHMENTS_SETTLED.load(Ordering::Relaxed) || !crate::e2ee_session::is_unlocked() {
+    let user_id = account_id(settings);
+    if with_conversion(&user_id, |state| state.is_settled)
+        || !crate::e2ee_session::is_unlocked(&user_id)
+        || crate::e2ee_session::attachments_are_sealed(&user_id)
+    {
         return Ok(report);
     }
+    let settle = || with_conversion(&user_id, |state| state.is_settled = true);
 
-    let settings = settings_state.inner().clone();
-    let user_id = {
-        let settings = settings.lock_settings();
-        settings
-            .cloud_config
-            .as_ref()
-            .and_then(|c| c.user_id.clone())
-            .unwrap_or_default()
-    };
-
-    // Files this pass could not convert stay in the list, so the next page starts past them.
+    // Files that are not converted stay in the list, so the next page starts past them.
     let mut offset: i64 = 0;
-    let mut first_page = true;
+    let mut tried = 0;
     loop {
         let page = e2ee_get(
-            &settings,
+            settings,
             &format!("/attachments/unsealed?offset={}", offset),
         )
         .await?;
 
         if !page["encrypted"].as_bool().unwrap_or(false) {
-            ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+            settle();
             return Ok(report);
         }
-        if first_page {
-            report.remaining = page["remaining"].as_i64().unwrap_or(0);
-            first_page = false;
+        let remaining = page["remaining"].as_i64().unwrap_or(0);
+        if tried == 0 {
+            report.remaining = remaining;
         }
 
-        if page["remaining"].as_i64().unwrap_or(0) == 0 {
+        if remaining == 0 {
             if !page["done"].as_bool().unwrap_or(false) {
                 // The server verifies this rather than taking it on trust.
-                e2ee_post(&settings, "/e2ee/attachments-done", serde_json::json!({})).await?;
+                e2ee_post(settings, "/e2ee/attachments-done", serde_json::json!({})).await?;
                 log::info!("[Attachment] Every attachment on this account is encrypted");
             }
-            ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+            crate::e2ee_session::mark_attachments_sealed(&user_id);
+            settle();
             return Ok(report);
         }
 
@@ -1521,57 +1722,58 @@ pub async fn convert_attachments_to_encrypted(
             break;
         }
 
-        let mut skipped: i64 = 0;
         for item in &items {
-            if report.converted >= MAX_CONVERSIONS_PER_CYCLE {
+            let Some(id) = item["id"].as_str() else {
+                offset += 1;
+                continue;
+            };
+            if with_conversion(&user_id, |state| state.tried.contains(id)) {
+                offset += 1;
+                continue;
+            }
+            if tried >= MAX_CONVERSIONS_PER_ROUND {
+                report.more = true;
                 return Ok(report);
             }
-            let Some(id) = item["id"].as_str() else {
-                skipped += 1;
+
+            let known = {
+                let db = state.lock_db();
+                known_attachment(&db.conn, id).map_err(|e| e.to_string())?
+            };
+            let Some(known) = known else {
+                offset += 1;
                 continue;
             };
-
-            let local_path: Option<String> = {
-                let db = state.lock_db();
-                db.conn
-                    .query_row(
-                        "SELECT file_path FROM attachments WHERE id = ?1",
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?
-            };
-
-            let source = plaintext_source(
-                local_path.as_deref(),
-                item["damaged"].as_bool().unwrap_or(false),
-            );
+            let source = plaintext_source(&known.path, item["damaged"].as_bool().unwrap_or(false));
             if source == PlaintextSource::Unrecoverable {
                 report.unrecoverable += 1;
-                skipped += 1;
+                offset += 1;
                 continue;
             }
 
-            match reencrypt_attachment(&settings, &user_id, item, source).await {
+            tried += 1;
+            match reencrypt_attachment(settings, &user_id, id, &known, source).await {
                 Ok(true) => {
                     report.converted += 1;
                     log::info!("[Attachment] Re-encrypted {}", id);
                 }
-                Ok(false) => skipped += 1,
+                Ok(false) => offset += 1,
+                // The next one would only wait for the same connection. Another sync tries again.
+                Err(e) if e.code == UNREACHABLE => return Err(e),
                 Err(e) => {
-                    // One file failing must not hold up the rest; it is retried next sync.
                     log::warn!("[Attachment] Could not re-encrypt {}: {}", id, e);
-                    skipped += 1;
+                    offset += 1;
                 }
             }
+            with_conversion(&user_id, |state| state.tried.insert(id.to_string()));
         }
-        offset += skipped;
     }
 
-    // Every page read, and what is left is nothing this installation can do more about.
-    if report.converted == 0 {
-        ATTACHMENTS_SETTLED.store(true, Ordering::Relaxed);
+    // Every page read, and what is left is nothing this installation can do more about, unless
+    // the last one was converted just now and it is time to say so.
+    report.more = report.converted > 0;
+    if !report.more {
+        settle();
     }
     if report.unrecoverable > 0 {
         log::warn!(
@@ -1586,11 +1788,10 @@ pub async fn convert_attachments_to_encrypted(
 async fn reencrypt_attachment(
     settings: &Arc<SettingsState>,
     user_id: &str,
-    item: &serde_json::Value,
+    id: &str,
+    known: &Convertible,
     source: PlaintextSource,
 ) -> Result<bool, UiError> {
-    let id = item["id"].as_str().ok_or("attachment without an id")?;
-
     let plaintext = match source {
         PlaintextSource::Local(path) => {
             // The same rule as an upload: these bytes leave the machine.
@@ -1607,22 +1808,10 @@ async fn reencrypt_attachment(
             let url = link["downloadUrl"]
                 .as_str()
                 .ok_or_else(|| "No download URL in response".to_string())?;
-            let response = transfer_client()?
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to download attachment: {}", e))?;
-            if !response.status().is_success() {
-                return Err(format!("Attachment download failed: {}", response.status()).into());
-            }
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read attachment body: {}", e))?
-                .to_vec();
-            // The listing said how long the plaintext is. Anything else is not the file
-            // this row describes, and sealing it would make that permanent.
-            if Some(bytes.len() as i64) != item["fileSize"].as_i64() {
+            let bytes = fetch_file(url, known.size).await?;
+            // Anything else is not the file this row describes, and sealing it would make
+            // that permanent.
+            if bytes.len() as i64 != known.size {
                 return Err("the stored file is not the size its record says".into());
             }
             bytes
@@ -1632,9 +1821,9 @@ async fn reencrypt_attachment(
 
     let sealed = crate::e2ee_session::seal_attachment(
         &plaintext,
-        item["fileName"].as_str().unwrap_or("attachment"),
-        item["mimeType"].as_str(),
-        item["syntax"].as_str(),
+        &known.name,
+        known.mime_type.as_deref(),
+        known.syntax.as_deref(),
         id,
         user_id,
     )?
@@ -1655,11 +1844,15 @@ async fn reencrypt_attachment(
 
     let put = transfer_client()?
         .put(upload_url)
+        .timeout(net::transfer_timeout(sealed.bytes.len() as u64))
         .header("Content-Type", upload_content_type(true, None))
         .body(sealed.bytes)
         .send()
         .await
-        .map_err(|e| format!("Failed to upload the encrypted file: {}", e))?;
+        .map_err(|e| {
+            let message = format!("Failed to upload the encrypted file: {}", net::describe(e));
+            UiError::new(UNREACHABLE, message)
+        })?;
     if !put.status().is_success() {
         return Err(format!("Storage rejected the encrypted file: {}", put.status()).into());
     }
@@ -1667,7 +1860,8 @@ async fn reencrypt_attachment(
     e2ee_post(
         settings,
         &format!("/attachments/{}/rekey/confirm", id),
-        serde_json::json!({}),
+        // Another device may have proposed a version of its own by now, with another key.
+        serde_json::json!({ "proposalId": proposal["proposalId"] }),
     )
     .await?;
     Ok(true)
@@ -1684,12 +1878,12 @@ mod conversion_tests {
         let path = file.to_string_lossy().to_string();
 
         assert_eq!(
-            plaintext_source(Some(&path), false),
+            plaintext_source(&path, false),
             PlaintextSource::Local(path.clone())
         );
         // Even for sealed bytes whose key was lost: the local copy is the rescue.
         assert_eq!(
-            plaintext_source(Some(&path), true),
+            plaintext_source(&path, true),
             PlaintextSource::Local(path.clone())
         );
         fs::remove_file(&file).ok();
@@ -1697,13 +1891,68 @@ mod conversion_tests {
 
     #[test]
     fn without_a_local_copy_only_plaintext_can_come_from_the_server() {
-        assert_eq!(plaintext_source(None, false), PlaintextSource::Server);
-        assert_eq!(plaintext_source(Some(""), false), PlaintextSource::Server);
+        assert_eq!(plaintext_source("", false), PlaintextSource::Server);
+        assert_eq!(plaintext_source("  ", false), PlaintextSource::Server);
         assert_eq!(
-            plaintext_source(Some("/no/such/file"), false),
+            plaintext_source("/no/such/file", false),
             PlaintextSource::Server
         );
-        assert_eq!(plaintext_source(None, true), PlaintextSource::Unrecoverable);
+        assert_eq!(plaintext_source("", true), PlaintextSource::Unrecoverable);
+    }
+
+    #[test]
+    fn only_an_attachment_of_ours_is_sealed_and_under_our_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DbManager::new(&dir.path().join("test.db")).unwrap();
+        let add = |stash: &str, deleted: i64, id: &str| {
+            db.conn
+                .execute(
+                    "INSERT INTO stashes (id, context_id, content, files, created_at, deleted) \
+                     VALUES (?1, 'default', '', '[]', '2026-08-18T10:00:00Z', ?2)",
+                    params![stash, deleted],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO attachments (id, stash_id, file_path, file_name, file_size, created_at) \
+                     VALUES (?1, ?2, '', 'mine.png', 7, '2026-08-18T10:00:00Z')",
+                    params![id, stash],
+                )
+                .unwrap();
+        };
+        add("s1", 0, "a1");
+        add("s2", 1, "a2");
+
+        let known = known_attachment(&db.conn, "a1").unwrap().unwrap();
+        assert_eq!((known.name.as_str(), known.size), ("mine.png", 7));
+        assert_eq!(known_attachment(&db.conn, "a2").unwrap(), None);
+        assert_eq!(known_attachment(&db.conn, "invented").unwrap(), None);
+    }
+
+    /// The second download of a file: the first one put the real name into the row.
+    #[test]
+    fn the_key_of_a_file_comes_from_the_server_once_the_row_has_its_name() {
+        let sealed = "SPE1.1.AAAA.BBBB";
+        assert!(crate::envelope::is_envelope(sealed));
+        let get = |server, row, encrypted| file_descriptor(server, row, encrypted);
+        assert_eq!(get(Some(sealed), "photo.png", true).unwrap(), sealed);
+        assert_eq!(get(None, sealed, true).unwrap(), sealed);
+        assert_eq!(get(None, "photo.png", false).unwrap(), "photo.png");
+        let refused = get(None, "photo.png", true).unwrap_err();
+        assert_eq!(refused.code, "e2ee.attachment_undecryptable");
+    }
+
+    #[test]
+    fn what_was_tried_is_forgotten_with_the_account() {
+        with_conversion("tried-by", |state| {
+            state.is_settled = true;
+            state.tried.insert("a1".into());
+        });
+        assert!(with_conversion("tried-by", |state| state
+            .tried
+            .contains("a1")));
+        assert!(!with_conversion("another", |state| state.is_settled
+            || state.tried.contains("a1")));
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub async fn ai_suggest_description(
         .await
         .map_err(|e| format!("Reading the project folder failed: {}", e))?;
 
-    let suggestion = crate::ai::complete(&settings, SYSTEM_PROMPT, &digest.text, 600).await?;
+    let suggestion = crate::ai::complete(&settings, SYSTEM_PROMPT, &digest.text).await?;
     log::info!(
         "Drafted a description for context {} from {} files",
         context_id,

@@ -20,15 +20,16 @@
    import { flip } from "svelte/animate";
    import { fade, fly } from "svelte/transition";
    import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-   import type { StashItem, Context, Attachment, AIConfig } from "$lib/types";
+   import type { StashItem, StashChange, Context, AIConfig } from "$lib/types";
    import { queueCache } from "$lib/stores/queue-cache";
+   import { editDrafts } from "$lib/stores/edit-drafts.svelte";
    import { _ } from "$lib/i18n";
-   import { isHexColor, extractTagsAndColors } from "$lib/utils/markdown";
+   import { extractTagsAndColors } from "$lib/utils/tags";
    import StashCard from "./StashCard.svelte";
    import TagBadge from "./TagBadge.svelte";
    import ConfirmationDialog from "./ConfirmationDialog.svelte";
    import Fireworks from "./Fireworks.svelte";
-   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+   import { Listeners } from "$lib/utils/listeners";
    import { onMount, onDestroy } from "svelte";
    import {
       setHoveredStash,
@@ -78,10 +79,9 @@
       snippets,
       type SearchHits,
    } from "$lib/utils/stash-search";
-   import { liveAttachments } from "$lib/utils/stash-filters";
-   import { reportError } from "$lib/utils/error-reporting";
+   import { showError } from "$lib/utils/show-error";
    import { log } from "$lib/utils/log";
-   import { onStashLink } from "$lib/utils/deep-link";
+   import { isComposing } from "$lib/utils/keyboard";
 
    let {
       transferMode,
@@ -94,10 +94,10 @@
       allTags = $bindable([]),
       refCandidates = $bindable([]),
       onSwitchContext,
-      stripTagsOnCopy = true,
       aiConfig,
       autoDetectedWindowTitle,
-   } = $props<{
+      linkedStashId = $bindable(null),
+   }: {
       transferMode: string;
       refreshTrigger: number;
       currentContextId: string;
@@ -110,11 +110,16 @@
       refCandidates?: StashItem[];
       /** Switch the queue to another context, to follow a reference there */
       onSwitchContext?: (contextId: string) => void;
-      stripTagsOnCopy?: boolean;
       aiConfig?: AIConfig;
       /** Window title from auto-detection (only set when auto-detection matched) */
       autoDetectedWindowTitle?: string;
-   }>();
+      /**
+       * A stash that a `stashpad://stash/<id>` link points at (see `deep-link.ts`). Held
+       * until the stash is in the list, because a link that launched the app arrives before
+       * the first load finishes, and cleared then.
+       */
+      linkedStashId?: string | null;
+   } = $props();
 
    // Derive the current context object for passing to StashCard
    let currentContext = $derived(
@@ -303,7 +308,7 @@
       const sources = [
          item.content,
          item.enhancedContent ?? "",
-         liveAttachments(item)
+         item.attachments
             .map((a) => a.fileName)
             .join(", "),
       ];
@@ -479,6 +484,7 @@
    }
 
    function handleSearchKeydown(e: KeyboardEvent) {
+      if (isComposing(e)) return;
       if (e.key === "Escape") {
          e.preventDefault();
          closeSearch();
@@ -555,6 +561,11 @@
       );
    });
 
+   /** Every card asks for it, so it is counted once. */
+   let shownActiveCount = $derived(
+      filteredStashes.filter((s) => !s.isDndShadowItem).length,
+   );
+
    let visibleActiveCount = $derived(
       filteredStashes.filter((s) => !s.isDndShadowItem && !hiddenBySearch(s))
          .length,
@@ -569,13 +580,8 @@
    $effect(() => {
       // Clear filters if selected tags are no longer available in the current view
       if (selectedTags.length > 0) {
-         // Check content from both active AND completed stashes
-         const allContent = [
-            ...activeStashes.map((s) => s.content),
-            ...completedStashes.map((s) => s.content),
-         ].join(" ");
          const validTags = selectedTags.filter((tag) =>
-            allContent.includes(tag),
+            availableTags.includes(tag),
          );
          if (validTags.length !== selectedTags.length) {
             selectedTags = validTags;
@@ -598,6 +604,25 @@
 
    const adapter = new DesktopStorageAdapter();
 
+   /** Do something to the stashes, say so if it failed, and show what is stored either way. */
+   async function change(action: Promise<unknown>) {
+      try {
+         await action;
+      } catch (e) {
+         showError($_("stashCard.saveFailed"), e);
+      }
+      await load();
+   }
+
+   async function saveOrder() {
+      try {
+         await adapter.saveStashOrder(stashes.map((s) => s.id));
+      } catch (e) {
+         showError($_("stashCard.saveFailed"), e);
+         await load();
+      }
+   }
+
    function sortStashes(direction: "asc" | "desc") {
       activeSort = direction;
       if (!backupOrder) {
@@ -617,7 +642,7 @@
          (s) => !activeStashes.some((active) => active.id === s.id),
       );
       stashes = [...activeStashes, ...otherStashes];
-      adapter.saveStashes(stashes);
+      saveOrder();
       showMenu = false;
    }
 
@@ -627,7 +652,8 @@
       resolveRef(id, stashes, currentContextId);
 
    const contextName = (id: string): string =>
-      contexts.find((c) => c.id === id)?.name ?? id;
+      contexts.find((c) => c.id === id)?.name ??
+      (id === "default" ? $_("common.default") : id);
 
    $effect(() => {
       refCandidates = [...activeStashes, ...completedStashes].filter(
@@ -635,12 +661,17 @@
       );
    });
 
-   /** How many other live stashes reference the given one. */
-   function referrerCount(id: string): number {
-      return stashes.filter(
-         (s) => s.id !== id && !s.deleted && parseRefIds(s.content).includes(id),
-      ).length;
-   }
+   /** How many other live stashes reference each one. */
+   let referrers = $derived.by(() => {
+      const counts = new Map<string, number>();
+      for (const stash of stashes) {
+         if (stash.deleted) continue;
+         for (const id of parseRefIds(stash.content)) {
+            if (id !== stash.id) counts.set(id, (counts.get(id) ?? 0) + 1);
+         }
+      }
+      return counts;
+   });
 
    /** A stash to reveal once the context switched to for it has loaded. */
    let pendingRevealId = $state<string | null>(null);
@@ -655,12 +686,6 @@
       }
       revealStash(ref.stash.id);
    }
-
-   /**
-    * A `stashpad://stash/<id>` link (see `deep-link.ts`). Held until the stash is in the
-    * list, because a link that launched the app arrives before the first load finishes.
-    */
-   let linkedStashId = $state<string | null>(null);
 
    $effect(() => {
       const id = linkedStashId;
@@ -706,7 +731,6 @@
    $effect(() => {
       const tags = new Set<string>();
       const counts = new Map<string, number>();
-      const regex = /#[\w-]+/g;
 
       // Filter stashes by current context
       const contextStashes = stashes.filter(
@@ -739,29 +763,32 @@
             (s) => !activeStashes.some((active) => active.id === s.id),
          );
          stashes = [...activeStashes, ...otherStashes];
-         adapter.saveStashes(stashes);
+         saveOrder();
          backupOrder = null;
          activeSort = null;
       }
       showMenu = false;
    }
 
+   /**
+    * What the dialog for completing or deleting many stashes is about.
+    *
+    * Kept from the moment it opens. The context in use can change while it is on screen,
+    * because it follows the window in front, and the answer was for the one it named.
+    */
+   let bulk = $state({ contextId: "default", count: 0, referenced: false });
+
+   function askAboutAll(affected: StashItem[]) {
+      bulk = {
+         contextId: currentContextId || "default",
+         count: affected.length,
+         referenced: affected.some((s) => referrers.has(s.id)),
+      };
+   }
+
    async function completeAllActive() {
-      // Mark all active (in current context) as completed
-      const activeIds = new Set(activeStashes.map((s) => s.id));
-
-      const updatedStashes = stashes.map((s) => {
-         if (activeIds.has(s.id)) {
-            return { ...s, completed: true };
-         }
-         return s;
-      });
-
-      stashes = updatedStashes;
-      await adapter.saveStashes(stashes);
-      load(); // Reload to refresh view
       showCompleteAllConfirm = false;
-      showMenu = false;
+      await change(adapter.completeOpenStashes(bulk.contextId));
    }
 
    function inContext(stash: StashItem): boolean {
@@ -844,6 +871,7 @@
       if (result) {
          stashes = result;
          loaded = true;
+         editDrafts.keepOnly(result);
          syncLists();
          if (newStashId) {
             checkNewStashVisibility();
@@ -918,35 +946,21 @@
    }
 
    async function toggleComplete(item: StashItem) {
-      const updated = { ...item, completed: !item.completed };
-      await adapter.saveStash(updated);
-      load();
+      await change(adapter.setStashCompleted(item.id, !item.completed));
    }
 
    async function deleteStash(id: string, skipConfirm = false) {
       if (skipConfirm) {
-         await adapter.deleteStash(id);
-         load();
+         await change(adapter.deleteStash(id));
       } else {
          stashToDelete = id;
       }
    }
 
-   async function updateContent(
-      item: StashItem,
-      content: string,
-      attachments: Attachment[],
-      enhancedContent?: string,
-   ) {
-      const updated = {
-         ...item,
-         content,
-         attachments,
-         // Only update enhancedContent if explicitly provided
-         ...(enhancedContent !== undefined && { enhancedContent }),
-      };
-      await adapter.saveStash(updated);
-      load();
+   /** Fails if it could not be saved, for the card to deal with. */
+   async function updateStash(id: string, update: StashChange) {
+      await adapter.updateStash(id, update);
+      await load();
    }
 
    /**
@@ -972,7 +986,7 @@
             (s.contextId || "default") !== (currentContextId || "default"),
       );
       stashes = [...activeStashes, ...otherStashes];
-      await adapter.saveStashes(stashes);
+      await saveOrder();
    }
 
    /**
@@ -998,12 +1012,12 @@
             (s.contextId || "default") !== (currentContextId || "default"),
       );
       stashes = [...activeStashes, ...otherStashes];
-      await adapter.saveStashes(stashes);
+      await saveOrder();
    }
 
    async function clearCompleted() {
-      await adapter.deleteCompletedStashes(currentContextId);
-      load();
+      showClearCompletedConfirm = false;
+      await change(adapter.deleteCompletedStashes(bulk.contextId));
    }
 
    function handleDndConsider(e: CustomEvent) {
@@ -1044,7 +1058,7 @@
       stashes = [...cleanItems, ...otherStashes];
 
       // Save asynchronously after state updates complete
-      adapter.saveStashes(stashes);
+      saveOrder();
    }
 
    function handleScroll() {
@@ -1057,61 +1071,29 @@
    }
 
    // Tauri drag-drop event listeners for StashCard targeting
-   let unlistenDrop: UnlistenFn | null = null;
-   let unlistenStashLink: (() => void) | null = null;
-   let unlistenEnter: UnlistenFn | null = null;
-   let unlistenOver: UnlistenFn | null = null;
-   let unlistenLeave: UnlistenFn | null = null;
+   const listeners = new Listeners();
 
-   onMount(async () => {
+   onMount(() => {
       window.addEventListener("keydown", handleSearchShortcut);
 
-      try {
-         unlistenStashLink = await onStashLink((id) => {
-            log.info(`[Queue] Opening stash ${id} from a link`);
-            linkedStashId = id;
-         });
-      } catch (err) {
-         log.error("[Queue] Could not listen for stash links:", err);
-      }
-
       // Listen for Tauri's native drag events to coordinate StashCard drop zones
-      unlistenEnter = await listen<{ position: { x: number; y: number } }>(
-         "tauri://drag-enter",
-         (event) => {
-            setDragging(true);
-            const stashId = findCardDropTarget(
-               event.payload.position.x,
-               event.payload.position.y,
-            );
-            setHoveredStash(stashId);
-         },
+      type At = { position: { x: number; y: number } };
+      listeners.on<At>("tauri://drag-enter", ({ position }) => {
+         setDragging(true);
+         setHoveredStash(findCardDropTarget(position.x, position.y));
+      });
+
+      listeners.on<At>("tauri://drag-over", ({ position }) =>
+         setHoveredStash(findCardDropTarget(position.x, position.y)),
       );
 
-      unlistenOver = await listen<{ position: { x: number; y: number } }>(
-         "tauri://drag-over",
-         (event) => {
-            const stashId = findCardDropTarget(
-               event.payload.position.x,
-               event.payload.position.y,
-            );
-            setHoveredStash(stashId);
-         },
-      );
-
-      unlistenLeave = await listen("tauri://drag-leave", () => {
+      listeners.on("tauri://drag-leave", () => {
          setDragging(false);
          setHoveredStash(null);
       });
 
-      unlistenDrop = await listen<{
-         paths: string[];
-         position: { x: number; y: number };
-      }>("tauri://drag-drop", async (event) => {
-         const stashId = findCardDropTarget(
-            event.payload.position.x,
-            event.payload.position.y,
-         );
+      listeners.on<At & { paths: string[] }>("tauri://drag-drop", async (drop) => {
+         const stashId = findCardDropTarget(drop.position.x, drop.position.y);
          setDragging(false);
          setHoveredStash(null);
 
@@ -1120,34 +1102,23 @@
             const stash = stashes.find((s) => s.id === stashId);
             if (stash && !stash.completed) {
                // A browser drop carries no file paths; see Editor.svelte
-               let paths = event.payload.paths;
+               let paths = drop.paths;
                if (paths.length === 0) {
                   try {
                      paths = [await adapter.readDroppedImage()];
                   } catch (err) {
-                     reportError("attachment", err, "Failed to read browser drop");
+                     await showError($_("stashCard.saveFailed"), err);
                      return;
                   }
                }
-               let newAttachments = [...stash.attachments];
                for (const path of paths) {
                   try {
-                     const attachment = await adapter.saveAssetFromPath(
-                        path,
-                        stash.contextId,
-                        stash.id,
-                     );
-                     attachment.stashId = stash.id;
-                     newAttachments.push(attachment);
+                     await adapter.attachFile(stash.id, path);
                   } catch (err) {
-                     reportError("attachment", err, "Failed to save dropped asset");
+                     await showError($_("stashCard.saveFailed"), err);
                   }
                }
-               if (newAttachments.length > stash.attachments.length) {
-                  const updated = { ...stash, attachments: newAttachments };
-                  await adapter.saveStash(updated);
-                  load();
-               }
+               await load();
             }
          }
          // Note: Editor handles its own drops via separate listeners
@@ -1156,11 +1127,7 @@
 
    onDestroy(() => {
       window.removeEventListener("keydown", handleSearchShortcut);
-      unlistenStashLink?.();
-      unlistenEnter?.();
-      unlistenOver?.();
-      unlistenLeave?.();
-      unlistenDrop?.();
+      listeners.stop();
    });
 </script>
 
@@ -1400,17 +1367,22 @@
                               </button>
                            {/if}
 
-                           <div class="h-px bg-border my-1"></div>
-                           <button
-                              class="flex items-center gap-2 px-3 py-2 text-xs hover:bg-muted text-left w-full transition-colors"
-                              onclick={() => {
-                                 showMenu = false;
-                                 showCompleteAllConfirm = true;
-                              }}
-                           >
-                              <CheckCheck size={14} />
-                              {$_("queue.completeAll")}
-                           </button>
+                           <!-- It is for the whole context, which is not what is on screen
+                                while a filter or a search hides some of it. -->
+                           {#if !isFiltering && activeStashes.length > 0}
+                              <div class="h-px bg-border my-1"></div>
+                              <button
+                                 class="flex items-center gap-2 px-3 py-2 text-xs hover:bg-muted text-left w-full transition-colors"
+                                 onclick={() => {
+                                    showMenu = false;
+                                    askAboutAll(activeStashes);
+                                    showCompleteAllConfirm = true;
+                                 }}
+                              >
+                                 <CheckCheck size={14} />
+                                 {$_("queue.completeAll")}
+                              </button>
+                           {/if}
                         </div>
                      {/if}
                   </div>
@@ -1545,28 +1517,15 @@
                         {item}
                         mode={effectiveMode}
                         showReorderHandle={!isFiltering}
-                        {stripTagsOnCopy}
                         isFirst={index === 0}
-                        isLast={index ===
-                           filteredStashes.filter((s) => !s.isDndShadowItem)
-                              .length -
-                              1}
+                        isLast={index === shownActiveCount - 1}
                         onMoveRequest={() => onMoveRequest(item)}
                         onMoveToTop={() => moveToTop(item)}
                         onMoveToBottom={() => moveToBottom(item)}
                         onToggleComplete={() => toggleComplete(item)}
                         onDelete={(skip) => deleteStash(item.id, skip)}
-                        onUpdateContent={(
-                           content,
-                           attachments,
-                           enhancedContent,
-                        ) =>
-                           updateContent(
-                              item,
-                              content,
-                              attachments,
-                              enhancedContent,
-                           )}
+                        onUpdate={(update) => updateStash(item.id, update)}
+                        onFilesAdded={load}
                         availableTags={allTags}
                         {aiConfig}
                         {currentContext}
@@ -1638,15 +1597,20 @@
                         {$_("queue.backToTop")}
                      </button>
                   {/if}
-                  <button
-                     class="text-[9px] flex items-center gap-1 text-red-500/70 dark:text-red-400/70 hover:text-red-600 dark:hover:text-red-500 transition-colors bg-red-500/5 dark:bg-red-400/5 px-1.5 py-0.5 rounded border border-red-500/10 dark:border-red-400/10 pointer-events-auto"
-                     onclick={() => (showClearCompletedConfirm = true)}
-                     title={$_("queue.deleteAllCompleted")}
-                     use:tooltip
-                  >
-                     <Trash2 size={10} />
-                     {$_("queue.clearCompleted")}
-                  </button>
+                  {#if !isFiltering}
+                     <button
+                        class="text-[9px] flex items-center gap-1 text-red-500/70 dark:text-red-400/70 hover:text-red-600 dark:hover:text-red-500 transition-colors bg-red-500/5 dark:bg-red-400/5 px-1.5 py-0.5 rounded border border-red-500/10 dark:border-red-400/10 pointer-events-auto"
+                        onclick={() => {
+                           askAboutAll(completedStashes);
+                           showClearCompletedConfirm = true;
+                        }}
+                        title={$_("queue.deleteAllCompleted")}
+                        use:tooltip
+                     >
+                        <Trash2 size={10} />
+                        {$_("queue.clearCompleted")}
+                     </button>
+                  {/if}
                </div>
             </div>
 
@@ -1661,23 +1625,13 @@
                               {item}
                               mode={effectiveMode}
                               showReorderHandle={false}
-                              {stripTagsOnCopy}
                               onMoveRequest={() => onMoveRequest(item)}
                               onMoveToTop={() => {}}
                               onMoveToBottom={() => {}}
                               onToggleComplete={() => toggleComplete(item)}
-                              onDelete={() => deleteStash(item.id)}
-                              onUpdateContent={(
-                                 content,
-                                 files,
-                                 enhancedContent,
-                              ) =>
-                                 updateContent(
-                                    item,
-                                    content,
-                                    files,
-                                    enhancedContent,
-                                 )}
+                              onDelete={(skip) => deleteStash(item.id, skip)}
+                              onUpdate={(update) => updateStash(item.id, update)}
+                              onFilesAdded={load}
                               {currentContext}
                               resolveRef={resolveStashRef}
                               {contextName}
@@ -1714,16 +1668,16 @@
       <ConfirmationDialog
          open={!!stashToDelete}
          title={$_("stashCard.deleteStashConfirm")}
-         description={stashToDelete && referrerCount(stashToDelete) > 0
+         description={stashToDelete && referrers.has(stashToDelete)
             ? $_("stashRef.deleteReferenced", {
-                 values: { count: referrerCount(stashToDelete) },
+                 values: { count: referrers.get(stashToDelete)! },
               })
             : $_("stashCard.deleteStashConfirm")}
          confirmText={$_("common.delete")}
          variant="destructive"
          onConfirm={() => {
             if (stashToDelete) {
-               adapter.deleteStash(stashToDelete).then(() => load());
+               change(adapter.deleteStash(stashToDelete));
             }
             stashToDelete = null;
          }}
@@ -1733,21 +1687,23 @@
       <ConfirmationDialog
          bind:open={showClearCompletedConfirm}
          title={$_("queue.clearCompleted")}
-         description={completedStashes.some((s) => referrerCount(s.id) > 0)
-            ? `${$_("queue.deleteAllCompleted")} ${$_("stashRef.clearReferenced")}`
-            : $_("queue.deleteAllCompleted")}
+         description={[
+            $_("queue.clearCompletedConfirm", {
+               values: { count: bulk.count, name: contextName(bulk.contextId) },
+            }),
+            ...(bulk.referenced ? [$_("stashRef.clearReferenced")] : []),
+         ].join(" ")}
          confirmText={$_("common.delete")}
          variant="destructive"
-         onConfirm={() => {
-            clearCompleted();
-            showClearCompletedConfirm = false; // handled by dialog close but good to be explicit
-         }}
+         onConfirm={clearCompleted}
       />
 
       <ConfirmationDialog
          bind:open={showCompleteAllConfirm}
          title={$_("queue.completeAll")}
-         description={$_("queue.completeAllConfirm")}
+         description={$_("queue.completeAllConfirm", {
+            values: { count: bulk.count, name: contextName(bulk.contextId) },
+         })}
          confirmText={$_("queue.completeAll")}
          variant="default"
          onConfirm={completeAllActive}
