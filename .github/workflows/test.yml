@@ -106,53 +106,22 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: npm run test:coverage
 
-      - name: Hand the coverage to its own job
+      # On the run's own page, and nowhere else. It used to go to Codecov, which never had a
+      # report from this repository: without a token it refuses every one, and until the upload
+      # was allowed to fail, nobody could see that. Taking a token there would mean running a
+      # downloaded program next to it, for a figure this step prints by itself.
+      - name: Show the coverage
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: coverage/coverage-final.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
-
-  # The action downloads a program from Codecov and runs it, which is how their customers were
-  # robbed in 2021. So it runs where there is nothing to get at:
-  #
-  # - Never on `main`. There, this suite is the first part of a release, and whatever runs in
-  #   it can write to the caches that the release builds read afterwards.
-  # - In a job of its own that no ruleset asks for, so that Codecov being down is a red mark
-  #   and not a blocked merge. That is what makes `fail_ci_if_error` affordable, and it has to
-  #   be on: without it, the action runs the program even when its signature is wrong.
-  # - In a version that is written down here, not in whatever `latest` is today.
-  coverage:
-    name: Coverage
-    needs: frontend-tests
-    if: github.ref != 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      # Codecov matches the report against the list of files in the repository.
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Receive the coverage
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: coverage
-          path: coverage
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          version: v11.3.2
-          # `files`, plural: v5 deprecated the singular `file`, and a v7 that does not
-          # recognise the input uploads nothing while still reporting success.
-          files: ./coverage/coverage-final.json
-          flags: frontend
-          fail_ci_if_error: true
+        run: |
+          {
+            echo "### Frontend coverage"
+            echo
+            echo "| | Covered | Total | |"
+            echo "|---|--:|--:|--:|"
+            jq -r '.total | ["lines", "statements", "functions", "branches"][] as $kind
+              | "| \($kind) | \(.[$kind].covered) | \(.[$kind].total) | \(.[$kind].pct) % |"' \
+              coverage/coverage-summary.json
+          } >> "$GITHUB_STEP_SUMMARY"
 
   backend-tests:
     name: Backend Tests (Rust)

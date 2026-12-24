@@ -60,7 +60,8 @@ export default defineConfig({
         exclude: ['node_modules', 'dist', 'src-tauri'],
         coverage: {
             provider: 'v8',
-            reporter: ['text', 'json', 'html'],
+            // `json-summary` is what the test workflow puts on the run's page.
+            reporter: ['text', 'json-summary', 'html'],
             // Without it only the files a test has loaded count, and the ones nobody tests are
             // missing from the figure instead of pulling it down.
             include: ['src/**/*.{ts,svelte}'],
