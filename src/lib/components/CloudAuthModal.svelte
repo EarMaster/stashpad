@@ -32,6 +32,7 @@
     } from "lucide-svelte";
     import type { Settings } from "$lib/types";
     import { errorText } from "$lib/errors";
+    import { trapFocus } from "$lib/actions/trapFocus";
 
     import { log } from "$lib/utils/log";
     let {
@@ -124,13 +125,13 @@
         const trimmed = raw.trim();
         // Detect HTML: starts with '<' or contains common HTML tags
         if (trimmed.startsWith("<") || /<html|<body|<!DOCTYPE/i.test(trimmed)) {
-            return "Server error. Please try again or enter the code manually.";
+            return $_("settings.cloudSync.auth.serverError");
         }
         // Truncate excessively long messages
         if (trimmed.length > 200) {
             return trimmed.slice(0, 200) + "…";
         }
-        return trimmed || "Failed to link account";
+        return trimmed || $_("settings.cloudSync.auth.linkFailed");
     }
 
     /**
@@ -241,12 +242,6 @@
             openBrowser();
         });
     });
-
-    // Move focus into the panel once it exists, so Escape and Tab act on the modal
-    // rather than on whatever was focused in the settings page behind it.
-    $effect(() => {
-        panel?.focus();
-    });
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -278,7 +273,7 @@
 
     <!-- Modal panel -->
     <div
-        bind:this={panel}
+        use:trapFocus
         class="fixed dialog-below-header z-[100] w-full max-w-sm outline-none px-4"
         role="dialog"
         aria-modal="true"

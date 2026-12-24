@@ -38,6 +38,18 @@ export interface AIEnhanceContext {
  * Service for AI-powered prompt enhancement.
  * Uses OpenAI-compatible APIs to improve stash content.
  */
+/**
+ * A model likes to end with a list of tags of its own. That line goes, unless the text had
+ * tags already. Only the last line is looked at: `tags:` further up belongs to the text, such
+ * as the header of a file.
+ */
+export function withoutInventedTags(enhanced: string, original: string): string {
+    const text = enhanced.trim();
+    const hadSome =
+        extractTagsAndColors(original).tags.length > 0 || /^[ \t]*#?tags:/im.test(original);
+    return hadSome ? text : text.replace(/\n[ \t]*#?tags:[^\n]*$/i, '').trimEnd();
+}
+
 export class AIService {
     private _systemPrompt = $state(DEFAULT_SYSTEM_PROMPT);
     private _systemPromptPath = $state('');
@@ -180,18 +192,12 @@ Use this context to make the prompt more specific and relevant to the project.
 
         // The backend makes the request with the saved endpoint, model and key - the key is
         // never handed to this webview. See ai.rs.
-        let enhancedContent = await adapter.aiEnhance(
+        const enhancedContent = await adapter.aiEnhance(
             systemPrompt,
             `<user_notes>\n${content}\n</user_notes>`,
         );
 
-        // Post-process to ensure no hallucinated tag headers if original had none
-        if (extractTagsAndColors(content).tags.length === 0) {
-            // Remove common variations of the tag header if it appears at the end
-            enhancedContent = enhancedContent.replace(/\n*^(TAGS:|#Tags:|Tags:).*$/im, "");
-        }
-
-        return enhancedContent.trim();
+        return withoutInventedTags(enhancedContent, content);
     }
 
     /**

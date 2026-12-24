@@ -12,6 +12,7 @@
 // See the GNU Affero General Public License for more details.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { locale } from '$lib/i18n';
 import { getRelativeTime } from '../date';
 import { fromEpochMs, setClock, Temporal } from '../time';
 
@@ -99,6 +100,13 @@ describe('date utilities', () => {
             const result = getRelativeTime(date, mockTranslate);
             // Should contain year - just check for the year itself
             expect(result).toContain('2025');
+        });
+
+        it('names the month in the language of the app', () => {
+            locale.set('de');
+            expect(getRelativeTime('2025-12-01T12:00:00Z', mockTranslate)).toBe('Dez. 2025');
+            locale.set('en');
+            expect(getRelativeTime('2025-12-01T12:00:00Z', mockTranslate)).toBe('Dec 2025');
         });
 
         it('should handle edge case at exactly 60 seconds', () => {

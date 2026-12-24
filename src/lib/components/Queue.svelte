@@ -29,7 +29,7 @@
    import TagBadge from "./TagBadge.svelte";
    import ConfirmationDialog from "./ConfirmationDialog.svelte";
    import Fireworks from "./Fireworks.svelte";
-   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+   import { Listeners } from "$lib/utils/listeners";
    import { onMount, onDestroy } from "svelte";
    import {
       setHoveredStash,
@@ -561,6 +561,11 @@
       );
    });
 
+   /** Every card asks for it, so it is counted once. */
+   let shownActiveCount = $derived(
+      filteredStashes.filter((s) => !s.isDndShadowItem).length,
+   );
+
    let visibleActiveCount = $derived(
       filteredStashes.filter((s) => !s.isDndShadowItem && !hiddenBySearch(s))
          .length,
@@ -575,13 +580,8 @@
    $effect(() => {
       // Clear filters if selected tags are no longer available in the current view
       if (selectedTags.length > 0) {
-         // Check content from both active AND completed stashes
-         const allContent = [
-            ...activeStashes.map((s) => s.content),
-            ...completedStashes.map((s) => s.content),
-         ].join(" ");
          const validTags = selectedTags.filter((tag) =>
-            allContent.includes(tag),
+            availableTags.includes(tag),
          );
          if (validTags.length !== selectedTags.length) {
             selectedTags = validTags;
@@ -661,12 +661,17 @@
       );
    });
 
-   /** How many other live stashes reference the given one. */
-   function referrerCount(id: string): number {
-      return stashes.filter(
-         (s) => s.id !== id && !s.deleted && parseRefIds(s.content).includes(id),
-      ).length;
-   }
+   /** How many other live stashes reference each one. */
+   let referrers = $derived.by(() => {
+      const counts = new Map<string, number>();
+      for (const stash of stashes) {
+         if (stash.deleted) continue;
+         for (const id of parseRefIds(stash.content)) {
+            if (id !== stash.id) counts.set(id, (counts.get(id) ?? 0) + 1);
+         }
+      }
+      return counts;
+   });
 
    /** A stash to reveal once the context switched to for it has loaded. */
    let pendingRevealId = $state<string | null>(null);
@@ -777,7 +782,7 @@
       bulk = {
          contextId: currentContextId || "default",
          count: affected.length,
-         referenced: affected.some((s) => referrerCount(s.id) > 0),
+         referenced: affected.some((s) => referrers.has(s.id)),
       };
    }
 
@@ -1066,51 +1071,29 @@
    }
 
    // Tauri drag-drop event listeners for StashCard targeting
-   let unlistenDrop: UnlistenFn | null = null;
-   let unlistenEnter: UnlistenFn | null = null;
-   let unlistenOver: UnlistenFn | null = null;
-   let unlistenLeave: UnlistenFn | null = null;
+   const listeners = new Listeners();
 
-   onMount(async () => {
+   onMount(() => {
       window.addEventListener("keydown", handleSearchShortcut);
 
       // Listen for Tauri's native drag events to coordinate StashCard drop zones
-      unlistenEnter = await listen<{ position: { x: number; y: number } }>(
-         "tauri://drag-enter",
-         (event) => {
-            setDragging(true);
-            const stashId = findCardDropTarget(
-               event.payload.position.x,
-               event.payload.position.y,
-            );
-            setHoveredStash(stashId);
-         },
+      type At = { position: { x: number; y: number } };
+      listeners.on<At>("tauri://drag-enter", ({ position }) => {
+         setDragging(true);
+         setHoveredStash(findCardDropTarget(position.x, position.y));
+      });
+
+      listeners.on<At>("tauri://drag-over", ({ position }) =>
+         setHoveredStash(findCardDropTarget(position.x, position.y)),
       );
 
-      unlistenOver = await listen<{ position: { x: number; y: number } }>(
-         "tauri://drag-over",
-         (event) => {
-            const stashId = findCardDropTarget(
-               event.payload.position.x,
-               event.payload.position.y,
-            );
-            setHoveredStash(stashId);
-         },
-      );
-
-      unlistenLeave = await listen("tauri://drag-leave", () => {
+      listeners.on("tauri://drag-leave", () => {
          setDragging(false);
          setHoveredStash(null);
       });
 
-      unlistenDrop = await listen<{
-         paths: string[];
-         position: { x: number; y: number };
-      }>("tauri://drag-drop", async (event) => {
-         const stashId = findCardDropTarget(
-            event.payload.position.x,
-            event.payload.position.y,
-         );
+      listeners.on<At & { paths: string[] }>("tauri://drag-drop", async (drop) => {
+         const stashId = findCardDropTarget(drop.position.x, drop.position.y);
          setDragging(false);
          setHoveredStash(null);
 
@@ -1119,7 +1102,7 @@
             const stash = stashes.find((s) => s.id === stashId);
             if (stash && !stash.completed) {
                // A browser drop carries no file paths; see Editor.svelte
-               let paths = event.payload.paths;
+               let paths = drop.paths;
                if (paths.length === 0) {
                   try {
                      paths = [await adapter.readDroppedImage()];
@@ -1144,10 +1127,7 @@
 
    onDestroy(() => {
       window.removeEventListener("keydown", handleSearchShortcut);
-      unlistenEnter?.();
-      unlistenOver?.();
-      unlistenLeave?.();
-      unlistenDrop?.();
+      listeners.stop();
    });
 </script>
 
@@ -1538,10 +1518,7 @@
                         mode={effectiveMode}
                         showReorderHandle={!isFiltering}
                         isFirst={index === 0}
-                        isLast={index ===
-                           filteredStashes.filter((s) => !s.isDndShadowItem)
-                              .length -
-                              1}
+                        isLast={index === shownActiveCount - 1}
                         onMoveRequest={() => onMoveRequest(item)}
                         onMoveToTop={() => moveToTop(item)}
                         onMoveToBottom={() => moveToBottom(item)}
@@ -1652,7 +1629,7 @@
                               onMoveToTop={() => {}}
                               onMoveToBottom={() => {}}
                               onToggleComplete={() => toggleComplete(item)}
-                              onDelete={() => deleteStash(item.id)}
+                              onDelete={(skip) => deleteStash(item.id, skip)}
                               onUpdate={(update) => updateStash(item.id, update)}
                               onFilesAdded={load}
                               {currentContext}
@@ -1691,9 +1668,9 @@
       <ConfirmationDialog
          open={!!stashToDelete}
          title={$_("stashCard.deleteStashConfirm")}
-         description={stashToDelete && referrerCount(stashToDelete) > 0
+         description={stashToDelete && referrers.has(stashToDelete)
             ? $_("stashRef.deleteReferenced", {
-                 values: { count: referrerCount(stashToDelete) },
+                 values: { count: referrers.get(stashToDelete)! },
               })
             : $_("stashCard.deleteStashConfirm")}
          confirmText={$_("common.delete")}

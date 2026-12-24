@@ -11,6 +11,8 @@
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See the GNU Affero General Public License for more details.
+import { get } from "svelte/store";
+import { locale } from "$lib/i18n";
 import { localTimeZone, now, parseInstant } from "./time";
 
 export function getRelativeTime(dateString: string, translate: (key: string, values?: any) => string) {
@@ -61,15 +63,17 @@ export function getRelativeTime(dateString: string, translate: (key: string, val
     const timeZone = localTimeZone();
     const sameYear =
         instant.toZonedDateTimeISO(timeZone).year === current.toZonedDateTimeISO(timeZone).year;
+    // The language of the app, which need not be the one of the system.
+    const language = get(locale) ?? undefined;
     if (sameYear) {
-        return instant.toLocaleString(undefined, {
+        return instant.toLocaleString(language, {
             month: "short",
             day: "numeric",
             timeZone,
         });
     }
 
-    return instant.toLocaleString(undefined, {
+    return instant.toLocaleString(language, {
         month: "short",
         year: "numeric",
         timeZone,

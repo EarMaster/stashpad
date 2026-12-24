@@ -255,7 +255,7 @@
                 >
                     {$_("contexts.description.label")}
                 </label>
-                {#if !isEditingDescription && context.description}
+                {#if !isEditingDescription}
                     <ActionButton
                         variant="context"
                         title={$_("common.edit")}
@@ -523,7 +523,7 @@
                         </button>
                     </div>
                     <button
-                        class="text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 transition-opacity ml-auto sm:ml-0"
+                        class="text-muted-foreground hover:text-destructive opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity ml-auto sm:ml-0"
                         onclick={() => removeRule(j)}
                         title={$_("common.remove")}
                         use:tooltip

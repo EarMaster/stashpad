@@ -105,15 +105,4 @@
         border-color: var(--tag-border-dark, var(--tag-border, transparent));
         color: var(--tag-text-dark, var(--tag-text));
     }
-
-    @media (prefers-color-scheme: dark) {
-        :global(:not(.light)) .tag-badge {
-            background-color: var(--tag-bg-dark, var(--tag-bg));
-            border-color: var(
-                --tag-border-dark,
-                var(--tag-border, transparent)
-            );
-            color: var(--tag-text-dark, var(--tag-text));
-        }
-    }
 </style>

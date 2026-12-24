@@ -144,7 +144,6 @@ export class UpdateChecker {
      * are held separately.
      */
     hydrate(settings: Settings, currentVersion: string): void {
-        const running = normalizeVersion(currentVersion);
         this.autoChecksEnabled = settings.autoUpdateChecks ?? true;
         this.lastCheckedAt = settings.lastUpdateCheckAt ?? null;
         this.dismissedVersion = settings.dismissedUpdateVersion ?? null;
@@ -153,8 +152,8 @@ export class UpdateChecker {
         const known = settings.latestKnownUpdateVersion;
         if (!known) return;
 
-        if (normalizeVersion(known) === running) {
-            // The user has since installed it. Clear the whole set, or the next update
+        if (!isNewer(known, currentVersion)) {
+            // The user has since installed it, or a later one by hand. Clear the whole set, or the next update
             // would arrive already skipped.
             this.available = null;
             this.knownVersion = null;
@@ -352,6 +351,17 @@ export class UpdateChecker {
 /** Compare versions ignoring a leading `v`, which `APP_VERSION` carries and the manifest does not. */
 function normalizeVersion(version: string): string {
     return version.trim().replace(/^v/i, '');
+}
+
+/** Is `version` a later one than `than`? What cannot be read as a version is not. */
+function isNewer(version: string, than: string): boolean {
+    const parts = (text: string) => normalizeVersion(text).split(/[-+]/)[0].split('.').map(Number);
+    const [a, b] = [parts(version), parts(than)];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const difference = (a[i] ?? 0) - (b[i] ?? 0);
+        if (difference !== 0) return difference > 0;
+    }
+    return false;
 }
 
 export const updateChecker = new UpdateChecker();

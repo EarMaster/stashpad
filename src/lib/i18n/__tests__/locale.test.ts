@@ -73,6 +73,41 @@ describe('locale files', () => {
         expect(others.map(([path]) => path).sort()).toEqual(['../locales/de.json', '../locales/zh.json']);
     });
 
+    const sources = Object.values(
+        import.meta.glob(['/src/**/*.{ts,svelte}', '!/src/**/__tests__/**'], {
+            eager: true,
+            query: '?raw',
+            import: 'default',
+        }) as Record<string, string>,
+    ).join('\n');
+
+    // A key that is in no file is shown as it is: "common.calculating" stood in a dialog.
+    it('have every text the interface asks for', () => {
+        const asked = [...sources.matchAll(/\$_\(\s*["'`]([\w.]+)["'`]/g)].map((m) => m[1]);
+        expect(asked.length).toBeGreaterThan(300);
+        expect([...new Set(asked)].filter((key) => !en.has(key))).toEqual([]);
+    });
+
+    // The errors are the backend's, and what comes after a `${` is not to be seen here.
+    it('hold no text nobody asks for', () => {
+        const families = [...sources.matchAll(/`([\w.]+\.)\$\{/g)].map((m) => m[1]);
+        const rust = Object.values(
+            import.meta.glob('/src-tauri/src/*.rs', {
+                eager: true,
+                query: '?raw',
+                import: 'default',
+            }) as Record<string, string>,
+        ).join('\n');
+        const unused = [...en.keys()].filter(
+            (key) =>
+                !key.startsWith('errors.') &&
+                !families.some((family) => key.startsWith(family)) &&
+                !sources.includes(key) &&
+                !rust.includes(key),
+        );
+        expect(unused).toEqual([]);
+    });
+
     it.each(others)('%s has exactly the keys and placeholders of en.json', (_path, content) => {
         const theirs = leaves(content);
         expect([...theirs.keys()].sort()).toEqual([...en.keys()].sort());

@@ -213,6 +213,18 @@ export class DesktopStorageAdapter implements IStorageService {
         await invoke('save_video_volume', { volume, muted });
     }
 
+    async showInFolder(path: string): Promise<void> {
+        await invoke('show_in_folder', { path });
+    }
+
+    async readClipboardText(): Promise<string> {
+        return await invoke<string>('read_clipboard_text');
+    }
+
+    async getInstallationSource(): Promise<string> {
+        return await invoke<string>('get_installation_source');
+    }
+
     async deleteStash(id: string): Promise<void> {
         await invoke('delete_stash', { id });
     }

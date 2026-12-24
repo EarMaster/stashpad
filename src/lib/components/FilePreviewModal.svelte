@@ -27,7 +27,7 @@
         Code,
     } from "lucide-svelte";
     import type { FilePreviewData } from "$lib/types";
-    import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+    import { convertFileSrc } from "@tauri-apps/api/core";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
     import {
         highlightCode,
@@ -40,6 +40,7 @@
     import { tooltip } from "$lib/actions/tooltip";
     import { externalLinks } from "$lib/actions/externalLinks";
 
+    import { errorText } from "$lib/errors";
     import { log } from "$lib/utils/log";
     let {
         open = $bindable(false),
@@ -57,6 +58,7 @@
     let contentRef = $state<HTMLDivElement | null>(null);
     let previewData = $state<FilePreviewData | null>(null);
     let loading = $state(false);
+    let loadError = $state("");
 
     /**
      * Convert file path to video source URL for Tauri.
@@ -72,15 +74,19 @@
     let saveTimeout: ReturnType<typeof setTimeout>;
 
     async function loadPreview(path: string) {
+        // Not the previous file any more, whatever comes of this one.
+        previewData = null;
+        loadError = "";
         if (!path) return;
         loading = true;
         try {
-            previewData = await adapter.readFileForPreview(path);
+            const preview = await adapter.readFileForPreview(path);
+            if (path === filePath) previewData = preview;
         } catch (err) {
             log.error("Failed to load file preview:", err);
-            previewData = null;
+            if (path === filePath) loadError = errorText(err, $_("filePreview.failed"));
         } finally {
-            loading = false;
+            if (path === filePath) loading = false;
         }
     }
 
@@ -199,9 +205,7 @@
     });
 
     $effect(() => {
-        if (open && filePath) {
-            loadPreview(filePath);
-        }
+        if (open) loadPreview(filePath);
     });
 
     /**
@@ -255,7 +259,7 @@
      */
     async function openFileLocation() {
         try {
-            await invoke("show_in_folder", { path: filePath });
+            await adapter.showInFolder(filePath);
         } catch (err) {
             log.error("Failed to open file location", err);
         }
@@ -517,6 +521,10 @@
                             </button>
                         </div>
                     </footer>
+                {:else if loadError}
+                    <div class="flex-1 flex items-center justify-center p-8">
+                        <p class="text-sm text-muted-foreground" role="alert">{loadError}</p>
+                    </div>
                 {:else}
                     <!-- Loading State (Initial) -->
                     <div class="flex-1 flex items-center justify-center p-8">

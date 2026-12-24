@@ -19,9 +19,9 @@
  */
 
 import type { CloudConfig, DownloadUpdate, IStorageService } from '../types';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { attachmentSync } from '../stores/attachment-sync.svelte';
 import { errorText } from "$lib/errors";
+import { Listeners } from '$lib/utils/listeners';
 import { log } from '$lib/utils/log';
 
 /** Sync status for UI feedback */
@@ -102,7 +102,7 @@ export async function getOrCreateDeviceId(adapter: IStorageService): Promise<str
 
 export class CloudSyncService {
     private listeners = new Set<SyncListener>();
-    private unlisten: UnlistenFn[] = [];
+    private events = new Listeners();
     private disposed = false;
 
     constructor(private adapter: IStorageService) {}
@@ -114,10 +114,10 @@ export class CloudSyncService {
      * without, and the event saying so is only sent once.
      */
     async start(): Promise<void> {
-        await this.subscribe<SyncStatusUpdate>('cloud:sync-status', (update) =>
+        await this.events.on<SyncStatusUpdate>('cloud:sync-status', (update) =>
             this.report(update),
         );
-        await this.subscribe<DownloadUpdate>('attachment:download', (update) =>
+        await this.events.on<DownloadUpdate>('attachment:download', (update) =>
             attachmentSync.apply(update),
         );
         if (this.disposed) return;
@@ -151,16 +151,8 @@ export class CloudSyncService {
 
     dispose(): void {
         this.disposed = true;
-        this.unlisten.forEach((stop) => stop());
-        this.unlisten = [];
+        this.events.stop();
         this.listeners.clear();
-    }
-
-    private async subscribe<T>(event: string, handle: (payload: T) => void): Promise<void> {
-        const stop = await listen<T>(event, ({ payload }) => handle(payload));
-        // Registering is async, so this can finish after the app has already let go of it.
-        if (this.disposed) stop();
-        else this.unlisten.push(stop);
     }
 
     private report(update: SyncStatusUpdate): void {

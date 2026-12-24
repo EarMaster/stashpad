@@ -68,17 +68,17 @@ export function parseRefIds(content: string): string[] {
  * tag of the stash holding the link, and show up in its filter.
  */
 export function refLabel(content: string): string {
-    const line =
-        content
-            .split("\n")
-            .map((l) =>
-                withoutTags(l.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/, ""))
-                    .replace(STASH_REF_PATTERN, "$1")
-                    .replace(/[[\]]/g, "")
-                    .replace(/\s+/g, " ")
-                    .trim(),
-            )
-            .find((l) => l.length > 0 && !l.startsWith("```")) ?? "";
+    // One line after the other: the picker asks this of every stash with every key pressed.
+    let line = "";
+    for (const raw of content.split("\n")) {
+        line = withoutTags(raw.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/, ""))
+            .replace(STASH_REF_PATTERN, "$1")
+            .replace(/[[\]]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (line.length > 0 && !line.startsWith("```")) break;
+        line = "";
+    }
     // By character, so an emoji at the end is not cut in half.
     const chars = [...line];
     return chars.length > LABEL_MAX

@@ -257,6 +257,9 @@ export interface IStorageService {
     saveSettings(settings: Settings): Promise<{ hasApiKey: boolean }>;
     removeApiKey(): Promise<void>;
     saveVideoVolume(volume: number, muted: boolean): Promise<void>;
+    showInFolder(path: string): Promise<void>;
+    readClipboardText(): Promise<string>;
+    getInstallationSource(): Promise<string>;
     deleteStash(id: string): Promise<void>;
     /** Mark every open stash in a context as completed. */
     completeOpenStashes(contextId: string): Promise<void>;

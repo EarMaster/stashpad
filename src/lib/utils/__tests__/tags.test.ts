@@ -44,6 +44,10 @@ describe('tags', () => {
     it('sees the tag being typed', () => {
         expect(tagBeingTyped('see #grö')).toEqual({ start: 4, text: '#grö' });
         expect(tagBeingTyped('see #')).toEqual({ start: 4, text: '#' });
+        for (const text of ['C#', 'https://x.test/a#pa', 'x/#part', '&#3', '[top](#to']) {
+            expect(tagBeingTyped(text), text).toBeNull();
+        }
+        expect(tagBeingTyped('(#ui')).toEqual({ start: 1, text: '#ui' });
         expect(tagBeingTyped('#done ')).toBeNull();
     });
 });

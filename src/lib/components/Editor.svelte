@@ -67,8 +67,8 @@
   import ConfirmationDialog from "./ConfirmationDialog.svelte";
   import Tooltip from "./Tooltip.svelte";
   import { fade } from "svelte/transition";
-  import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { convertFileSrc } from "@tauri-apps/api/core";
+  import { Listeners } from "$lib/utils/listeners";
   import { onMount, onDestroy, untrack, tick } from "svelte";
 
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
@@ -369,11 +369,9 @@
   const adapter = new DesktopStorageAdapter();
 
   // Tauri native drag-drop event listeners
-  let unlistenDrop: UnlistenFn | null = null;
-  let unlistenEnter: UnlistenFn | null = null;
-  let unlistenLeave: UnlistenFn | null = null;
+  const listeners = new Listeners();
 
-  onMount(async () => {
+  onMount(() => {
     // Track modifier key state for paste override
     window.addEventListener("keydown", handleShiftDown);
     window.addEventListener("keyup", handleShiftUp);
@@ -381,23 +379,23 @@
     window.addEventListener("resize", adjustTextareaHeight);
 
     // Listen for Tauri's native drag-drop events
-    unlistenEnter = await listen("tauri://drag-enter", () => {
+    listeners.on("tauri://drag-enter", () => {
       dragOver = true;
     });
 
-    unlistenLeave = await listen("tauri://drag-leave", () => {
+    listeners.on("tauri://drag-leave", () => {
       dragOver = false;
     });
 
-    unlistenDrop = await listen<{
+    listeners.on<{
       paths: string[];
       position: { x: number; y: number };
-    }>("tauri://drag-drop", async (event) => {
+    }>("tauri://drag-drop", async (drop) => {
       dragOver = false;
       // Every editor hears every drop, so exactly one may take it: the editor it landed
       // in, or - for a drop outside every editor and every stash card - the main one.
       // A drop on a card outside an editor is Queue.svelte's.
-      const { x, y } = event.payload.position;
+      const { x, y } = drop.position;
       const targetEditor = findEditorAtPosition(x, y);
       if (targetEditor) {
         if (targetEditor !== rootEl) return;
@@ -407,7 +405,7 @@
 
       // A browser drop carries no file paths: its image is read back from the drag
       // and handed over as a scratch file, so it takes the same path as a Finder drop.
-      let paths = event.payload.paths;
+      let paths = drop.paths;
       if (paths.length === 0) {
         try {
           paths = [await adapter.readDroppedImage()];
@@ -426,9 +424,7 @@
     window.removeEventListener("blur", handleBlurReset);
     window.removeEventListener("resize", adjustTextareaHeight);
 
-    unlistenEnter?.();
-    unlistenLeave?.();
-    unlistenDrop?.();
+    listeners.stop();
   });
 
   function focusOnMount(node: HTMLTextAreaElement) {
@@ -1030,7 +1026,7 @@
     // which triggers a macOS permission prompt / context menu.
     if (e.key.toLowerCase() === "v" && mod && e.shiftKey) {
       e.preventDefault();
-      invoke<string>("read_clipboard_text")
+      adapter.readClipboardText()
         .then((text) => {
           if (!text || !textareaRef) return;
           const start = textareaRef.selectionStart;
@@ -1693,7 +1689,7 @@
 <!-- File Preview Modal -->
 <FilePreviewModal
   bind:open={previewModalOpen}
-  files={files.map((file: Attachment) => file.filePath)}
+  files={files.map((file: Attachment) => file.filePath).filter((path) => path !== "")}
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />

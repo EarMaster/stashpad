@@ -47,6 +47,9 @@ popover, not for the person who wrote the commit.
   stash and accepted everywhere else, and those too large for the cloud were tried again and again
   without ever arriving. Whichever way a file comes in, it is now checked the same way, and you are
   told right away
+- **Turning on encryption makes sure you have saved the recovery code.** The question named the
+  group to type and the whole code stood above it. The code is hidden for the question now, and it
+  asks for a different group each time. One click shows the code again
 
 ### Fixed
 
@@ -231,6 +234,32 @@ popover, not for the person who wrote the commit.
   a one
 - Checking a large import for duplicates is quicker, and files of an import that was broken off are
   removed
+- **Shortcuts do what the settings say.** Switching contexts with a function key, an arrow, the
+  space bar or the Windows key was recorded and never worked, and one with Shift also answered
+  without it. A single letter is no longer accepted: as the shortcut that shows Stashpad, it could
+  not be typed in any other program
+- **The context switcher goes by what has the focus.** Whoever used Tab to reach a context and
+  pressed Enter got the one marked before, and a stash was moved to the wrong place. Calling off a
+  move in some ways also left it waiting for the next context you picked
+- **Tags have their colors in the installed app.** They were missing there in the text of a stash.
+  In the light theme on a system set to dark, the tags on a card are readable again
+- **The preview of an attachment tells you when it cannot show it.** It went on loading forever, or
+  kept the previous picture when you moved on to a file that is not on this device yet
+- **Clearing completed stashes no longer freezes the window** when a few hundred have piled up
+- The preset for Azure OpenAI has the complete address, and the field for the model says what Azure
+  expects there
+- An update you installed by hand is noticed, and an older version is no longer offered as an update
+- Enhancing a stash with AI no longer removes a line beginning with `tags:` from the middle of the
+  text
+- A filter for a tag goes when its last stash does, also when another tag begins the same way, and a
+  web address with a `#` no longer brings up the suggestions for tags
+- Edit, move and delete show up on a card when you reach them with the keyboard, an empty context
+  description can be started with it, and Enter on a link in a stash no longer copies the stash
+- Deleting a completed stash with Shift skips the question, as it does for the others
+- You are told when copying a stash did not work
+- The dialogs for the passphrase and for signing in have the focus from the start and keep it
+- Dates and sizes follow the language of the app, and a few texts that were always English or showed
+  an internal name are translated
 
 ### Security
 

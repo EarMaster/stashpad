@@ -12,16 +12,13 @@
     "madeWith": "Erstellt mit Tauri und Svelte 5"
   },
   "common": {
-    "back": "Zurück",
     "save": "Speichern",
     "cancel": "Abbrechen",
     "delete": "Löschen",
     "edit": "Bearbeiten",
-    "copy": "Kopieren",
     "copied": "Kopiert!",
     "clear": "Leeren",
     "remove": "Entfernen",
-    "add": "Hinzufügen",
     "loading": "Lädt…",
     "active": "Aktiv",
     "default": "Standard",
@@ -30,7 +27,9 @@
     "minimize": "Minimieren",
     "current": "Aktuell",
     "imported": "Importiert",
-    "select": "Auswählen…"
+    "select": "Auswählen…",
+    "previous": "Vorherige",
+    "next": "Nächste"
   },
   "header": {
     "autoContext": "Automatischer Kontext",
@@ -43,7 +42,6 @@
   "settings": {
     "title": "Einstellungen",
     "backToStash": "Zurück zum Stash",
-    "loadingSettings": "Einstellungen werden geladen…",
     "contextManagement": {
       "title": "Kontextverwaltung",
       "manageContexts": "Kontexte verwalten",
@@ -61,8 +59,7 @@
       "language": {
         "label": "Sprache",
         "description": "Wähle deine bevorzugte Sprache",
-        "automatic": "Automatisch",
-        "automaticDescription": "Systemspracheinstellungen verwenden"
+        "automatic": "Automatisch"
       },
       "newStashPosition": {
         "label": "Position neuer Einträge",
@@ -124,14 +121,15 @@
       },
       "clickToSet": "Klicken zum Festlegen…",
       "pressShortcut": "Tastenkürzel drücken…",
-      "clearShortcut": "Tastenkürzel löschen"
+      "clearShortcut": "Tastenkürzel löschen",
+      "needsModifier": "Mit Strg oder Alt…"
     },
     "clearCompleted": {
       "label": "Erledigte automatisch löschen",
       "description": "Erledigte Stashes automatisch entfernen",
       "never": "Nie",
       "onClose": "Beim Neustart",
-      "afterNDays": "Nach {days} Tagen",
+      "afterNDays": "{days, plural, one {Nach # Tag} other {Nach # Tagen}}",
       "referencedHint": "Erledigte Stashes, auf die ein offener Stash noch verweist, bleiben erhalten, bis auch dieser erledigt ist."
     },
     "clearCompletedDays": {
@@ -140,9 +138,9 @@
       "unit": "Tage"
     },
     "aiEnhancement": {
-      "title": "Prompt Verbesserung",
+      "title": "Prompt-Verbesserung",
       "enable": {
-        "label": "Prompt Verbesserung aktivieren",
+        "label": "Prompt-Verbesserung aktivieren",
         "description": "Stash-Inhalte mit KI-Modellen verbessern"
       },
       "provider": {
@@ -164,14 +162,13 @@
       },
       "model": {
         "label": "Modellname",
-        "description": "Der Name des KI-Modells (z. B. gpt-4o-mini)."
+        "description": "Der Name des KI-Modells (z. B. gpt-4o-mini).",
+        "azure": "Der Name deiner eigenen Bereitstellung in Azure. Er muss nicht der des Modells sein."
       },
       "systemPrompt": {
         "label": "System-Prompt",
         "description": "Die Anweisungen für die KI-Optimierung. Diese sind in einer externen Datei gespeichert.",
         "edit": "Prompt-Datei bearbeiten",
-        "create": "Erstellen und öffnen",
-        "fallbackHint": "Es wird der Standard-Prompt verwendet. Erstelle die Datei, um die Anweisungen anzupassen.",
         "reloaded": "System-Prompt wurde von der Festplatte neu geladen"
       },
       "appleIntelligence": {
@@ -179,8 +176,7 @@
       },
       "testConnection": "Verbindung testen",
       "testSuccess": "Verbindung erfolgreich!",
-      "testFailed": "Verbindung fehlgeschlagen: {error}",
-      "corsHint": "(Prüfe, ob 'Cross-Origin (CORS)' in den LM-Studio-Einstellungen aktiviert ist)"
+      "testFailed": "Verbindung fehlgeschlagen: {error}"
     },
     "updates": {
       "checkForUpdates": "Nach Updates suchen…",
@@ -212,10 +208,14 @@
         "freeNote": "Cloud-Synchronisierung erfordert ein Abonnement",
         "free": "Kostenlos",
         "upgrade": "Upgrade",
-        "manage": "Verwalten"
+        "manage": "Verwalten",
+        "trialing": "Testphase",
+        "past_due": "Zahlung überfällig",
+        "paused": "Pausiert, es wird nichts synchronisiert",
+        "canceled": "Gekündigt"
       },
       "usage": {
-        "attachments": "{count} Anhänge",
+        "attachments": "{count, plural, one {# Anhang} other {# Anhänge}}",
         "records": "{stashes} Stashes, {contexts} Kontexte",
         "overQuota": "Dein Speicherkontingent ist überschritten. Texte werden weiter abgeglichen, neue Anhänge nicht. Lösche nicht mehr benötigte Anhänge, um Platz zu schaffen."
       },
@@ -225,18 +225,9 @@
         "description": "Cloud-Sync befindet sich noch in einer geschlossenen Beta und wird bald verfügbar sein. Trage dich in die Warteliste ein, um früh dabei zu sein.",
         "waitlist": "Auf die Warteliste"
       },
-      "enable": {
-        "label": "Cloud-Sync aktivieren",
-        "description": "Synchronisiere deine Stashes und Kontexte geräteübergreifend"
-      },
-      "endpoint": {
-        "label": "API-Endpunkt",
-        "description": "Der Root-API-Endpunkt für den Cloud-Dienst"
-      },
       "auth": {
         "login": "Mit GitHub anmelden",
         "logout": "Abmelden",
-        "loggedInAs": "Angemeldet als {email}",
         "status": "Cloud-Sync",
         "authenticated": "Aktiv",
         "notAuthenticated": "Nicht aktiviert",
@@ -259,12 +250,15 @@
         "changesRefused": "Der Server hat {count, plural, one {# Änderung nicht angenommen, sie ist} other {# Änderungen nicht angenommen, sie sind}} nur auf diesem Gerät",
         "recordsUnreadable": "{count, plural, one {# Eintrag in der Cloud lässt} other {# Einträge in der Cloud lassen}} sich auf diesem Gerät nicht entschlüsseln",
         "sessionExpired": "Sitzung abgelaufen",
-        "loginAgain": "Erneut Anmelden",
+        "loginAgain": "Erneut anmelden",
         "logoutConfirm": {
           "title": "Abmelden?",
           "description": "Die Synchronisierung auf diesem Gerät stoppt. Deine Stashes bleiben hier.",
           "keepFolders": "Die mit deinen Kontexten verknüpften Projektordner auf diesem Gerät behalten"
-        }
+        },
+        "syncNow": "Jetzt synchronisieren",
+        "serverError": "Der Server hat nicht richtig geantwortet. Versuch es noch einmal oder gib den Code von Hand ein.",
+        "linkFailed": "Das Konto konnte nicht verknüpft werden"
       }
     }
   },
@@ -308,8 +302,8 @@
     "recoveryIntro": "Schreib ihn jetzt auf oder leg ihn in deinen Passwort-Manager. Er wird einmal angezeigt und lässt sich nicht noch einmal anzeigen.",
     "recoveryWarning": "Verlierst du alle Installationen und diesen Code, lassen sich deine Stashes nicht wiederherstellen — weder von dir noch von uns. Eine Ausnahme können wir nicht machen.",
     "copyCode": "Wiederherstellungscode kopieren",
-    "typeBackLabel": "Tippe die letzte Gruppe ({group}) ab, um zu bestätigen, dass du ihn hast",
-    "typeBackMismatch": "Das ist nicht die letzte Gruppe des Codes. Sieh noch einmal nach, was du aufgeschrieben hast.",
+    "typeBackLabel": "Tippe jetzt die markierte Gruppe aus dem ab, was du gesichert hast. Sie ist die Nummer {number} nach {prefix}.",
+    "typeBackMismatch": "Das ist nicht die gefragte Gruppe. Sieh noch einmal nach, was du aufgeschrieben hast.",
     "confirmWrittenDown": "Ich habe ihn aufgeschrieben",
     "codeUnconfirmed": "Du hast deinen Wiederherstellungscode noch nicht bestätigt, und bis dahin wird nichts synchronisiert. Der Code vom letzten Mal lässt sich nicht noch einmal anzeigen, also erstelle einen neuen. Er ersetzt den alten.",
     "newCode": "Neuen Wiederherstellungscode erstellen",
@@ -332,7 +326,9 @@
     "confirmMatchHint": "Wenn sie sich unterscheiden, gib nicht frei — dann versucht möglicherweise jemand anderes hereinzukommen.",
     "approve": "Diese Installation freigeben",
     "thisInstallation": "Diese Installation",
-    "activeCount": "{count} Installation(en) können deine Stashes lesen."
+    "activeCount": "{count, plural, one {# Installation kann} other {# Installationen können}} deine Stashes lesen.",
+    "confirmCode": "Bestätigen",
+    "showCodeAgain": "Code noch einmal zeigen"
   },
   "contexts": {
     "saveFailed": "Der Kontext konnte nicht gespeichert werden",
@@ -354,7 +350,6 @@
     "deleteConfirmMany": "Seine {count} Stashes werden mit ihm gelöscht.",
     "autoSwitchRules": "Auto-Wechsel-Regeln",
     "noRules": "Keine Regeln definiert. Dieser Kontext wird nur bei manueller Auswahl aktiv.",
-    "noContexts": "Keine benutzerdefinierten Kontexte definiert. Stashes gehen zu \"Standard\".",
     "description": {
       "label": "Beschreibung",
       "placeholder": "Beschreibe das Projekt. Gib Informationen über dein Projekt, deinen Techstack, Konventionen usw. an. Dies ist besonders hilfreich, wenn du die KI-Verbesserung nutzt."
@@ -397,7 +392,6 @@
       "duplicateTooltip": "Dieser Stash existiert möglicherweise bereits in deiner Warteschlange",
       "duplicatesFound": "{count} mögliche Duplikate gefunden",
       "dropToImport": "oder Datei hier ablegen",
-      "selectedCount": "{count} Stashes ausgewählt",
       "conflictTitle": "Metadaten-Konflikt",
       "conflictDescription": "Der importierte Kontext hat andere Metadaten als dein aktueller Kontext. Wähle, welche Werte behalten werden sollen.",
       "confirmImport": "Import bestätigen",
@@ -421,7 +415,6 @@
     "stats": {
       "stash": "Stash",
       "stashes": "Stashes",
-      "storage": "Speicher verwendet",
       "used": "verwendet",
       "lastUsed": "zuletzt verwendet"
     },
@@ -528,9 +521,7 @@
     "attachments": "{count} Anhänge ({size})",
     "restoreToActive": "Zur aktiven Warteschlange wiederherstellen",
     "markAsCompleted": "Als erledigt markieren",
-    "dragToAIContext": "Zum KI-Kontext ziehen",
     "dragAllAttachments": "Alle Anhänge ziehen",
-    "editPlaceholder": "Stash-Inhalt bearbeiten…",
     "copyToClipboard": "In Zwischenablage kopieren",
     "editContent": "Inhalt bearbeiten",
     "moveToTop": "Nach oben verschieben",
@@ -548,15 +539,16 @@
     "viewEnhanced": "Verbessert anzeigen",
     "regenerateEnhanced": "Neu generieren",
     "removeEnhanced": "Verbesserte Version entfernen",
-    "contentEdited": "Originalinhalt wurde bearbeitet. Verbesserte Version neu generieren?",
     "regenerate": "Neu generieren",
-    "keepEnhanced": "Beibehalten",
     "conflict": {
       "title": "Inzwischen geändert",
       "description": "Während du ihn bearbeitet hast, wurde dieser Stash woanders geändert: auf einem anderen Gerät oder von einem Assistenten. Wenn du speicherst, ersetzt dein Text diesen hier. Willst du ihn behalten, geh zurück und brich die Bearbeitung ab.",
       "overwrite": "Ersetzen",
       "keepEditing": "Weiter bearbeiten"
-    }
+    },
+    "enhanced": "Verbessert",
+    "original": "Original",
+    "copyFailed": "Der Stash konnte nicht kopiert werden"
   },
   "stashRef": {
     "stateOpen": "Offen",
@@ -623,11 +615,11 @@
   },
   "filePreview": {
     "clickToPreview": "Klicken für Anhang-Vorschau",
-    "dragOrClickToPreview": "Ziehen zum Exportieren, klicken für Vorschau",
     "openLocation": "Speicherort öffnen",
     "unsupportedType": "Vorschau für diesen Anhang-Typ nicht verfügbar",
     "videoNotSupported": "Dein Browser unterstützt keine Videowiedergabe",
-    "selectLanguage": "Sprache für Syntaxhervorhebung auswählen"
+    "selectLanguage": "Sprache für Syntaxhervorhebung auswählen",
+    "failed": "Diese Datei konnte nicht geöffnet werden"
   },
   "attachments": {
     "syncing": "{name} wird aus der Cloud geladen…",

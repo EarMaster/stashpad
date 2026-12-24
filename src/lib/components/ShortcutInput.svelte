@@ -16,6 +16,7 @@
 <script lang="ts">
     import { _ } from "$lib/i18n";
     import { tooltip } from "$lib/actions/tooltip";
+    import { isUsableShortcut, shortcutFromEvent } from "$lib/utils/shortcut";
     /**
      * ShortcutInput Component
      *
@@ -47,80 +48,9 @@
 
     // Component state
     let isRecording = $state(false);
+    /** The last keys pressed would have taken a key away from typing. */
+    let needsModifier = $state(false);
     let inputElement: HTMLButtonElement | null = $state(null);
-
-    /**
-     * Maps browser key values to Tauri-compatible key names.
-     * Tauri uses specific key names for global shortcuts.
-     */
-    const KEY_MAP: Record<string, string> = {
-        // Function keys
-        F1: "F1",
-        F2: "F2",
-        F3: "F3",
-        F4: "F4",
-        F5: "F5",
-        F6: "F6",
-        F7: "F7",
-        F8: "F8",
-        F9: "F9",
-        F10: "F10",
-        F11: "F11",
-        F12: "F12",
-
-        // Navigation keys
-        ArrowUp: "Up",
-        ArrowDown: "Down",
-        ArrowLeft: "Left",
-        ArrowRight: "Right",
-        Home: "Home",
-        End: "End",
-        PageUp: "PageUp",
-        PageDown: "PageDown",
-
-        // Editing keys
-        Backspace: "Backspace",
-        Delete: "Delete",
-        Insert: "Insert",
-        Tab: "Tab",
-        Enter: "Enter",
-        Escape: "Escape",
-
-        // Special keys
-        " ": "Space",
-        CapsLock: "CapsLock",
-        NumLock: "NumLock",
-        ScrollLock: "ScrollLock",
-        PrintScreen: "PrintScreen",
-        Pause: "Pause",
-    };
-
-    /**
-     * Maps browser event.code values to Tauri-compatible key names.
-     * Used for keys where event.key doesn't provide enough info (like numpad).
-     */
-    const CODE_MAP: Record<string, string> = {
-        // Numpad keys - these need code detection since key value is ambiguous
-        NumpadAdd: "NumpadAdd",
-        NumpadSubtract: "NumpadSubtract",
-        NumpadMultiply: "NumpadMultiply",
-        NumpadDivide: "NumpadDivide",
-        NumpadDecimal: "NumpadDecimal",
-        NumpadEnter: "NumpadEnter",
-        Numpad0: "Numpad0",
-        Numpad1: "Numpad1",
-        Numpad2: "Numpad2",
-        Numpad3: "Numpad3",
-        Numpad4: "Numpad4",
-        Numpad5: "Numpad5",
-        Numpad6: "Numpad6",
-        Numpad7: "Numpad7",
-        Numpad8: "Numpad8",
-        Numpad9: "Numpad9",
-        // Regular minus/plus for distinction
-        Minus: "Minus",
-        Equal: "Equal",
-    };
 
     /**
      * Display names for keys (more user-friendly).
@@ -162,90 +92,6 @@
     };
 
     /**
-     * Converts a KeyboardEvent to a Tauri-compatible shortcut string.
-     * Properly distinguishes between Ctrl and Win/Meta keys, and handles numpad.
-     */
-    function eventToShortcut(event: KeyboardEvent): string | null {
-        const parts: string[] = [];
-        const isMac = navigator.platform.includes("Mac");
-
-        // Add modifiers in consistent order: Super > Ctrl > Alt > Shift
-        // On Windows: metaKey = Win key, ctrlKey = Ctrl key
-        // On Mac: metaKey = Cmd key (we use CommandOrControl for cross-platform)
-        if (event.metaKey) {
-            if (isMac) {
-                // On Mac, Cmd should map to CommandOrControl
-                parts.push("CommandOrControl");
-            } else {
-                // On Windows/Linux, Meta is the Win/Super key
-                parts.push("Super");
-            }
-        }
-        if (event.ctrlKey) {
-            // Ctrl key - on Mac this is separate from Cmd
-            // On Windows this is the main modifier
-            if (isMac) {
-                // On Mac, Ctrl is a separate modifier
-                parts.push("Control");
-            } else {
-                // On Windows, use CommandOrControl for cross-platform compatibility
-                parts.push("CommandOrControl");
-            }
-        }
-        if (event.altKey) {
-            parts.push("Alt");
-        }
-        if (event.shiftKey) {
-            parts.push("Shift");
-        }
-
-        // Get the main key (skip if it's just a modifier)
-        const key = event.key;
-        const code = event.code;
-        const isModifier = ["Control", "Meta", "Alt", "Shift"].includes(key);
-
-        if (isModifier) {
-            // Don't record shortcuts that are just modifier keys
-            return null;
-        }
-
-        // First, check if this is a numpad key (use event.code)
-        let mappedKey = CODE_MAP[code];
-
-        // If not found in CODE_MAP, try KEY_MAP
-        if (!mappedKey) {
-            mappedKey = KEY_MAP[key];
-        }
-
-        // If still not found, handle as regular key
-        if (!mappedKey) {
-            if (key.length === 1) {
-                // Single character - use uppercase for letters
-                mappedKey = key.toUpperCase();
-            } else if (key === "Dead") {
-                // On macOS, dead keys (e.g., Alt+N for ˜) report "Dead"
-                // Fall back to event.code to get the physical key
-                const codeMatch = code.match(/^Key([A-Z])$/);
-                const digitMatch = code.match(/^Digit([0-9])$/);
-                if (codeMatch) {
-                    mappedKey = codeMatch[1]; // e.g., "KeyN" → "N"
-                } else if (digitMatch) {
-                    mappedKey = digitMatch[1]; // e.g., "Digit1" → "1"
-                } else {
-                    mappedKey = code; // Use raw code as last resort
-                }
-            } else {
-                // Unknown key, use as-is
-                mappedKey = key;
-            }
-        }
-
-        parts.push(mappedKey);
-
-        return parts.join("+");
-    }
-
-    /**
      * Parses a Tauri shortcut string into an array of key parts.
      */
     function parseShortcut(shortcut: string): string[] {
@@ -284,6 +130,7 @@
      * the event via stopImmediatePropagation().
      */
     $effect(() => {
+        needsModifier = false;
         if (!isRecording) return;
 
         function handleRecordingKeyDown(event: KeyboardEvent) {
@@ -299,9 +146,10 @@
             }
 
             // Try to build a shortcut from this event
-            const shortcut = eventToShortcut(event);
+            const shortcut = shortcutFromEvent(event);
+            needsModifier = shortcut !== null && !isUsableShortcut(shortcut);
 
-            if (shortcut) {
+            if (shortcut && !needsModifier) {
                 // Valid shortcut recorded
                 isRecording = false;
 
@@ -363,7 +211,10 @@
     >
         {#if isRecording}
             <span class="recording-text"
-                >{$_("settings.shortcuts.pressShortcut")}</span
+                role="status"
+                >{needsModifier
+                    ? $_("settings.shortcuts.needsModifier")
+                    : $_("settings.shortcuts.pressShortcut")}</span
             >
         {:else if shortcutParts.length > 0}
             <span class="key-badges">

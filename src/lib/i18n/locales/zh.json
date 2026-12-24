@@ -12,16 +12,13 @@
     "madeWith": "使用 Tauri 和 Svelte 5 构建"
   },
   "common": {
-    "back": "返回",
     "save": "保存",
     "cancel": "取消",
     "delete": "删除",
     "edit": "编辑",
-    "copy": "复制",
     "copied": "已复制！",
     "clear": "清除",
     "remove": "移除",
-    "add": "添加",
     "loading": "正在加载…",
     "active": "活动",
     "default": "默认",
@@ -30,7 +27,9 @@
     "minimize": "最小化",
     "current": "当前",
     "imported": "已导入",
-    "select": "选择…"
+    "select": "选择…",
+    "previous": "上一个",
+    "next": "下一个"
   },
   "header": {
     "autoContext": "自动上下文",
@@ -43,7 +42,6 @@
   "settings": {
     "title": "设置",
     "backToStash": "返回暂存项",
-    "loadingSettings": "正在加载设置…",
     "contextManagement": {
       "title": "上下文管理",
       "manageContexts": "管理上下文",
@@ -61,8 +59,7 @@
       "language": {
         "label": "语言",
         "description": "选择你偏好的语言",
-        "automatic": "自动",
-        "automaticDescription": "使用系统语言设置"
+        "automatic": "自动"
       },
       "newStashPosition": {
         "label": "新暂存项位置",
@@ -124,7 +121,8 @@
       },
       "clickToSet": "点击设置…",
       "pressShortcut": "请按下快捷键…",
-      "clearShortcut": "清除快捷键"
+      "clearShortcut": "清除快捷键",
+      "needsModifier": "请加上 Ctrl 或 Alt…"
     },
     "clearCompleted": {
       "label": "自动清除已完成",
@@ -164,14 +162,13 @@
       },
       "model": {
         "label": "模型名称",
-        "description": "要使用的具体模型（例如 gpt-4o-mini）。"
+        "description": "要使用的具体模型（例如 gpt-4o-mini）。",
+        "azure": "你在 Azure 中的部署名称，不一定与模型名称相同。"
       },
       "systemPrompt": {
         "label": "系统提示词",
         "description": "用于 AI 增强的指令。它们保存在一个外部文件中，方便编辑。",
         "edit": "编辑提示词文件",
-        "create": "创建并打开",
-        "fallbackHint": "正在使用默认的备用提示词。创建该文件即可自定义指令。",
         "reloaded": "已从磁盘重新加载系统提示词"
       },
       "appleIntelligence": {
@@ -179,8 +176,7 @@
       },
       "testConnection": "测试连接",
       "testSuccess": "连接成功！",
-      "testFailed": "连接失败：{error}",
-      "corsHint": "（请检查 LM Studio 设置中是否已启用“Cross-Origin (CORS)”）"
+      "testFailed": "连接失败：{error}"
     },
     "updates": {
       "checkForUpdates": "检查更新…",
@@ -212,7 +208,11 @@
         "freeNote": "云同步需要订阅",
         "free": "免费版",
         "upgrade": "升级",
-        "manage": "管理"
+        "manage": "管理",
+        "trialing": "试用中",
+        "past_due": "付款逾期",
+        "paused": "已暂停，不进行同步",
+        "canceled": "已取消"
       },
       "usage": {
         "attachments": "{count} 个附件",
@@ -225,18 +225,9 @@
         "description": "云同步仍处于封闭测试阶段，即将推出。加入候补名单即可抢先体验。",
         "waitlist": "加入候补名单"
       },
-      "enable": {
-        "label": "启用云同步",
-        "description": "在多台设备之间同步你的暂存项和上下文"
-      },
-      "endpoint": {
-        "label": "API 端点",
-        "description": "云服务的根 API 端点"
-      },
       "auth": {
         "login": "使用 GitHub 登录",
         "logout": "退出登录",
-        "loggedInAs": "已登录为 {email}",
         "status": "云同步",
         "authenticated": "已启用",
         "notAuthenticated": "未启用",
@@ -264,7 +255,10 @@
           "title": "退出登录？",
           "description": "这台设备将停止同步。你的暂存项会保留在这里。",
           "keepFolders": "在这台设备上保留与你的上下文关联的项目文件夹"
-        }
+        },
+        "syncNow": "立即同步",
+        "serverError": "服务器响应异常。请重试，或手动输入代码。",
+        "linkFailed": "无法关联账户"
       }
     }
   },
@@ -308,8 +302,8 @@
     "recoveryIntro": "请现在把它写下来，或保存到你的密码管理器中。它只显示这一次，之后无法再次显示。",
     "recoveryWarning": "如果你丢失了所有安装以及这个恢复码，你的暂存项将无法恢复，无论是你还是我们都做不到。我们无法为任何人破例。",
     "copyCode": "复制恢复码",
-    "typeBackLabel": "输入最后一组（{group}），以确认你已保存它",
-    "typeBackMismatch": "这不是恢复码的最后一组。请检查你写下的内容。",
+    "typeBackLabel": "现在请根据你保存的内容输入标记的那一组，即 {prefix} 之后的第 {number} 组。",
+    "typeBackMismatch": "这不是所要求的那一组。请检查你写下的内容。",
     "confirmWrittenDown": "我已经写下来了",
     "codeUnconfirmed": "你还没有确认恢复码，在确认之前不会同步任何内容。上次的恢复码无法再次显示，请创建一个新的，它会取代旧的恢复码。",
     "newCode": "创建新的恢复码",
@@ -332,7 +326,9 @@
     "confirmMatchHint": "如果两者不同，请不要批准，可能有其他人正在试图进入。",
     "approve": "批准此安装",
     "thisInstallation": "此安装",
-    "activeCount": "有 {count} 个安装可以读取你的暂存项。"
+    "activeCount": "有 {count} 个安装可以读取你的暂存项。",
+    "confirmCode": "确认",
+    "showCodeAgain": "再次显示恢复码"
   },
   "contexts": {
     "saveFailed": "无法保存该上下文",
@@ -354,7 +350,6 @@
     "deleteConfirmMany": "其中的 {count} 个暂存项将一并删除。",
     "autoSwitchRules": "自动切换规则",
     "noRules": "尚未定义规则。只有手动选择时，此上下文才会被激活。",
-    "noContexts": "尚未定义自定义上下文。暂存项将放入“默认”。",
     "description": {
       "label": "描述",
       "placeholder": "描述这个项目，例如项目信息、技术栈、约定等。如果你使用 AI 增强，这些信息会特别有帮助。"
@@ -397,7 +392,6 @@
       "duplicateTooltip": "此暂存项似乎与已有的暂存项重复",
       "noStashesFound": "此文件中没有找到暂存项。",
       "import": "导入所选项",
-      "selectedCount": "已选择 {count} 个暂存项",
       "conflictTitle": "元数据冲突",
       "conflictDescription": "导入的上下文与你当前上下文的元数据不同。请选择要保留的值。",
       "confirmImport": "确认导入",
@@ -421,7 +415,6 @@
     "stats": {
       "stash": "个暂存项",
       "stashes": "个暂存项",
-      "storage": "已用存储",
       "used": "已用",
       "lastUsed": "上次使用"
     },
@@ -528,9 +521,7 @@
     "copied": "已复制！",
     "restoreToActive": "恢复到活动队列",
     "markAsCompleted": "标记为已完成",
-    "dragToAIContext": "拖动到 AI 上下文",
     "dragAllAttachments": "拖动所有附件",
-    "editPlaceholder": "编辑暂存项内容…",
     "copyToClipboard": "复制到剪贴板",
     "editContent": "编辑内容",
     "moveToTop": "移到顶部",
@@ -548,15 +539,16 @@
     "viewEnhanced": "查看增强版",
     "regenerateEnhanced": "重新生成",
     "removeEnhanced": "移除增强版",
-    "contentEdited": "原始内容已被编辑。要重新生成增强版吗？",
     "regenerate": "重新生成",
-    "keepEnhanced": "保留当前版本",
     "conflict": {
       "title": "内容已在别处更改",
       "description": "你编辑期间，此暂存项已在别处被更改：可能是在另一台设备上，或由助手更改。如果保存，你的文本将替换下面的内容。要保留它，请返回并取消编辑。",
       "overwrite": "替换",
       "keepEditing": "继续编辑"
-    }
+    },
+    "enhanced": "增强版",
+    "original": "原文",
+    "copyFailed": "无法复制该暂存项"
   },
   "stashRef": {
     "stateOpen": "未完成",
@@ -623,11 +615,11 @@
   },
   "filePreview": {
     "clickToPreview": "点击预览附件",
-    "dragOrClickToPreview": "拖动以导出，点击以预览",
     "openLocation": "打开所在位置",
     "unsupportedType": "此类附件不支持预览",
     "videoNotSupported": "你的浏览器不支持视频播放",
-    "selectLanguage": "选择语法高亮的语言"
+    "selectLanguage": "选择语法高亮的语言",
+    "failed": "无法打开该文件"
   },
   "attachments": {
     "syncing": "正在从云端同步 {name}…",

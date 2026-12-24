@@ -43,7 +43,6 @@
     getPresetById,
     getDefaultAIConfig,
     isAppleIntelligencePreset,
-    isLocalAIProvider,
   } from "$lib/utils/ai-presets";
   import { aiService } from "$lib/services/ai-service.svelte";
   import {
@@ -492,16 +491,7 @@
         message: $_("settings.aiEnhancement.testSuccess"),
       };
     } catch (e) {
-      let errorMsg = errorText(e);
-
-      // Specifically handle "Load failed" which is the common error when fetch is blocked by CORS
-      // or the local server is not allowing the origin.
-      if (
-        errorMsg.includes("Load failed") &&
-        isLocalAIProvider(settings.aiConfig)
-      ) {
-        errorMsg += " " + $_("settings.aiEnhancement.corsHint");
-      }
+      const errorMsg = errorText(e);
 
       connectionTestResult = {
         success: false,
@@ -896,9 +886,7 @@
                 <SettingsButton
                   variant="outline"
                   iconOnly
-                  title={$_("settings.cloudSync.auth.syncNow", {
-                    default: "Sync now",
-                  })}
+                  title={$_("settings.cloudSync.auth.syncNow")}
                   onclick={() => onTriggerSync?.()}
                   disabled={syncStatus === "syncing"}
                 >
@@ -978,7 +966,10 @@
                     {#if settings.cloudConfig.subscriptionStatus === "active"}
                       — {$_("settings.cloudSync.subscription.active")}
                     {:else if settings.cloudConfig.subscriptionStatus}
-                      — {settings.cloudConfig.subscriptionStatus}
+                      — {$_(
+                        `settings.cloudSync.subscription.${settings.cloudConfig.subscriptionStatus}`,
+                        { default: settings.cloudConfig.subscriptionStatus },
+                      )}
                     {/if}
                   {:else if settings.cloudConfig.subscriptionTier === "enterprise"}
                     <span class="text-purple-500 font-medium">Enterprise</span>
@@ -1291,10 +1282,9 @@
                 {#if strategy === "on-close"}
                   {$_("settings.clearCompleted.onClose")}
                 {:else if strategy === "after-n-days"}
-                  {$_("settings.clearCompleted.afterNDays").replace(
-                    "{days}",
-                    (settings.clearCompletedDays ?? 7).toString(),
-                  )}
+                  {$_("settings.clearCompleted.afterNDays", {
+                    values: { days: settings.clearCompletedDays ?? 7 },
+                  })}
                 {:else}
                   {$_("settings.clearCompleted.never")}
                 {/if}
@@ -1769,7 +1759,9 @@
                     {$_("settings.aiEnhancement.model.label")}
                   </div>
                   <div class="text-xs text-muted-foreground">
-                    {$_("settings.aiEnhancement.model.description")}
+                    {settings.aiConfig?.presetId === "azure"
+                      ? $_("settings.aiEnhancement.model.azure")
+                      : $_("settings.aiEnhancement.model.description")}
                   </div>
                 </div>
                 <input

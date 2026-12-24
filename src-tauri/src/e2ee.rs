@@ -38,11 +38,6 @@
 //! another, and binding the epoch stops one made for an older content key being presented
 //! as current. Neither is optional.
 
-// Ships ahead of its callers: enrolment and the conversion sweep are the next piece of
-// work, and this is the foundation they are built on. The tests below exercise every item,
-// so nothing here is unverified - only uncalled. The allow comes off when enrolment lands.
-#![allow(dead_code)]
-
 use crate::uierror::UiError;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rand::RngCore;

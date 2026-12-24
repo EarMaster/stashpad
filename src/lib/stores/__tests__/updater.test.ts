@@ -235,6 +235,17 @@ describe('UpdateChecker.hydrate', () => {
         expect(h.checker.showIndicator).toBe(false);
     });
 
+    it.each([
+        ['2.0.0', 'v2.0.1', null],
+        ['1.12.4', 'v1.13.0', null],
+        ['1.12.10', 'v1.12.9', '1.12.10'],
+        ['nonsense', 'v1.0.0', null],
+    ])('knowing %s while running %s', (known, running, expected) => {
+        const h = harness();
+        h.checker.hydrate(baseSettings({ latestKnownUpdateVersion: known }), running);
+        expect(h.checker.knownVersion).toBe(expected);
+    });
+
     it('clears the sit-out fields once the update has been installed', () => {
         const h = harness();
         h.checker.hydrate(

@@ -71,7 +71,7 @@
             (e) => {
                 if (path !== wanted) return;
                 log.error("Failed to load file preview:", e);
-                error = $_(errorText(e, "common.unknownError"));
+                error = errorText(e, $_("filePreview.failed"));
                 isLoading = false;
             },
         );

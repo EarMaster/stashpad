@@ -12,7 +12,7 @@
 // See the GNU Affero General Public License for more details.
 
 import { describe, it, expect } from 'vitest';
-import { getTagHue, safeParse } from '../markdown';
+import { sanitizeHtml, getTagHue, safeParse } from '../markdown';
 import { makeFileRefResolver } from '../file-refs';
 
 describe('markdown utilities', () => {
@@ -200,6 +200,52 @@ describe('markdown utilities', () => {
         it('never lets one in as markup', () => {
             const div = text('<img src=x onerror=x()>\n\n<a href="javascript:x()">y</a> /<img src=x onerror=x()>');
             expect(div.innerHTML).not.toMatch(/<[^>]*(onerror|javascript)/);
+        });
+    });
+
+    describe('what gets through', () => {
+        const allowed = new Set(['href', 'src', 'alt', 'title', 'target', 'rel', 'class']);
+        const address = /^(?:https?:|mailto:|tel:|stash:|data:image\/)/i;
+
+        // `sanitizeHtml` alone, so that nothing the renderer does before it can hide a hole.
+        it.each([
+            '<script>x()</script>',
+            '<iframe src="https://x.test"></iframe>',
+            '<object data="x"></object><embed src="x">',
+            '<img src="https://x.test/a.png" onerror="x()">',
+            '<svg onload="x()"><script>x()</script></svg>',
+            '<form action="https://x.test"><input name="a"><button>b</button></form>',
+            '<a href="javascript:x()">a</a>',
+            '<a href="JaVa&#10;Script:x()">a</a>',
+            '<a href="file:///c:/x">a</a>',
+            '<a href="data:text/html,<script>x()</script>">a</a>',
+            '<a href="//host/share">a</a>',
+            '<img src="//host/share.png">',
+            '<img src="file://host/share.png">',
+            '<p class="fixed inset-0" style="position:fixed" id="app" onclick="x()">a</p>',
+            '<style>*{display:none}</style><link rel="stylesheet" href="https://x.test"><base href="https://x.test">',
+            '<meta http-equiv="refresh" content="0;url=https://x.test">',
+            '<math><mtext><table><mglyph><style><img src=x onerror=x()>',
+        ])('is harmless in %s', (html) => {
+            const body = new DOMParser().parseFromString(sanitizeHtml(html), 'text/html').body;
+            expect(
+                body.querySelector(
+                    'script, iframe, object, embed, svg, math, form, button, style, link, base, meta',
+                ),
+            ).toBeNull();
+            for (const element of body.querySelectorAll('*')) {
+                for (const { name, value } of element.attributes) {
+                    expect([...allowed], `${element.tagName} ${name}`).toContain(name);
+                    if (name === 'href' || name === 'src') expect(value).toMatch(address);
+                    if (name === 'class') expect(value).not.toMatch(/fixed|inset/);
+                }
+            }
+        });
+
+        it('keeps what a stash needs', () => {
+            const html = sanitizeHtml('<a href="https://x.test">a</a><img src="data:image/png;base64,AA">');
+            expect(html).toContain('href="https://x.test"');
+            expect(html).toContain('src="data:image/png;base64,AA"');
         });
     });
 

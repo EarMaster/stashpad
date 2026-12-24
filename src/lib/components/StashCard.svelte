@@ -374,17 +374,21 @@
       copied = true;
       setTimeout(() => (copied = false), 2000);
     } catch (err) {
-      log.error("Failed to copy a stash", err);
+      await showError($_("stashCard.copyFailed"), err);
     }
   }
+
+  /** The attachments whose file is on this device. */
+  let localPaths = $derived(
+    item.attachments
+      .map((a) => attachmentSync.pathFor(a.id, a.filePath))
+      .filter((path) => path !== ""),
+  );
 
   /** Drag every attachment whose file is on this device. */
   async function dragAttachments(e: DragEvent) {
     e.preventDefault();
-    const files = item.attachments
-      .map((a) => attachmentSync.pathFor(a.id, a.filePath))
-      .filter((path) => path !== "");
-    if (files.length > 0) await adapter.startDrag("", files);
+    if (localPaths.length > 0) await adapter.startDrag("", localPaths);
   }
 
   /** The text another device or an assistant saved while this stash was being edited. */
@@ -566,7 +570,10 @@
     : ''} {dragOver ? 'border-primary border-2' : ''}"
   transition:fly={{ y: 20, duration: 300 }}
   onclick={handleCardClick}
-  onkeydown={(e) => e.key === "Enter" && handleCopy(e.shiftKey)}
+  onkeydown={(e) => {
+    // Only with the card itself in focus: a link or a tag in it has an Enter of its own.
+    if (e.key === "Enter" && e.target === e.currentTarget) handleCopy(e.shiftKey);
+  }}
   role="button"
   tabindex="0"
   draggable="false"
@@ -693,8 +700,8 @@
                 <ArrowLeftRight size={10} />
                 <span
                   >{showEnhanced
-                    ? $_("stashCard.viewEnhanced").split(" ")[1]
-                    : $_("stashCard.viewOriginal").split(" ")[1]}</span
+                    ? $_("stashCard.enhanced")
+                    : $_("stashCard.original")}</span
                 >
               </ActionButton>
               <ActionButton
@@ -897,7 +904,7 @@
 
         <div class="flex items-center gap-1">
           <div
-            class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+            class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => e.stopPropagation()}
             role="presentation"
@@ -1015,7 +1022,7 @@
 <!-- File Preview Modal -->
 <FilePreviewModal
   bind:open={previewModalOpen}
-  files={item.attachments.map((a) => a.filePath)}
+  files={localPaths}
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />

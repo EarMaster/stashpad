@@ -133,7 +133,9 @@
         // Persist the detected context to settings so it's restored on app restart
         if (settings.activeContextId !== detectedId) {
           settings.activeContextId = detectedId;
-          adapter.saveSettings(settings);
+          adapter
+            .saveSettings(settings)
+            .catch((e) => log.error("Could not remember the detected context:", e));
 
           onContextDetected?.(detectedId);
         }

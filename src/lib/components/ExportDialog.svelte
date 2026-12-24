@@ -528,7 +528,7 @@
                         {#if isCalculatingSize}
                             <span
                                 class="text-xs text-muted-foreground animate-pulse"
-                                >{$_("common.calculating")}...</span
+                                >{$_("header.calculating")}</span
                             >
                         {:else if selectedIds.size > 0}
                             <span class="text-xs text-muted-foreground">

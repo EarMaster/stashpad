@@ -14,7 +14,7 @@
 -->
 
 <script lang="ts">
-    import { _ } from "$lib/i18n";
+    import { _, locale } from "$lib/i18n";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
     import type { FilePreviewData } from "$lib/types";
     import {
@@ -128,9 +128,7 @@
                 previewData = await adapter.readFileForPreview(resolvedPath);
             } catch (e) {
                 log.error("Failed to load preview:", e);
-                error = $_(
-                    errorText(e, "common.unknownError"),
-                );
+                error = errorText(e, $_("filePreview.failed"));
             } finally {
                 isLoading = false;
             }
@@ -222,7 +220,7 @@
 
     <!-- Size is the only metadata we have before the file arrives, so surface it -->
     {#if isPending && fileSize > 0}
-        <span class="shrink-0 tabular-nums opacity-60">{formatBytes(fileSize)}</span>
+        <span class="shrink-0 tabular-nums opacity-60">{formatBytes(fileSize, $locale || "en")}</span>
     {/if}
 </button>
 

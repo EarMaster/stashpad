@@ -39,12 +39,6 @@
 //! can produce an envelope, because a user can decline updates or leave a second machine off
 //! for a month, and a client that meets a value it cannot parse must not write it back.
 
-// Nothing calls this module yet, and that is the point: read support ships a release ahead
-// of anything that can produce an envelope (see the note above). The allow comes off in the
-// change that wires sealing into the sync path, and the tests below exercise every item
-// meanwhile, so none of this is unverified.
-#![allow(dead_code)]
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use zeroize::Zeroizing;
 

@@ -29,6 +29,7 @@ See the GNU Affero General Public License for more details.
     import type { LocalKeyStatus } from "$lib/types";
     import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
     import { errorText } from "$lib/errors";
+    import { trapFocus } from "$lib/actions/trapFocus";
 
     interface Props {
         status: LocalKeyStatus;
@@ -46,7 +47,6 @@ See the GNU Affero General Public License for more details.
     let remember = $state(false);
     let busy = $state(false);
     let error = $state("");
-    let panel = $state<HTMLDivElement | null>(null);
     /** Asking whether to drop the forgotten passphrase. */
     let forgetting = $state(false);
 
@@ -56,10 +56,6 @@ See the GNU Affero General Public License for more details.
             (!isSetup || passphrase === confirmation) &&
             !busy,
     );
-
-    $effect(() => {
-        panel?.focus();
-    });
 
     async function submit(event?: Event) {
         event?.preventDefault();
@@ -109,7 +105,7 @@ See the GNU Affero General Public License for more details.
 ></div>
 
 <div
-    bind:this={panel}
+    use:trapFocus
     class="fixed dialog-below-header z-[100] w-full max-w-md outline-none px-4"
     role="dialog"
     aria-modal="true"
@@ -161,12 +157,10 @@ See the GNU Affero General Public License for more details.
                 <label class="block text-xs font-medium" for="device-key-passphrase">
                     {$_("deviceKey.passphraseLabel")}
                 </label>
-                <!-- svelte-ignore a11y_autofocus -->
                 <input
                     id="device-key-passphrase"
                     type="password"
                     autocomplete={isSetup ? "new-password" : "current-password"}
-                    autofocus
                     bind:value={passphrase}
                     disabled={busy}
                     class="w-full rounded-md border border-border bg-background px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-primary"

@@ -26,7 +26,8 @@ const TAG_CHAR = String.raw`\p{Alphabetic}\p{N}_\-`;
 const PATTERN = new RegExp(String.raw`(^|[^\p{Alphabetic}\p{N}_/&])(#[${TAG_CHAR}]+)`, "gu");
 
 const AT_START = new RegExp(`^#[${TAG_CHAR}]+`, "u");
-const AT_END = new RegExp(`#[${TAG_CHAR}]*$`, "u");
+/** What may stand before the `#` is the same as in `PATTERN`. */
+const AT_END = new RegExp(`(^|[^\\p{Alphabetic}\\p{N}_/&])(#[${TAG_CHAR}]*)$`, "u");
 
 export interface Tag {
     /** With its `#`. */
@@ -95,5 +96,7 @@ export function tagAtStart(text: string): string | undefined {
 /** The tag being typed right before the caret, `#` alone included. */
 export function tagBeingTyped(textBeforeCursor: string): { start: number; text: string } | null {
     const match = AT_END.exec(textBeforeCursor);
-    return match && { start: match.index, text: match[0] };
+    if (!match) return null;
+    const start = match.index + match[1].length;
+    return textBeforeCursor.endsWith("](", start) ? null : { start, text: match[2] };
 }

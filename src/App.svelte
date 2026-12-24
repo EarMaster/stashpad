@@ -41,12 +41,12 @@
    import { check } from "@tauri-apps/plugin-updater";
    import { relaunch } from "@tauri-apps/plugin-process";
    import { message } from "@tauri-apps/plugin-dialog";
-   import { invoke } from "@tauri-apps/api/core";
    import { updateChecker } from "$lib/stores/updater.svelte";
    import { APP_VERSION } from "$lib/utils/version";
    import UpdateNotice from "$lib/components/UpdateNotice.svelte";
    import { errorText } from "$lib/errors";
    import { showError } from "$lib/utils/show-error";
+   import { isHeldWith, matchesShortcut } from "$lib/utils/shortcut";
    import { nowMs } from "$lib/utils/time";
    import { isComposing } from "$lib/utils/keyboard";
    import { onStashLink } from "$lib/utils/deep-link";
@@ -85,7 +85,7 @@
    let showExitConfirmation = $state(false);
    let isWin10 = $state(false);
    let showUpdateNotice = $state(false);
-   let isCheckingForUpdates = $derived(updateChecker.status !== "idle");
+   let isCheckingForUpdates = $derived(updateChecker.status === "checking");
 
    // Cloud sync status
    let syncStatus: SyncStatus = $state("idle");
@@ -114,7 +114,7 @@
 
    updateChecker.configure({
       check: (options) => check(options),
-      installationSource: () => invoke<string>("get_installation_source"),
+      installationSource: () => adapter.getInstallationSource(),
       beforeInstall: () => draftKeeper.flush(),
       relaunch,
       now: () => nowMs(),
@@ -122,7 +122,7 @@
       // hold bindings into this one, and a fresh object would detach them.
       persist: (patch) => {
          Object.assign(settings, patch);
-         void adapter.saveSettings(settings);
+         saveSettings();
       },
    });
 
@@ -245,9 +245,7 @@
          log.info(`Opening stash ${id} from a link`);
          // The name and the description of a context are saved when their field is left.
          (document.activeElement as HTMLElement | null)?.blur();
-         contextSelectorOpen = false;
-         isCycling = false;
-         movingStash = null;
+         closeContextSelector();
          view = "Main";
          linkedStashId = id;
       }).catch((e) => {
@@ -404,39 +402,23 @@
       }
    });
 
+   let switchShortcut = $derived(
+      settings.shortcuts["switch_context"] || "CommandOrControl+P",
+   );
+
    /**
-    * The configured switch-context shortcut, split into the pieces both key handlers
-    * need. Parsing "CommandOrControl+P" by hand is crude, but it only has to cope with
-    * what ShortcutInput can record, and deriving it once beats re-splitting the string
-    * on every keystroke in two places.
+    * The one way to close it. A move that was called off by any other than its own way was
+    * still pending, and the next context picked in the settings got the stash.
     */
-   let switchShortcut = $derived.by(() => {
-      const shortcut =
-         settings.shortcuts["switch_context"] || "CommandOrControl+P";
-      const keys = shortcut.toLowerCase().split("+");
-      return {
-         ctrl:
-            keys.includes("control") ||
-            keys.includes("commandorcontrol") ||
-            keys.includes("ctrl"),
-         meta:
-            keys.includes("command") ||
-            keys.includes("commandorcontrol") ||
-            keys.includes("meta"),
-         alt: keys.includes("alt"),
-         key: keys.find((k) => k.length === 1),
-      };
-   });
+   function closeContextSelector() {
+      contextSelectorOpen = false;
+      isCycling = false;
+      movingStash = null;
+   }
 
    function handleKeydown(e: KeyboardEvent) {
       if (isComposing(e)) return;
-      const { ctrl, meta, alt, key } = switchShortcut;
-      // Only the modifiers the shortcut actually asks for count. Reading e.ctrlKey
-      // unconditionally meant an Alt+P binding still opened the switcher on Ctrl+P.
-      const modifierHeld =
-         (ctrl && e.ctrlKey) || (meta && e.metaKey) || (alt && e.altKey);
-
-      if (modifierHeld && key && e.key.toLowerCase() === key) {
+      if (matchesShortcut(e, switchShortcut)) {
          e.preventDefault();
          if (!contextSelectorOpen) {
             contextSelectorOpen = true;
@@ -458,31 +440,23 @@
             e.preventDefault();
             contextSwitcher?.prev();
          } else if (e.key === "Enter") {
+            // A button that has the focus does what it says. A row is one, too.
+            if ((e.target as Element | null)?.closest?.("button")) return;
             e.preventDefault();
             contextSwitcher?.confirm();
          } else if (e.key === "Escape") {
             e.preventDefault();
-            contextSelectorOpen = false;
-            isCycling = false;
+            closeContextSelector();
          }
       }
    }
 
    function handleKeyup(e: KeyboardEvent) {
       if (!contextSelectorOpen) return;
-      const { ctrl, meta, alt } = switchShortcut;
-
-      // Check if the released key is the significant modifier
-      if (
-         (ctrl && e.key === "Control") ||
-         (meta && e.key === "Meta") ||
-         (alt && e.key === "Alt")
-      ) {
-         // If we were cycling (i.e. pressed shortcut > 1 time), confirm on release
-         if (isCycling) {
-            confirmContextSelection();
-            isCycling = false;
-         }
+      // If we were cycling (i.e. pressed shortcut > 1 time), confirm on release
+      if (isCycling && isHeldWith(e, switchShortcut)) {
+         confirmContextSelection();
+         isCycling = false;
       }
    }
 
@@ -502,9 +476,7 @@
     * key. Editor.svelte resets its own Shift tracking the same way.
     */
    function handleWindowBlur() {
-      if (!isCycling) return;
-      isCycling = false;
-      contextSelectorOpen = false;
+      if (isCycling) closeContextSelector();
    }
 
    // Component instance binding - don't use $state for bind:this
@@ -525,16 +497,21 @@
    function selectContext(ctxId: string, shiftKey = false) {
       if (movingStash) {
          handleMoveStash(movingStash, ctxId, shiftKey);
-         movingStash = null;
       } else {
          settings.autoContextDetection = false;
          settings.activeContextId = ctxId;
          currentContextId = ctxId;
 
          noteContextUse(ctxId);
-         adapter.saveSettings(settings);
+         saveSettings();
       }
-      contextSelectorOpen = false;
+      closeContextSelector();
+   }
+
+   function saveSettings() {
+      adapter
+         .saveSettings(settings)
+         .catch((e) => showError($_("settings.title"), e));
    }
 
    /** So that the switcher can list the contexts by when they were last used. */
@@ -591,7 +568,7 @@
          // Fallback to default if active context is invalid/deleted
          currentContextId = "default";
          settings.activeContextId = "default";
-         adapter.saveSettings(settings);
+         saveSettings();
       }
 
       // The status it reports fills in `settings`, so not before they are here.
@@ -637,7 +614,7 @@
 
       if (gone(settings.activeContextId)) {
          settings.activeContextId = "default";
-         void adapter.saveSettings(settings);
+         saveSettings();
       }
       if (gone(currentContextId)) currentContextId = "default";
    }
@@ -779,17 +756,13 @@
             }}
             onAutoContextToggle={(enabled) => {
                settings.autoContextDetection = enabled;
-               adapter.saveSettings(settings); // Immediate save
+               saveSettings();
             }}
             onManageContexts={() => {
                navigationSource = "Switcher";
                view = "Contexts";
             }}
-            onClose={() => {
-               contextSelectorOpen = false;
-               isCycling = false;
-               movingStash = null;
-            }}
+            onClose={closeContextSelector}
          />
       {/if}
 
@@ -797,7 +770,7 @@
          <Header
             bind:transferMode
             onOpenSettings={() => {
-               contextSelectorOpen = false;
+               closeContextSelector();
                view = "Settings";
             }}
             onContextDetected={noteContextUse}
@@ -916,7 +889,6 @@
                await loadContexts();
                selectContext(id);
                view = "Main";
-               contextSelectorOpen = false;
             }}
          />
       {/if}
