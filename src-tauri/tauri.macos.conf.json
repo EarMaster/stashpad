@@ -16,11 +16,16 @@
         "hiddenTitle": true,
         "trafficLightPosition": {
           "x": 18,
-          "y": 26
+          "y": 27.5
         },
         "transparent": false,
         "shadow": true
       }
     ]
+  },
+  "bundle": {
+    "macOS": {
+      "bundleName": "Stashpad"
+    }
   }
 }

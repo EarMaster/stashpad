@@ -22,7 +22,7 @@ use tauri::menu::Menu;
 // every other platform.
 use active_win_pos_rs::get_active_window;
 #[cfg(target_os = "macos")]
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::Manager;
 
 mod ai;
@@ -288,6 +288,11 @@ pub fn run() {
     let settings_state_for_setup = settings_state.clone();
     let db_state_for_setup = db_state.clone();
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    window_frame::centre_buttons(context.config_mut(), window_frame::macos_version());
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             // Not what they are: after linking, the browser passes the sign-in code here.
@@ -390,13 +395,29 @@ pub fn run() {
                             .id("quit")
                             .accelerator("Cmd+Q")
                             .build(app)?;
-                        let app_submenu = SubmenuBuilder::new(app, "stashpad")
-                            .about(None)
+                        // Named here, because the default for both is the name of the app
+                        // file, which is lower case.
+                        let about_label = match locale.as_deref() {
+                            Some("de") => "Über Stashpad",
+                            Some("zh") => "关于 Stashpad",
+                            _ => "About Stashpad",
+                        };
+                        let about_item = PredefinedMenuItem::about(app, Some(about_label), None)?;
+                        let hide_label = match locale.as_deref() {
+                            Some("de") => "Stashpad ausblenden",
+                            Some("zh") => "隐藏 Stashpad",
+                            _ => "Hide Stashpad",
+                        };
+                        let hide_item = PredefinedMenuItem::hide(app, Some(hide_label))?;
+                        // macOS shows the bundle's name in place of this title, see
+                        // `bundleName` in tauri.macos.conf.json.
+                        let app_submenu = SubmenuBuilder::new(app, "Stashpad")
+                            .item(&about_item)
                             .item(&check_updates_item)
                             .separator()
                             .services()
                             .separator()
-                            .hide()
+                            .item(&hide_item)
                             .hide_others()
                             .show_all()
                             .separator()
@@ -634,7 +655,7 @@ pub fn run() {
         // it: the build succeeds and the hook is simply gone.
         //
         // Anything that needs to happen at startup belongs in that one hook.
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // A drop is the user handing these files over; only they may be read later.
