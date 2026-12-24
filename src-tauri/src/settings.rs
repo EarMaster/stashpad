@@ -206,14 +206,16 @@ pub const MAX_PASTE_AS_ATTACHMENT_THRESHOLD: u32 = 100_000;
 
 /// Validates settings and falls back to defaults for any invalid values.
 /// This ensures robustness against manual edits or corruption of settings.json.
+///
+/// The log names the setting and what it became, never the text that was found: the same file
+/// holds keys, and in a damaged or hand-edited one any of them can be in the wrong place.
 pub fn validate_settings(mut settings: Settings) -> Settings {
     let defaults = Settings::default();
 
     // Validate new_stash_position: must be "top" or "bottom"
     if settings.new_stash_position != "top" && settings.new_stash_position != "bottom" {
         log::warn!(
-            "Invalid new_stash_position '{}', defaulting to '{}'",
-            settings.new_stash_position,
+            "Invalid new_stash_position, defaulting to '{}'",
             defaults.new_stash_position
         );
         settings.new_stash_position = defaults.new_stash_position.clone();
@@ -223,8 +225,7 @@ pub fn validate_settings(mut settings: Settings) -> Settings {
     let valid_strategies = ["never", "on-close", "after-n-days"];
     if !valid_strategies.contains(&settings.clear_completed_strategy.as_str()) {
         log::warn!(
-            "Invalid clear_completed_strategy '{}', defaulting to '{}'",
-            settings.clear_completed_strategy,
+            "Invalid clear_completed_strategy, defaulting to '{}'",
             defaults.clear_completed_strategy
         );
         settings.clear_completed_strategy = defaults.clear_completed_strategy.clone();
@@ -233,7 +234,7 @@ pub fn validate_settings(mut settings: Settings) -> Settings {
     // Validate theme: must be "light", "dark", "system", or None
     if let Some(ref theme) = settings.theme {
         if !["light", "dark", "system"].contains(&theme.as_str()) {
-            log::warn!("Invalid theme '{}', defaulting to None (system)", theme);
+            log::warn!("Invalid theme, defaulting to None (system)");
             settings.theme = None;
         }
     }
