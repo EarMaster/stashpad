@@ -56,6 +56,7 @@
     ExternalLink,
     FileText,
     RefreshCw,
+    Trash2,
     TriangleAlert,
   } from "lucide-svelte";
   import TagBadge from "./TagBadge.svelte";
@@ -138,6 +139,8 @@
   /** Trailing delay for `saveSoon`. Long enough to collapse a typing burst. */
   const SAVE_DEBOUNCE_MS = 400;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What is set works until the next start only. */
+  let saveError = $state("");
 
   // Why the show/hide shortcut is not active. Only what the OS reports is shown: on macOS a
   // combination another app holds registers without complaint, so there is nothing to say.
@@ -159,9 +162,32 @@
       saveTimer = null;
     }
     try {
-      await adapter.saveSettings(settings);
+      const saved = await adapter.saveSettings(settings);
+      if (settings.aiConfig) settings.aiConfig.hasApiKey = saved.hasApiKey;
+      saveError = "";
     } catch (e) {
       log.error("Failed to save settings", e);
+      saveError = errorText(e);
+    }
+  }
+
+  /** An empty field leaves the saved key alone, so removing it takes a step of its own. */
+  async function removeApiKey() {
+    if (!settings.aiConfig) return;
+    // A key typed a moment ago is still waiting to be saved.
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    try {
+      await adapter.removeApiKey();
+      settings.aiConfig.apiKey = "";
+      settings.aiConfig.hasApiKey = false;
+      connectionTestResult = null;
+      saveError = "";
+    } catch (e) {
+      log.error("Failed to remove the API key", e);
+      saveError = errorText(e);
     }
   }
 
@@ -610,6 +636,11 @@
       })}
   />
 
+  {#if saveError}
+    <p role="alert" class="px-4 py-2 text-sm text-destructive bg-destructive/10">
+      {saveError}
+    </p>
+  {/if}
   <div class="flex-1 overflow-y-auto p-4 scrollbar-hide">
     <div class="space-y-6 max-w-2xl mx-auto">
       <!-- Navigation to Contexts -->
@@ -1716,6 +1747,18 @@
                       <Eye size={16} />
                     {/if}
                   </button>
+                  {#if settings.aiConfig?.hasApiKey || settings.aiConfig?.apiKey}
+                    <button
+                      type="button"
+                      class="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-muted transition-colors"
+                      onclick={removeApiKey}
+                      aria-label={$_("settings.aiEnhancement.apiKey.remove")}
+                      title={$_("settings.aiEnhancement.apiKey.remove")}
+                      use:tooltip
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  {/if}
                 </div>
               </div>
 

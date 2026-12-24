@@ -351,11 +351,13 @@ pub async fn save_asset(request: tauri::ipc::Request<'_>) -> Result<Attachment, 
         .map_err(|e| format!("Could not parse asset metadata: {}", e))?;
 
     let data = data.clone();
-    store_asset(meta, move |path| fs::write(path, data)).await
+    let size = data.len() as u64;
+    store_asset(meta, size, move |path| fs::write(path, data)).await
 }
 
-/// Put a file into the cache, at `<context>/<stash>/<name>`. `write` fills in its content.
-async fn store_asset<W>(meta: AssetMeta, write: W) -> Result<Attachment, UiError>
+/// Put a file into the cache, at `<context>/<stash>/<name>`. `write` fills in its content,
+/// which is `size` bytes long.
+async fn store_asset<W>(meta: AssetMeta, size: u64, write: W) -> Result<Attachment, UiError>
 where
     W: FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
 {
@@ -370,6 +372,7 @@ where
         || "unknown_file".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    crate::net::check_attachment_size(&file_name, size)?;
     let folder = get_stash_cache_path(&stash_id, context_id.as_deref());
 
     // Blocking, and an attachment is a whole file: not for an async worker.
@@ -412,13 +415,14 @@ async fn import_asset(
     if !source.exists() {
         return Err("File does not exist".into());
     }
+    let size = fs::metadata(&source).map_err(|e| e.to_string())?.len();
     let meta = AssetMeta {
         name: source.to_string_lossy().into_owned(),
         context_id,
         stash_id,
         syntax,
     };
-    store_asset(meta, move |path| fs::copy(&source, path).map(|_| ())).await
+    store_asset(meta, size, move |path| fs::copy(&source, path).map(|_| ())).await
 }
 
 /// Add a dropped or picked file to what is in the editor.
@@ -585,6 +589,19 @@ fn read_file_for_preview_blocking(path: String) -> Result<crate::models::FilePre
     build_file_preview(file_path)
 }
 
+/// The most of a text file a preview shows, and the largest image it does.
+const MAX_PREVIEW_TEXT_BYTES: u64 = 10 * 1024;
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The start of a file, without reading the rest: a preview is of any file in a project folder,
+/// and those can be gigabytes.
+fn read_up_to(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(limit).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// The preview of a file the caller has already decided may be read.
 ///
 /// Shared by attachments, which are gated to the cache directory above, and by `@path`
@@ -658,36 +675,29 @@ pub(crate) fn build_file_preview(
         _ => ("unsupported", "application/octet-stream"),
     };
 
+    // An image goes to the interface whole, as text. A huge one is named instead of shown.
+    let file_type = if file_type == "image" && file_size > MAX_PREVIEW_IMAGE_BYTES {
+        "unsupported"
+    } else {
+        file_type
+    };
+
     let content = match file_type {
         "image" => {
-            // Read image and convert to base64
-            match fs::read(file_path) {
-                Ok(data) => {
-                    use base64::{engine::general_purpose, Engine as _};
-                    let b64 = general_purpose::STANDARD.encode(&data);
-                    format!("data:{};base64,{}", mime_type, b64)
-                }
-                Err(e) => return Err(format!("Failed to read image: {}", e).into()),
-            }
+            use base64::{engine::general_purpose, Engine as _};
+            let data = read_up_to(file_path, MAX_PREVIEW_IMAGE_BYTES)
+                .map_err(|e| format!("Failed to read image: {}", e))?;
+            let b64 = general_purpose::STANDARD.encode(&data);
+            format!("data:{};base64,{}", mime_type, b64)
         }
         "video" => {
             // For videos, return the file path - frontend will convert to asset URL
             file_path.to_string_lossy().into_owned()
         }
         "text" => {
-            // Read text file content (limit to 10KB for preview)
-            match fs::read(file_path) {
-                Ok(data) => {
-                    let max_size = 10 * 1024; // 10KB
-                    let truncated = if data.len() > max_size {
-                        &data[..max_size]
-                    } else {
-                        &data
-                    };
-                    String::from_utf8_lossy(truncated).into_owned()
-                }
-                Err(e) => return Err(format!("Failed to read file: {}", e).into()),
-            }
+            let data = read_up_to(file_path, MAX_PREVIEW_TEXT_BYTES)
+                .map_err(|e| format!("Failed to read file: {}", e))?;
+            String::from_utf8_lossy(&data).into_owned()
         }
         _ => String::new(),
     };
@@ -783,5 +793,29 @@ mod reference_cleanup_tests {
             )
             .unwrap();
         assert_eq!(clearable(&db), vec![B.to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_reads_no_more_than_it_shows() {
+        let folder = tempfile::tempdir().unwrap();
+        let text = folder.path().join("dump.sql");
+        fs::write(&text, "a".repeat(50_000)).unwrap();
+        let preview = build_file_preview(&text).unwrap();
+        assert_eq!(preview.content.len() as u64, MAX_PREVIEW_TEXT_BYTES);
+        assert_eq!(preview.file_size, 50_000);
+
+        let image = folder.path().join("scan.png");
+        let file = fs::File::create(&image).unwrap();
+        file.set_len(MAX_PREVIEW_IMAGE_BYTES + 1).unwrap();
+        let preview = build_file_preview(&image).unwrap();
+        assert_eq!(preview.file_type, "unsupported");
+        assert_eq!(preview.content, "");
+        file.set_len(3).unwrap();
+        assert_eq!(build_file_preview(&image).unwrap().file_type, "image");
     }
 }

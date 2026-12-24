@@ -3285,10 +3285,11 @@ mod tests {
             .execute_batch("PRAGMA foreign_keys = ON;")
             .expect("enable foreign keys");
 
-        let mut stash = stash_with_updated_at("s-att", "has a file", Some(1_700_000_000));
+        let id = "00000000-0000-4000-8000-0000000000e1";
+        let mut stash = stash_with_updated_at(id, "has a file", Some(1_700_000_000));
         stash.attachments = vec![Attachment {
-            id: "att-1".to_string(),
-            stash_id: "s-att".to_string(),
+            id: "00000000-0000-4000-8000-0000000000e2".to_string(),
+            stash_id: id.to_string(),
             file_path: "/cache/ctx/s-att/shot.png".to_string(),
             file_name: "shot.png".to_string(),
             file_size: 123,
@@ -3300,34 +3301,34 @@ mod tests {
         db.save_stash(&stash, None, WriteOrigin::LocalEdit)
             .expect("save should succeed");
 
-        let count: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM attachments WHERE stash_id = 's-att'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1, "attachment should exist after the local save");
+        let count = |db: &DbManager| -> i64 {
+            let sql = "SELECT COUNT(*) FROM attachments WHERE stash_id = ?1";
+            db.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(
+            count(&db),
+            1,
+            "attachment should exist after the local save"
+        );
 
         // Now the server echoes the stash back with no attachments, as it does until the
         // upload is confirmed.
         let mut from_server = stash.clone();
         from_server.attachments = vec![];
-        from_server.content = "has a file".to_string();
+        from_server.content = "changed elsewhere".to_string();
+        from_server.updated_at = Some(crate::time::now_ts() + 60);
         db.import_stashes(&vec![from_server])
             .expect("import should succeed");
+        let stored = db.get_stash(id).unwrap().unwrap();
+        assert_eq!(stored.content, "changed elsewhere", "it was imported");
 
-        let count: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM attachments WHERE stash_id = 's-att'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let count = |db: &DbManager| -> i64 {
+            let sql = "SELECT COUNT(*) FROM attachments WHERE stash_id = ?1";
+            db.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+        };
         assert_eq!(
-            count, 1,
+            count(&db),
+            1,
             "importing a stash whose server copy lists no attachments must not delete them"
         );
     }
@@ -3338,10 +3339,11 @@ mod tests {
         // real path would strand a file the device already holds on disk.
         let mut db = create_test_db();
 
-        let mut stash = stash_with_updated_at("s-path", "content", Some(1_700_000_000));
+        let id = "00000000-0000-4000-8000-0000000000e3";
+        let mut stash = stash_with_updated_at(id, "content", Some(1_700_000_000));
         stash.attachments = vec![Attachment {
-            id: "att-2".to_string(),
-            stash_id: "s-path".to_string(),
+            id: "00000000-0000-4000-8000-0000000000e4".to_string(),
+            stash_id: id.to_string(),
             file_path: "/cache/ctx/s-path/real.png".to_string(),
             file_name: "real.png".to_string(),
             file_size: 10,
@@ -3355,14 +3357,18 @@ mod tests {
         // Same attachment arriving from the server, with no path.
         let mut from_server = stash.clone();
         from_server.attachments[0].file_path = String::new();
+        from_server.content = "changed elsewhere".to_string();
+        from_server.updated_at = Some(crate::time::now_ts() + 60);
         db.import_stashes(&vec![from_server])
             .expect("import should succeed");
+        let stored = db.get_stash(id).unwrap().unwrap();
+        assert_eq!(stored.content, "changed elsewhere", "it was imported");
 
         let path: String = db
             .conn
             .query_row(
-                "SELECT file_path FROM attachments WHERE id = 'att-2'",
-                [],
+                "SELECT file_path FROM attachments WHERE stash_id = ?1",
+                [id],
                 |r| r.get(0),
             )
             .unwrap();

@@ -16,9 +16,28 @@
 
 use std::time::Duration;
 
+use crate::uierror::UiError;
+
 /// Largest file that can be an attachment. In step with `MAX_ATTACHMENT_BYTES` in
 /// `cloud/src/routes/attachments.rs`, which refuses anything larger.
 pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Refuse a file the cloud would refuse, before anything is copied or read.
+///
+/// The one limit there is, for every way a file comes in. There used to be another behind the
+/// button of a stash, so the same file was turned down or accepted depending on how it came,
+/// and one that was too large was read, encrypted and refused by the server again and again.
+pub fn check_attachment_size(name: &str, bytes: u64) -> Result<(), UiError> {
+    if bytes <= MAX_ATTACHMENT_BYTES {
+        return Ok(());
+    }
+    let limit = format!("{} MB", MAX_ATTACHMENT_BYTES / 1024 / 1024);
+    Err(UiError::with_values(
+        "attachment.too_large",
+        format!("{} is too large. A file can have up to {}.", name, limit),
+        [("name", name.to_string()), ("limit", limit)],
+    ))
+}
 
 /// How much longer than the file an encrypted one may be.
 pub const SEAL_OVERHEAD: u64 = 64 * 1024;
@@ -62,6 +81,14 @@ pub fn describe(error: reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_the_cloud_would_refuse_is_refused_here() {
+        assert!(check_attachment_size("a.mp4", MAX_ATTACHMENT_BYTES).is_ok());
+        let error = check_attachment_size("a.mp4", MAX_ATTACHMENT_BYTES + 1).unwrap_err();
+        assert_eq!(error.code, "attachment.too_large");
+        assert_eq!(error.values.unwrap()["limit"], "256 MB");
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

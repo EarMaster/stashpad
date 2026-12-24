@@ -772,15 +772,17 @@ fn normalise(content: &str) -> String {
 
 /// Jaccard similarity over word sets - the same measure the webview used, moved here
 /// because it is quadratic in the number of stashes and was running on the UI thread.
-fn similarity(a: &str, b: &str) -> f64 {
-    let words_a: HashSet<&str> = a.split_whitespace().collect();
-    let words_b: HashSet<&str> = b.split_whitespace().collect();
-
-    let union = words_a.union(&words_b).count();
+fn similarity(a: &HashSet<&str>, b: &HashSet<&str>) -> f64 {
+    let shared = a.intersection(b).count();
+    let union = a.len() + b.len() - shared;
     if union == 0 {
         return 0.0;
     }
-    words_a.intersection(&words_b).count() as f64 / union as f64
+    shared as f64 / union as f64
+}
+
+fn words(text: &str) -> HashSet<&str> {
+    text.split_whitespace().collect()
 }
 
 fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> {
@@ -789,6 +791,8 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
         .map(|s| normalise(&s.content))
         .filter(|s| !s.is_empty())
         .collect();
+    // Once for each, not once for each pair.
+    let existing_words: Vec<HashSet<&str>> = existing_norm.iter().map(|s| words(s)).collect();
 
     parsed
         .iter()
@@ -797,9 +801,10 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
             if norm.is_empty() {
                 return false;
             }
-            existing_norm
+            let own_words = words(&norm);
+            existing_words
                 .iter()
-                .any(|other| *other == norm || similarity(&norm, other) > DUPLICATE_THRESHOLD)
+                .any(|other| similarity(&own_words, other) > DUPLICATE_THRESHOLD)
         })
         .map(|s| s.id.clone())
         .collect()
@@ -811,6 +816,37 @@ fn find_duplicates(parsed: &[StashItem], existing: &[StashItem]) -> Vec<String> 
 
 fn transfer_temp_root() -> PathBuf {
     get_app_dir().join("transfer")
+}
+
+/// Remove what imports have left behind: one that was under way when the app ended, or one an
+/// earlier version broke off. Only at startup, when none can be running.
+pub fn clear_leftovers() {
+    match fs::remove_dir_all(transfer_temp_root()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!("Could not remove the files of earlier imports: {}", e);
+        }
+        _ => {}
+    }
+}
+
+/// How much an archive may unpack to, so that a small one cannot fill the disk while it is
+/// only being looked at.
+struct ExtractLimits {
+    entries: usize,
+    bytes: u64,
+    /// For one file. A larger one is left out, and the preview names it.
+    file: u64,
+}
+
+impl ExtractLimits {
+    /// Text becomes a tenth of its size at best, and everything else hardly shrinks.
+    fn for_archive(size: u64) -> Self {
+        Self {
+            entries: 50_000,
+            bytes: size.saturating_mul(20).saturating_add(1024 * 1024 * 1024),
+            file: crate::net::MAX_ATTACHMENT_BYTES,
+        }
+    }
 }
 
 /// Reject an archive entry whose name would escape the directory it is extracted into.
@@ -1037,25 +1073,6 @@ pub async fn read_import_archive(
         .map(|e| e.eq_ignore_ascii_case("zip"))
         .unwrap_or(false);
 
-    // Inflating the archive to disk is blocking work, so it runs on the blocking pool.
-    let extract_dir = temp_dir.clone();
-    let markdown = tauri::async_runtime::spawn_blocking(move || -> Result<String, UiError> {
-        fs::create_dir_all(&extract_dir).map_err(|e| format!("Failed to prepare import: {}", e))?;
-        if is_zip {
-            extract_archive(&source, &extract_dir)
-        } else {
-            fs::read_to_string(&source)
-                .map_err(|e| format!("Failed to read file: {}", e))
-                .map_err(UiError::from)
-        }
-    })
-    .await
-    .map_err(|e| format!("Import task failed: {}", e))??;
-
-    let mut parsed = parse_markdown(&markdown, &context_id);
-    parsed.metadata.project_folder =
-        crate::project_folders::remember_import_folder(&token, parsed.metadata.project_folder);
-
     let existing = {
         let db = state.lock_db();
         db.get_stashes()
@@ -1065,7 +1082,33 @@ pub async fn read_import_archive(
             .collect::<Vec<_>>()
     };
 
-    let duplicate_ids = find_duplicates(&parsed.stashes, &existing);
+    // Inflating the archive to disk and comparing every stash with every other is blocking
+    // work, so it runs on the blocking pool.
+    let extract_dir = temp_dir.clone();
+    let (mut parsed, duplicate_ids) = crate::utils::run_blocking(move || {
+        let read = || {
+            fs::create_dir_all(&extract_dir)
+                .map_err(|e| format!("Failed to prepare import: {}", e))?;
+            let size = fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+            if is_zip {
+                let limits = ExtractLimits::for_archive(size);
+                return extract_archive(&source, &extract_dir, &limits);
+            }
+            crate::net::check_attachment_size(&display_name(&source), size)?;
+            fs::read_to_string(&source).map_err(|e| format!("Failed to read file: {}", e).into())
+        };
+        // Whatever was unpacked before it went wrong is of no use to anyone.
+        let markdown: String = read().inspect_err(|_: &UiError| {
+            let _ = fs::remove_dir_all(&extract_dir);
+        })?;
+        let parsed = parse_markdown(&markdown, &context_id);
+        let duplicate_ids = find_duplicates(&parsed.stashes, &existing);
+        Ok((parsed, duplicate_ids))
+    })
+    .await?;
+
+    parsed.metadata.project_folder =
+        crate::project_folders::remember_import_folder(&token, parsed.metadata.project_folder);
 
     let missing_attachments = parsed
         .stashes
@@ -1086,13 +1129,29 @@ pub async fn read_import_archive(
     })
 }
 
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Unpack a zip into `dest`, returning the markdown document it carried.
-fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
+fn extract_archive(source: &Path, dest: &Path, limits: &ExtractLimits) -> Result<String, UiError> {
     let file = fs::File::open(source).map_err(|e| format!("Failed to open archive: {}", e))?;
     let mut zip =
         zip::ZipArchive::new(file).map_err(|e| format!("Not a readable archive: {}", e))?;
 
     let mut markdown: Option<String> = None;
+    let too_much = || {
+        UiError::new(
+            "transfer.archive_too_large",
+            "This archive unpacks to more than Stashpad accepts",
+        )
+    };
+    if zip.len() > limits.entries {
+        return Err(too_much());
+    }
+    let mut left = limits.bytes;
 
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -1106,10 +1165,17 @@ fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
         }
 
         if name.ends_with(".md") && markdown.is_none() {
+            // What comes out counts, not the size the archive claims.
             let mut text = String::new();
-            entry
+            let read = (&mut entry)
+                .take(limits.file.min(left) + 1)
                 .read_to_string(&mut text)
-                .map_err(|e| format!("Failed to read {}: {}", name, e))?;
+                .map_err(|e| format!("Failed to read {}: {}", name, e))?
+                as u64;
+            if read > limits.file.min(left) {
+                return Err(too_much());
+            }
+            left -= read;
             markdown = Some(text);
             continue;
         }
@@ -1128,7 +1194,20 @@ fn extract_archive(source: &Path, dest: &Path) -> Result<String, UiError> {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        let allowed = limits.file.min(left);
+        let written = std::io::copy(&mut (&mut entry).take(allowed + 1), &mut out)
+            .map_err(|e| e.to_string())?;
+        if written <= allowed {
+            left -= written;
+            continue;
+        }
+        if allowed < limits.file {
+            return Err(too_much());
+        }
+        log::warn!("[Import] leaving out a file of the archive that is too large to be attached");
+        drop(out);
+        fs::remove_file(&target).map_err(|e| e.to_string())?;
+        left = left.saturating_sub(written);
     }
 
     markdown
@@ -1751,6 +1830,38 @@ old
 
         let dupes = find_duplicates(&incoming, &existing);
         assert_eq!(dupes, vec!["i1".to_string()]);
+    }
+
+    #[test]
+    fn an_archive_cannot_unpack_to_more_than_it_may() {
+        let folder = tempfile::tempdir().unwrap();
+        let big = folder.path().join("big.bin");
+        fs::write(&big, vec![0u8; 5_000]).unwrap();
+        let archive = folder.path().join("export.zip");
+        let entry = |n: u32| {
+            let name = format!("{ATTACHMENTS_DIR}/{n}.bin");
+            (big.to_string_lossy().into_owned(), name)
+        };
+        write_zip(&archive, "# doc", &[entry(1), entry(2)]).unwrap();
+        let unpack = |entries, bytes, file| {
+            let dest = tempfile::tempdir().unwrap();
+            let limits = ExtractLimits {
+                entries,
+                bytes,
+                file,
+            };
+            extract_archive(&archive, dest.path(), &limits).map(|_| {
+                fs::read_dir(dest.path().join(ATTACHMENTS_DIR))
+                    .unwrap()
+                    .count()
+            })
+        };
+        assert_eq!(unpack(3, 20_000, 5_000).unwrap(), 2);
+        for refused in [unpack(2, 20_000, 5_000), unpack(3, 7_000, 5_000)] {
+            assert_eq!(refused.unwrap_err().code, "transfer.archive_too_large");
+        }
+        // One that is too large to be attached does not take the rest down with it.
+        assert_eq!(unpack(3, 20_000, 4_999).unwrap(), 0);
     }
 
     #[test]

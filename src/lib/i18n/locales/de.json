@@ -159,7 +159,8 @@
         "description": "Dein API-Schlüssel (optional)",
         "show": "API-Schlüssel anzeigen",
         "hide": "API-Schlüssel verbergen",
-        "savedPlaceholder": "Gespeichert - zum Ersetzen eintippen"
+        "savedPlaceholder": "Gespeichert - zum Ersetzen eintippen",
+        "remove": "Gespeicherten API-Schlüssel entfernen"
       },
       "model": {
         "label": "Modellname",
@@ -539,9 +540,6 @@
     "deleteStashConfirm": "Diesen Stash löschen?",
     "shiftClickDelete": "Umschalt+Klick zum Überspringen der Bestätigung",
     "dragToReorder": "Zum Neuordnen ziehen",
-    "limitExceeded": "Limit überschritten",
-    "fileTooLarge": "Datei zu groß. Maximale Größe ist {limit}.",
-    "stashSizeExceeded": "Gesamtgröße des Stashes ({limit}) überschritten.",
     "enhanceWithAI": "Mit KI verbessern",
     "enhancing": "Wird verbessert…",
     "enhanceError": "Verbesserung fehlgeschlagen: {error}",
@@ -670,7 +668,8 @@
       "recovery_code_wrong_account": "Dieser Wiederherstellungscode gehört nicht zu diesem Konto."
     },
     "transfer": {
-      "attachments_missing": "{count} Anhang/Anhänge liegen nicht auf diesem Gerät und konnten nicht geladen werden: {names}"
+      "attachments_missing": "{count} Anhang/Anhänge liegen nicht auf diesem Gerät und konnten nicht geladen werden: {names}",
+      "archive_too_large": "Dieses Archiv enthält entpackt mehr, als Stashpad annimmt, und wurde nicht geöffnet."
     },
     "localkey": {
       "passphrase_empty": "Die Passphrase darf nicht leer sein.",
@@ -696,6 +695,13 @@
     },
     "ai": {
       "cut_off": "Der KI-Anbieter hat aufgehört, bevor der Text fertig war, weil er zu lang wurde. Es wurde nichts geändert."
+    },
+    "attachment": {
+      "too_large": "{name} ist zu groß. Eine Datei darf höchstens {limit} haben."
+    },
+    "settings": {
+      "not_saved": "Deine Änderung gilt jetzt, konnte aber nicht gespeichert werden und ist nach einem Neustart weg: {reason}",
+      "key_not_removed": "Der Schlüssel ließ sich nicht aus dem Schlüsselspeicher dieses Computers entfernen. Versuch es noch einmal."
     }
   },
   "fileRef": {

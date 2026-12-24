@@ -688,24 +688,22 @@ fn seal_field(
         // as an empty one and must not become a blob.
         return Ok(());
     };
-    if envelope::is_envelope(plaintext) {
-        // Already sealed - a record that came from another device and is being pushed back
-        // unchanged. Sealing twice would nest one envelope inside another.
+    let binding = Binding {
+        user_id: &held.user_id,
+        kind,
+        record_id,
+        field: which,
+        epoch: held.epoch,
+    };
+    // Already sealed, and so left alone: only what opens as this field of this record. A note
+    // may well begin like an envelope, one pasted from a log for example, and going by how it
+    // begins sent such a note out readable.
+    if envelope::open(&held.key, held.epoch, plaintext, &binding).is_ok() {
         return Ok(());
     }
 
-    let sealed = envelope::seal(
-        &held.key,
-        plaintext,
-        &Binding {
-            user_id: &held.user_id,
-            kind,
-            record_id,
-            field: which,
-            epoch: held.epoch,
-        },
-    )
-    .map_err(|e| format!("could not encrypt {}: {:?}", field, e))?;
+    let sealed = envelope::seal(&held.key, plaintext, &binding)
+        .map_err(|e| format!("could not encrypt {}: {:?}", field, e))?;
 
     record[field] = serde_json::Value::String(sealed);
     Ok(())
@@ -1145,6 +1143,35 @@ mod tests {
 
             seal_stash_payload(&mut payload, USER).expect("second");
             assert_eq!(payload["stashes"][0]["content"], once);
+        });
+    }
+
+    /// One pasted from a log, with notes under it: it begins like an envelope and is none.
+    #[test]
+    fn a_note_that_begins_like_an_envelope_is_sealed() {
+        with_key(|| {
+            let elsewhere = envelope::seal(
+                &[1u8; 32],
+                "x",
+                &Binding {
+                    user_id: USER,
+                    kind: Kind::Stash,
+                    record_id: "1",
+                    field: Field::Content,
+                    epoch: 1,
+                },
+            )
+            .unwrap();
+            for note in [elsewhere.clone(), format!("{elsewhere}\nwhat is this?")] {
+                let mut payload = stash_payload();
+                payload["stashes"][0]["content"] = serde_json::json!(note);
+                seal_stash_payload(&mut payload, USER).unwrap();
+                let sent = payload["stashes"][0]["content"].as_str().unwrap();
+                assert!(!sent.contains(&elsewhere), "it left readable");
+                let mut body = serde_json::json!({ "synced": payload["stashes"].clone() });
+                assert!(open_stash_response(&mut body, USER).is_empty());
+                assert_eq!(body["synced"][0]["content"], note);
+            }
         });
     }
 

@@ -159,7 +159,8 @@
         "description": "Your API key (optional)",
         "show": "Show API key",
         "hide": "Hide API key",
-        "savedPlaceholder": "Saved - type to replace"
+        "savedPlaceholder": "Saved - type to replace",
+        "remove": "Remove the saved API key"
       },
       "model": {
         "label": "Model Name",
@@ -539,9 +540,6 @@
     "deleteStashConfirm": "Delete this stash?",
     "shiftClickDelete": "Shift+Click to skip confirmation",
     "dragToReorder": "Drag to reorder",
-    "limitExceeded": "Limit Exceeded",
-    "fileTooLarge": "File too large. Maximum size is {limit}.",
-    "stashSizeExceeded": "Total stash size limit ({limit}) exceeded.",
     "enhanceWithAI": "Enhance with AI",
     "enhancing": "Enhancing…",
     "enhanceError": "Failed to enhance: {error}",
@@ -670,7 +668,8 @@
       "recovery_code_wrong_account": "That recovery code does not belong to this account."
     },
     "transfer": {
-      "attachments_missing": "{count} attachment(s) are not on this device and could not be fetched: {names}"
+      "attachments_missing": "{count} attachment(s) are not on this device and could not be fetched: {names}",
+      "archive_too_large": "This archive unpacks to more than Stashpad accepts, so it was not opened."
     },
     "localkey": {
       "passphrase_empty": "The passphrase cannot be empty.",
@@ -696,6 +695,13 @@
     },
     "ai": {
       "cut_off": "The AI provider stopped before the text was finished, because it became too long. Nothing was changed."
+    },
+    "attachment": {
+      "too_large": "{name} is too large. A file can have up to {limit}."
+    },
+    "settings": {
+      "not_saved": "Your change works for now but could not be saved, so it will be gone after a restart: {reason}",
+      "key_not_removed": "The key could not be removed from this computer's credential store. Try again."
     }
   },
   "fileRef": {

@@ -61,6 +61,8 @@
     let duplicateIds = $state<Set<string>>(new Set());
     /** Handle for the files Rust extracted; released on commit or on close. */
     let importToken = $state<string | null>(null);
+    /** Counts the archives read, so that one that arrives after closing is recognised. */
+    let readings = 0;
     /** Headings whose date could not be read; those stashes fall back to now. */
     let unreadableDates = $state(0);
     /** Attachments the document links to that the archive does not hold. */
@@ -76,6 +78,8 @@
 
     // Metadata conflict state
     let importedMetadata = $state<Metadata | null>(null);
+    /** What the user takes over from the archive into the context itself. */
+    let changes: Metadata = {};
     let metadataConflict = $state<{
         name: boolean;
         description: boolean;
@@ -109,6 +113,7 @@
             importedFileName = "";
             isDragging = false;
             importedMetadata = null;
+            changes = {};
             conflictDialogOpen = false;
         } else if (hasOpened) {
             // Ensure parent state is synchronized when dialog is closed/dismissed
@@ -215,6 +220,9 @@
      * Load and parse a file from a path
      */
     async function loadFromPath(filePath: string) {
+        // One chosen earlier has unpacked its files already.
+        discardImport();
+        const reading = ++readings;
         isParsing = true;
         errorMessage = "";
         try {
@@ -225,6 +233,11 @@
             // the archive on the UI thread and comparing every parsed stash against
             // every existing one in JavaScript.
             const preview = await adapter.readImportArchive(filePath, context.id);
+            if (reading !== readings) {
+                // Closed in the meantime.
+                void adapter.discardImport(preview.token);
+                return;
+            }
 
             parsedStashes = preview.stashes;
             duplicateIds = new Set(preview.duplicateIds);
@@ -244,6 +257,8 @@
             // Check for metadata conflicts
             if (metadata) {
                 importedMetadata = metadata;
+                changes = {};
+                conflictChoices = { name: "current", description: "current", rules: "current" };
                 const hasConflicts = detectMetadataConflicts(metadata);
 
                 if (hasConflicts) {
@@ -273,9 +288,11 @@
             step = "preview";
         } catch (e) {
             log.error("Failed to parse file:", e);
-            errorMessage = errorText(e, $_("contexts.importDialog.readFailed"));
+            if (reading === readings) {
+                errorMessage = errorText(e, $_("contexts.importDialog.readFailed"));
+            }
         } finally {
-            isParsing = false;
+            if (reading === readings) isParsing = false;
         }
     }
 
@@ -315,22 +332,17 @@
     function resolveConflictAndImport() {
         if (!importedMetadata) return;
 
-        // Apply choices to a temporary resolved state or directly modify context if we want to preview it?
-        // We will store the pending context updates and apply them during the final import save.
-        // For now, let's just update the context object in memory so the UI reflects it (e.g. title)
-        // and we will save it to persistence in handleImport.
-
+        // Kept here until the import has gone through. The context belongs to the list behind
+        // this dialog: changed right away, it stayed changed when the import was called off.
+        changes = {};
         if (conflictChoices.name === "imported" && importedMetadata.name) {
-            context.name = importedMetadata.name;
+            changes.name = importedMetadata.name;
         }
-        if (
-            conflictChoices.description === "imported" &&
-            importedMetadata.description
-        ) {
-            context.description = importedMetadata.description;
+        if (conflictChoices.description === "imported") {
+            changes.description = importedMetadata.description ?? "";
         }
         if (conflictChoices.rules === "imported" && importedMetadata.rules) {
-            context.rules = importedMetadata.rules;
+            changes.rules = importedMetadata.rules;
         }
 
         conflictDialogOpen = false;
@@ -376,18 +388,16 @@
         isImporting = true;
         errorMessage = "";
         try {
-            // The conflict dialog may have edited the context in memory.
-            if (importedMetadata) {
-                await adapter.updateContext(context);
-            }
-
             await adapter.commitImport(context.id, selectedStashes, importToken);
             importToken = null;
+            if (Object.keys(changes).length > 0) {
+                await adapter.updateContext({ ...$state.snapshot(context), ...changes });
+            }
             // The import links the archive's project folder when it exists here.
             await loadContextFolders(true);
 
             onImportComplete();
-            handleClose();
+            open = false;
         } catch (e) {
             log.error("Import failed:", e);
             errorMessage = errorText(e, $_("contexts.importDialog.importFailed"));
@@ -425,12 +435,19 @@
      * Handle dialog close
      */
     function handleClose() {
-        // An abandoned import leaves its extracted files behind otherwise.
-        if (importToken) {
-            void adapter.discardImport(importToken);
-            importToken = null;
-        }
+        // The files are being copied from where they were unpacked. Closing removes that, and
+        // the stashes came in without the ones that were still to come.
+        if (isImporting) return;
+        readings++;
+        discardImport();
         open = false;
+    }
+
+    /** An abandoned import leaves its extracted files behind otherwise. */
+    function discardImport() {
+        if (!importToken) return;
+        void adapter.discardImport(importToken);
+        importToken = null;
     }
 
     /**
@@ -783,6 +800,7 @@
                                 type="button"
                                 class="px-3 py-2 text-sm font-medium hover:bg-muted rounded-md transition-colors"
                                 onclick={handleClose}
+                                disabled={isImporting}
                             >
                                 {$_("common.cancel")}
                             </button>

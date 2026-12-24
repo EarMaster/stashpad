@@ -12,18 +12,6 @@
 // See the GNU Affero General Public License for more details.
 
 /**
- * Attachment size limits in bytes.
- */
-export const ATTACHMENT_SIZE_LIMITS = {
-    /** Maximum size for a single attachment (20 MB) */
-    MAX_SINGLE_FILE: 20 * 1024 * 1024,
-    /** Maximum total size for all attachments in a stash (100 MB) */
-    MAX_STASH_TOTAL: 100 * 1024 * 1024,
-    /** Maximum total size for all attachments in a context (2 GB) */
-    MAX_CONTEXT_TOTAL: 2 * 1024 * 1024 * 1024,
-} as const;
-
-/**
  * Format bytes as human readable string with locale-aware number formatting.
  *
  * @param bytes - The number of bytes to format
@@ -54,29 +42,4 @@ export function calculateTotalAttachmentSize(
     attachments: { fileSize: number }[],
 ): number {
     return attachments.reduce((sum, a) => sum + (a.fileSize || 0), 0);
-}
-
-/**
- * Check if adding a file would exceed size limits.
- *
- * @param fileSize - Size of the file to add
- * @param currentTotal - Current total size of attachments in stash
- * @returns Object indicating if limits are exceeded
- */
-export function checkAttachmentSizeLimits(
-    fileSize: number,
-    currentTotal: number,
-): {
-    exceedsSingleLimit: boolean;
-    exceedsStashLimit: boolean;
-    singleLimitBytes: number;
-    stashLimitBytes: number;
-} {
-    return {
-        exceedsSingleLimit: fileSize > ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE,
-        exceedsStashLimit:
-            currentTotal + fileSize > ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL,
-        singleLimitBytes: ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE,
-        stashLimitBytes: ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL,
-    };
 }

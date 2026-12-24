@@ -197,6 +197,10 @@ pub struct Settings {
     /// Whether the periodic background update check runs at all.
     #[serde(default = "default_auto_update_checks")]
     pub auto_update_checks: bool,
+    /// The user chose to work without a passphrase on a machine that has no credential store,
+    /// and is not to be asked at every start. Written by `localkey.rs` only.
+    #[serde(default)]
+    pub local_key_declined: bool,
 }
 
 /// Cloud sync configuration
@@ -351,6 +355,7 @@ impl Default for Settings {
             dismissed_update_version: None,
             update_remind_after: None,
             auto_update_checks: default_auto_update_checks(),
+            local_key_declined: false,
         }
     }
 }

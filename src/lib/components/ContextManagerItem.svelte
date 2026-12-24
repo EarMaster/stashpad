@@ -19,7 +19,7 @@
         Unlink,
         Sparkles,
     } from "lucide-svelte";
-    import { formatBytes, ATTACHMENT_SIZE_LIMITS } from "$lib/utils/format";
+    import { formatBytes } from "$lib/utils/format";
     import { getRelativeTime } from "$lib/utils/date";
     import ActionButton from "./ActionButton.svelte";
     import { tooltip } from "$lib/actions/tooltip";
@@ -557,10 +557,7 @@
         </div>
         <div class="flex items-center gap-1.5">
             <span class="font-medium">
-                {formatBytes(stats.size, $locale || "en")} / {formatBytes(
-                    ATTACHMENT_SIZE_LIMITS.MAX_CONTEXT_TOTAL,
-                    $locale || "en",
-                )}
+                {formatBytes(stats.size, $locale || "en")}
             </span>
             <span class="opacity-70">{$_("contexts.stats.used")}</span>
         </div>

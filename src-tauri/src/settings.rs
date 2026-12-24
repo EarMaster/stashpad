@@ -20,7 +20,7 @@ use crate::localkey;
 use crate::models::{CloudConfig, Settings};
 use crate::state::{lock_or_recover, SettingsState};
 use crate::uierror::UiError;
-use crate::utils::{get_app_dir, write_private};
+use crate::utils::{get_app_dir, run_blocking, write_private};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -123,7 +123,11 @@ fn read_settings_file(path: &Path) -> StoredSettings {
 }
 
 pub fn load_settings_from_disk() -> Settings {
-    let mut settings = match read_settings_file(&get_settings_path()) {
+    load_from(&get_settings_path())
+}
+
+fn load_from(path: &Path) -> Settings {
+    let mut settings = match read_settings_file(path) {
         StoredSettings::Found(settings) => *settings,
         StoredSettings::Missing | StoredSettings::Damaged => {
             return validate_settings(Settings::default())
@@ -402,9 +406,12 @@ static SAVING: Mutex<()> = Mutex::new(());
 /// Blocking: touches the OS credential store and the filesystem. Callers running on
 /// the async runtime must go through [`persist_settings_off_thread`] instead, or they
 /// park a Tokio worker.
-pub fn persist_settings_to_disk(state: &SettingsState) {
+pub fn persist_settings_to_disk(state: &SettingsState) -> Result<(), UiError> {
+    persist_to(&get_settings_path(), state)
+}
+
+fn persist_to(path: &Path, state: &SettingsState) -> Result<(), UiError> {
     let _saving = lock_or_recover(&SAVING);
-    let path = get_settings_path();
     let mut settings_to_save = state.lock_settings().clone();
 
     // Handle API key storage - try keychain first, fallback to encryption
@@ -439,22 +446,30 @@ pub fn persist_settings_to_disk(state: &SettingsState) {
     // sealed stays in it. Every sync saves the settings, and one that ran behind the prompt
     // used to empty both.
     if localkey::status() == localkey::LocalKeyStatus::Locked {
-        if let StoredSettings::Found(stored) = read_settings_file(&path) {
+        if let StoredSettings::Found(stored) = read_settings_file(path) {
             take_secrets(&mut settings_to_save, &stored);
         }
     }
 
     if UNREAD_FILE.load(Ordering::Relaxed) {
-        if !put_aside(&path) {
-            return;
-        }
+        put_aside(path).map_err(not_saved)?;
         UNREAD_FILE.store(false, Ordering::Relaxed);
     }
-    write_settings_file(&path, &settings_to_save);
+    write_settings_file(path, &settings_to_save)
 }
 
-/// Keep the file nobody could read at startup. Whether it is out of the way now.
-fn put_aside(path: &Path) -> bool {
+/// What the interface is told when a change works now and will be gone at the next start.
+fn not_saved(e: impl std::fmt::Display) -> UiError {
+    log::error!("Failed to write settings: {}", e);
+    UiError::with_values(
+        "settings.not_saved",
+        format!("The settings could not be saved: {}", e),
+        [("reason", e.to_string())],
+    )
+}
+
+/// Keep the file nobody could read at startup, out of the way of the one to be written.
+fn put_aside(path: &Path) -> std::io::Result<()> {
     let aside = beside(path, ".unread");
     match fs::rename(path, &aside) {
         Ok(()) => {
@@ -462,13 +477,10 @@ fn put_aside(path: &Path) -> bool {
                 "Kept the settings that could not be read as {}",
                 aside.display()
             );
-            true
+            Ok(())
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => true,
-        Err(e) => {
-            log::error!("Not saving over settings that could not be read: {}", e);
-            false
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -476,17 +488,9 @@ fn put_aside(path: &Path) -> bool {
 ///
 /// Losing the file costs the cloud config and `lastSyncAt`, and a missing `lastSyncAt` makes
 /// the next sync push the entire dataset.
-fn write_settings_file(path: &Path, settings: &Settings) {
-    let text = match serde_json::to_vec_pretty(settings) {
-        Ok(text) => text,
-        Err(e) => {
-            log::error!("Failed to serialize settings: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = write_private(path, &text) {
-        log::error!("Failed to write settings: {}", e);
-    }
+fn write_settings_file(path: &Path, settings: &Settings) -> Result<(), UiError> {
+    let text = serde_json::to_vec_pretty(settings).map_err(not_saved)?;
+    write_private(path, &text).map_err(not_saved)
 }
 
 /// Persist settings without blocking the async runtime.
@@ -494,13 +498,18 @@ fn write_settings_file(path: &Path, settings: &Settings) {
 /// The credential store can take a noticeable moment, and Tokio does not move a task
 /// that blocks its worker - so doing this inline on an async command starved the pool
 /// and left every `invoke` in the app unanswered while the window kept painting.
+///
+/// For whoever has nobody to tell when it fails: that is only logged. A command the user
+/// waits for goes through [`persist_settings`].
 pub async fn persist_settings_off_thread(state: &Arc<SettingsState>) {
+    // Logged where it happened.
+    let _ = persist_settings(state).await;
+}
+
+/// The same, with the failure for the interface to show.
+pub async fn persist_settings(state: &Arc<SettingsState>) -> Result<(), UiError> {
     let state = state.clone();
-    if let Err(e) =
-        tauri::async_runtime::spawn_blocking(move || persist_settings_to_disk(&state)).await
-    {
-        log::error!("Settings persistence task failed: {}", e);
-    }
+    run_blocking(move || persist_settings_to_disk(&state)).await
 }
 
 #[tauri::command]
@@ -518,16 +527,26 @@ pub async fn get_settings(state: State<'_, Arc<SettingsState>>) -> Result<Settin
     Ok(settings)
 }
 
-#[tauri::command]
-pub async fn save_settings(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<SettingsState>>,
+/// What a save found out that the interface cannot know.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSettings {
+    /// Whether there is a key for the provider that is set now. One that was saved is dropped
+    /// with the provider it was for.
+    has_api_key: bool,
+}
+
+/// Make `settings` the live ones, and say what to delete that belonged to the old ones.
+///
+/// Returns the settings as they were and as they are now. Nothing is written yet.
+fn take_over(
+    state: &SettingsState,
     mut settings: Settings,
-) -> Result<(), UiError> {
+) -> (Settings, Settings, DroppedSecrets) {
     // One critical section, not five. Each `lock_settings()` is a blocking acquire on
     // an async worker, and this command runs on every keystroke in the settings panel;
     // taking the lock five times per call multiplied that contention for no reason.
-    let (old_theme, old_autostart, old_toggle, dropped) = {
+    let (old, dropped) = {
         let current = state.lock_settings();
 
         // An empty key means "keep the saved one" - the webview never has it to send back -
@@ -564,12 +583,7 @@ pub async fn save_settings(
         }
 
         (
-            current.theme.clone(),
-            current.autostart,
-            current
-                .shortcuts
-                .get(crate::shortcuts::GLOBAL_TOGGLE)
-                .cloned(),
+            current.clone(),
             DroppedSecrets::between(&current, &settings),
         )
     };
@@ -577,17 +591,25 @@ pub async fn save_settings(
     // is then replaced.
     let mut settings = validate_settings(settings);
 
-    // Publish to the in-memory state first, then write to disk off-thread. Callers only
-    // need the new values to be live; waiting on the credential store and the
-    // filesystem before returning is what used to stall the whole runtime.
-    {
-        let mut state_settings = state.lock_settings();
-        keep_backend_fields(&mut settings, &state_settings);
-        *state_settings = settings.clone();
-    }
+    let mut state_settings = state.lock_settings();
+    keep_backend_fields(&mut settings, &state_settings);
+    *state_settings = settings.clone();
+    (old, settings, dropped)
+}
+
+#[tauri::command]
+pub async fn save_settings(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<SettingsState>>,
+    settings: Settings,
+) -> Result<SavedSettings, UiError> {
+    // Published to the in-memory state first, then written to disk off-thread: waiting on the
+    // credential store and the filesystem on an async worker used to stall the whole runtime.
+    let (old, settings, dropped) = take_over(&state, settings);
     dropped.delete().await;
-    persist_settings_off_thread(&state).await;
+    let saved = persist_settings(&state).await;
     crate::sync_host::settings_changed();
+    let old_toggle = old.shortcuts.get(crate::shortcuts::GLOBAL_TOGGLE).cloned();
 
     // Only when it changed: this command runs on every keystroke in the settings panel, and
     // re-registering an unchanged shortcut each time would be a needless round trip to the OS.
@@ -600,7 +622,7 @@ pub async fn save_settings(
     }
 
     // Follow the theme in the native window, not just in the page.
-    if settings.theme != old_theme {
+    if settings.theme != old.theme {
         if let Some(window) = app.get_webview_window("main") {
             // The window's own colour first. Whatever the webview leaves unpainted shows
             // this, so it has to be the new theme's background rather than the old one's
@@ -632,7 +654,7 @@ pub async fn save_settings(
     }
 
     // Toggle autostart. Registry work, so it goes off-thread too.
-    if settings.autostart != old_autostart {
+    if settings.autostart != old.autostart {
         let enable = settings.autostart;
         let app_handle = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -649,7 +671,12 @@ pub async fn save_settings(
         })
         .await;
     }
-    Ok(())
+    saved?;
+    Ok(SavedSettings {
+        has_api_key: settings
+            .ai_config
+            .is_some_and(|ai_config| !ai_config.api_key.is_empty()),
+    })
 }
 
 /// The stored secrets a save leaves behind, because it names another server without bringing
@@ -685,22 +712,82 @@ impl DroppedSecrets {
     }
 
     async fn delete(self) {
+        let _ = tauri::async_runtime::spawn_blocking(move || self.delete_now()).await;
+    }
+
+    fn delete_now(self) {
         if !self.api_key && !self.token {
             return;
         }
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            // Not while a save that began earlier may still be storing the old one.
-            let _saving = lock_or_recover(&SAVING);
-            if self.api_key {
-                delete_api_key_from_keychain();
-            }
-            if self.token {
-                delete_cloud_token_from_keychain();
-            }
-            invalidate_secret_cache();
-        })
-        .await;
+        // Not while a save that began earlier may still be storing the old one.
+        let _saving = lock_or_recover(&SAVING);
+        if self.api_key {
+            delete_api_key_from_keychain();
+        }
+        if self.token {
+            delete_cloud_token_from_keychain();
+        }
+        invalidate_secret_cache();
     }
+}
+
+/// Forget the key for the AI provider everywhere it is kept.
+///
+/// An empty field cannot mean that: the interface never has the saved key, so it sends the
+/// field empty with every save.
+#[tauri::command]
+pub async fn remove_api_key(state: State<'_, Arc<SettingsState>>) -> Result<(), UiError> {
+    let state = state.inner().clone();
+    run_blocking(move || forget_api_key(&get_settings_path(), &state)).await
+}
+
+fn forget_api_key(path: &Path, state: &SettingsState) -> Result<(), UiError> {
+    if let Some(ref mut ai_config) = state.lock_settings().ai_config {
+        ai_config.api_key.clear();
+    }
+    {
+        let _saving = lock_or_recover(&SAVING);
+        delete_api_key_from_keychain();
+        invalidate_secret_cache();
+        // Out of the file as well, and before the save: behind the passphrase prompt that one
+        // keeps whatever is sealed in there.
+        if let StoredSettings::Found(mut stored) = read_settings_file(path) {
+            if let Some(ref mut ai_config) = stored.ai_config {
+                ai_config.api_key.clear();
+            }
+            write_settings_file(path, &stored)?;
+        }
+    }
+    persist_to(path, state)?;
+    if get_api_key_from_keychain().is_some() {
+        return Err(UiError::new(
+            "settings.key_not_removed",
+            "The credential store did not let go of the key",
+        ));
+    }
+    Ok(())
+}
+
+/// Keep how loud videos are played.
+///
+/// A command of its own: the preview has no part in the settings the window works with, and
+/// that copy put the old values back the next time it was saved.
+#[tauri::command]
+pub async fn save_video_volume(
+    state: State<'_, Arc<SettingsState>>,
+    volume: f64,
+    muted: bool,
+) -> Result<(), UiError> {
+    {
+        let mut settings = state.lock_settings();
+        settings.video_volume = Some(if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.5
+        });
+        settings.video_muted = Some(muted);
+    }
+    persist_settings(&state).await
 }
 
 /// Keep what only the backend writes, whatever the webview sent.
@@ -710,8 +797,11 @@ impl DroppedSecrets {
 /// heard. Taking its values would move the cursor back - and an absent one makes the next
 /// sync push everything there is.
 ///
-/// Only while the server is the same one. All of this describes an account there.
+/// What describes an account is kept only while the server is the same one.
 fn keep_backend_fields(incoming: &mut Settings, current: &Settings) {
+    incoming.local_key_declined = current.local_key_declined;
+    incoming.video_volume = current.video_volume;
+    incoming.video_muted = current.video_muted;
     let (Some(new), Some(current)) = (&mut incoming.cloud_config, &current.cloud_config) else {
         return;
     };
@@ -758,19 +848,23 @@ pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), Ui
     crate::e2ee_session::clear_content_key();
 
     let _ = tauri::async_runtime::spawn_blocking(|| {
-        let _saving = lock_or_recover(&SAVING);
-        delete_cloud_token_from_keychain();
-        // The credential is gone behind the cache's back, so drop what it remembers or
-        // a later save of the same token would be skipped as unchanged.
-        invalidate_secret_cache();
+        delete_stored_token();
         // Whoever has the computer next is not to open the rest without the passphrase.
         crate::localkey::forget_remembered();
     })
     .await;
 
-    persist_settings_off_thread(&state).await;
+    let saved = persist_settings(&state).await;
     crate::sync_host::settings_changed();
-    Ok(())
+    saved
+}
+
+fn delete_stored_token() {
+    let _saving = lock_or_recover(&SAVING);
+    delete_cloud_token_from_keychain();
+    // The credential is gone behind the cache's back, so drop what it remembers or
+    // a later save of the same token would be skipped as unchanged.
+    invalidate_secret_cache();
 }
 
 /// Move secrets out of `settings.json` and into the credential store, once.
@@ -829,7 +923,8 @@ pub fn migrate_secrets_into_keychain(state: &SettingsState) {
     // Put anything recovered back into the live settings before saving, or the next write
     // would overwrite the file with the empty values the steady-state reader produced.
     *state.lock_settings() = settings;
-    persist_settings_to_disk(state);
+    // A failure is logged, and the next start tries again.
+    let _ = persist_settings_to_disk(state);
 }
 
 /// The two secret slots exactly as `settings.json` holds them, undecrypted.
@@ -837,8 +932,7 @@ pub fn migrate_secrets_into_keychain(state: &SettingsState) {
 /// Reads the raw file rather than the loaded [`Settings`], because loading replaces the
 /// stored value with the plaintext and would make every launch look like a migration.
 fn raw_file_secrets() -> Option<(Option<String>, Option<String>)> {
-    let text = fs::read_to_string(get_settings_path()).ok()?;
-    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = raw_file()?;
 
     let slot = |pointer: &str| {
         raw.pointer(pointer)
@@ -848,6 +942,20 @@ fn raw_file_secrets() -> Option<(Option<String>, Option<String>)> {
     };
 
     Some((slot("/aiConfig/apiKey"), slot("/cloudConfig/accessToken")))
+}
+
+fn raw_file() -> Option<serde_json::Value> {
+    let text = fs::read_to_string(get_settings_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Whether the user chose to work without a passphrase on this machine.
+///
+/// From the file, because the settings are loaded only after the key their secrets need.
+pub fn is_local_key_declined() -> bool {
+    raw_file()
+        .and_then(|raw| raw.get("localKeyDeclined")?.as_bool())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -951,6 +1059,120 @@ mod tests {
         );
     }
 
+    /// The tests that save share what was last written to the credential store.
+    static SAVES: Mutex<()> = Mutex::new(());
+
+    fn secrets_of(settings: &Settings) -> (String, Option<String>) {
+        (
+            settings.ai_config.as_ref().unwrap().api_key.clone(),
+            settings.cloud_config.as_ref().unwrap().access_token.clone(),
+        )
+    }
+
+    /// Saving, starting again, changing servers and signing out, each with a look at what the
+    /// next start finds. The credential store is the one tests have.
+    #[test]
+    fn secrets_go_where_they_belong_and_leave_with_it() {
+        let _alone = lock_or_recover(&SAVES);
+        invalidate_secret_cache();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let save = |state: &SettingsState, settings: Settings| {
+            let (_, now, dropped) = take_over(state, settings);
+            dropped.delete_now();
+            persist_to(&path, state).unwrap();
+            now
+        };
+        let state = SettingsState {
+            settings: Mutex::new(Settings::default()),
+        };
+
+        let ours = with_secrets(
+            "https://ai.test",
+            "key-1",
+            "https://cloud.test",
+            Some("tok-1"),
+        );
+        save(&state, ours);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("key-1") && !text.contains("tok-1"), "{text}");
+        let expected = ("key-1".to_string(), Some("tok-1".to_string()));
+        assert_eq!(secrets_of(&load_from(&path)), expected);
+
+        // The interface knows neither, and saves all the same.
+        let blank = with_secrets("https://ai.test/", "", "https://cloud.test", None);
+        assert_eq!(secrets_of(&save(&state, blank)), expected);
+        assert_eq!(secrets_of(&load_from(&path)), expected);
+
+        // Another server gets neither, and going back does not bring them back.
+        let moved = with_secrets("https://b.test", "", "https://b.test", None);
+        assert_eq!(secrets_of(&save(&state, moved)), (String::new(), None));
+        assert_eq!(secrets_of(&load_from(&path)).0, "");
+        let back = with_secrets("https://ai.test", "", "https://cloud.test", None);
+        assert_eq!(secrets_of(&save(&state, back)).0, "");
+
+        // Removing the key leaves the account alone, and signing out leaves the key alone.
+        let again = with_secrets(
+            "https://ai.test",
+            "key-2",
+            "https://cloud.test",
+            Some("tok-2"),
+        );
+        save(&state, again);
+        forget_api_key(&path, &state).unwrap();
+        let expected = (String::new(), Some("tok-2".to_string()));
+        assert_eq!(secrets_of(&load_from(&path)), expected);
+        let again = with_secrets("https://ai.test", "key-3", "https://cloud.test", None);
+        save(&state, again);
+        state
+            .lock_settings()
+            .cloud_config
+            .as_mut()
+            .unwrap()
+            .forget_account();
+        delete_stored_token();
+        persist_to(&path, &state).unwrap();
+        assert_eq!(
+            secrets_of(&load_from(&path)),
+            ("key-3".to_string(), None),
+            "signed out"
+        );
+        delete_api_key_from_keychain();
+        invalidate_secret_cache();
+    }
+
+    #[test]
+    fn a_save_that_fails_says_so() {
+        let _alone = lock_or_recover(&SAVES);
+        let folder = tempfile::tempdir().unwrap();
+        let state = SettingsState {
+            settings: Mutex::new(Settings::default()),
+        };
+        // A folder is in the way.
+        let path = folder.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let error = persist_to(&path, &state).unwrap_err();
+        assert_eq!(error.code, "settings.not_saved");
+    }
+
+    #[test]
+    fn what_only_the_backend_sets_survives_a_save_without_an_account_too() {
+        let current = Settings {
+            video_volume: Some(0.8),
+            video_muted: Some(false),
+            local_key_declined: true,
+            ..Settings::default()
+        };
+        let mut incoming = Settings {
+            video_volume: Some(0.5),
+            ..Settings::default()
+        };
+        keep_backend_fields(&mut incoming, &current);
+        assert_eq!(incoming.video_volume, Some(0.8));
+        assert_eq!(incoming.video_muted, Some(false));
+        assert!(incoming.local_key_declined);
+    }
+
     #[test]
     fn a_damaged_file_is_kept_and_not_taken_for_a_missing_one() {
         let folder = tempfile::tempdir().unwrap();
@@ -963,7 +1185,7 @@ mod tests {
         let kept = fs::read_to_string(folder.path().join("settings.json.corrupt")).unwrap();
         assert_eq!(kept, "{ \"theme\": ");
 
-        write_settings_file(&path, &Settings::default());
+        write_settings_file(&path, &Settings::default()).unwrap();
         assert!(matches!(
             read_settings_file(&path),
             StoredSettings::Found(_)

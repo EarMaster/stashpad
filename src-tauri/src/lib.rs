@@ -328,6 +328,7 @@ pub fn run() {
             {
                 let settings = settings_state_for_setup.lock_settings().clone();
                 stashes::tidy_up_at_startup(&db_state_for_setup, &settings);
+                transfer::clear_leftovers();
             }
 
             sync_host::attach(app.handle().clone());
@@ -560,6 +561,8 @@ pub fn run() {
             utils::get_device_id,
             settings::get_settings,
             settings::save_settings,
+            settings::save_video_volume,
+            settings::remove_api_key,
             settings::cloud_logout,
             localkey::local_key_status,
             localkey::local_key_is_remembered,

@@ -449,6 +449,10 @@ pub fn initialize() -> LocalKeyStatus {
         log::error!("The credential store passed its probe but would not hold the local key");
     }
     if !is_configured() {
+        if crate::settings::is_local_key_declined() {
+            *lock_or_recover(&DECLINED) = true;
+            return LocalKeyStatus::Declined;
+        }
         return LocalKeyStatus::Unset;
     }
     if try_remembered() {
@@ -546,8 +550,8 @@ pub async fn forget_local_passphrase(
     state: tauri::State<'_, std::sync::Arc<crate::state::SettingsState>>,
 ) -> Result<(), UiError> {
     forget();
-    crate::settings::persist_settings_off_thread(&state).await;
-    Ok(())
+    state.lock_settings().local_key_declined = false;
+    crate::settings::persist_settings(&state).await
 }
 
 /// Set or replace the passphrase, then re-save settings so the secrets already held in
@@ -562,8 +566,8 @@ pub async fn set_local_passphrase(
         .await
         .map_err(|e| format!("Could not run the key derivation: {}", e))??;
 
-    crate::settings::persist_settings_off_thread(&state).await;
-    Ok(())
+    state.lock_settings().local_key_declined = false;
+    crate::settings::persist_settings(&state).await
 }
 
 /// Turn "remember on this machine" on or off for an already-configured passphrase.
@@ -600,10 +604,10 @@ pub async fn decline_local_key(
     state: tauri::State<'_, std::sync::Arc<crate::state::SettingsState>>,
 ) -> Result<(), UiError> {
     decline();
+    state.lock_settings().local_key_declined = true;
     // Rewrite settings so anything previously held under the machine key stops being
     // written back. The secrets stay usable in memory for this session.
-    crate::settings::persist_settings_off_thread(&state).await;
-    Ok(())
+    crate::settings::persist_settings(&state).await
 }
 
 #[cfg(test)]

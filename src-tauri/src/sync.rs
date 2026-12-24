@@ -714,6 +714,10 @@ pub async fn upload_attachment_to_cloud(
         attachment.file_size = disk_size;
     }
 
+    // One from before there was a limit. Reading and sealing it only to be refused again would
+    // go on for as long as it exists.
+    net::check_attachment_size(&attachment.file_name, attachment.file_size.max(0) as u64)?;
+
     // 1. Read the file, and seal it when this account is encrypted.
     //
     // This has to happen before presigning. `file_size` is what `confirm_upload` compares

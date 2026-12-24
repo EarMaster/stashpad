@@ -15,8 +15,6 @@ import { describe, it, expect } from 'vitest';
 import {
     formatBytes,
     calculateTotalAttachmentSize,
-    checkAttachmentSizeLimits,
-    ATTACHMENT_SIZE_LIMITS,
 } from '../format';
 
 describe('format utilities', () => {
@@ -90,63 +88,6 @@ describe('format utilities', () => {
         it('should handle single attachment', () => {
             const attachments = [{ fileSize: 5000 }];
             expect(calculateTotalAttachmentSize(attachments)).toBe(5000);
-        });
-    });
-
-    describe('checkAttachmentSizeLimits', () => {
-        it('should pass when file is within all limits', () => {
-            const result = checkAttachmentSizeLimits(1024 * 1024, 0); // 1 MB file, 0 current
-            expect(result.exceedsSingleLimit).toBe(false);
-            expect(result.exceedsStashLimit).toBe(false);
-        });
-
-        it('should detect when single file exceeds limit', () => {
-            const result = checkAttachmentSizeLimits(
-                ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE + 1,
-                0
-            );
-            expect(result.exceedsSingleLimit).toBe(true);
-        });
-
-        it('should detect when stash total would exceed limit', () => {
-            const currentTotal = ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL - 1024;
-            const result = checkAttachmentSizeLimits(2048, currentTotal);
-            expect(result.exceedsStashLimit).toBe(true);
-        });
-
-        it('should allow file at exact single limit', () => {
-            const result = checkAttachmentSizeLimits(
-                ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE,
-                0
-            );
-            expect(result.exceedsSingleLimit).toBe(false);
-        });
-
-        it('should allow stash total at exact limit', () => {
-            const fileSize = 1024;
-            const currentTotal = ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL - fileSize;
-            const result = checkAttachmentSizeLimits(fileSize, currentTotal);
-            expect(result.exceedsStashLimit).toBe(false);
-        });
-
-        it('should return limit values', () => {
-            const result = checkAttachmentSizeLimits(0, 0);
-            expect(result.singleLimitBytes).toBe(ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE);
-            expect(result.stashLimitBytes).toBe(ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL);
-        });
-    });
-
-    describe('ATTACHMENT_SIZE_LIMITS', () => {
-        it('should define single file limit as 20 MB', () => {
-            expect(ATTACHMENT_SIZE_LIMITS.MAX_SINGLE_FILE).toBe(20 * 1024 * 1024);
-        });
-
-        it('should define stash total limit as 100 MB', () => {
-            expect(ATTACHMENT_SIZE_LIMITS.MAX_STASH_TOTAL).toBe(100 * 1024 * 1024);
-        });
-
-        it('should define context total limit as 2 GB', () => {
-            expect(ATTACHMENT_SIZE_LIMITS.MAX_CONTEXT_TOTAL).toBe(2 * 1024 * 1024 * 1024);
         });
     });
 });

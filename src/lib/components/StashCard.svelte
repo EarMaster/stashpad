@@ -27,7 +27,6 @@
   import {
     formatBytes,
     calculateTotalAttachmentSize,
-    checkAttachmentSizeLimits,
   } from "$lib/utils/format";
   import { fade, fly } from "svelte/transition";
   import { tick } from "svelte";
@@ -494,51 +493,8 @@
       // The backend opens the dialog, so it knows these files were picked - see handover.rs.
       const paths = await adapter.pickFiles($_("editor.selectFilesTitle"), true);
       if (paths.length > 0) {
-        const currentTotal = calculateTotalAttachmentSize(item.attachments);
-        let plannedAddition = 0;
-
         for (const path of paths) {
           try {
-            // Check size limits
-            const size = (await adapter.fileSize(path)) ?? 0;
-            const results = checkAttachmentSizeLimits(
-              size,
-              currentTotal + plannedAddition,
-            );
-
-            if (results.exceedsSingleLimit) {
-              await message(
-                $_("stashCard.fileTooLarge", {
-                  values: {
-                    limit: formatBytes(
-                      results.singleLimitBytes,
-                      $locale || "en",
-                    ),
-                  },
-                }),
-                { title: $_("stashCard.limitExceeded"), kind: "error" },
-              );
-              continue;
-            }
-
-            if (results.exceedsStashLimit) {
-              await message(
-                $_("stashCard.stashSizeExceeded", {
-                  values: {
-                    limit: formatBytes(
-                      results.stashLimitBytes,
-                      $locale || "en",
-                    ),
-                  },
-                }),
-                { title: $_("stashCard.limitExceeded"), kind: "error" },
-              );
-              continue;
-            }
-
-            // If check passes, track the size
-            plannedAddition += size;
-
             await adapter.attachFile(item.id, path);
           } catch (err) {
             await showError($_("stashCard.saveFailed"), err);

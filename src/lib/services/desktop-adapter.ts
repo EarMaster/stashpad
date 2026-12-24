@@ -201,8 +201,16 @@ export class DesktopStorageAdapter implements IStorageService {
         return await invoke('get_settings');
     }
 
-    async saveSettings(settings: Settings): Promise<void> {
-        await invoke('save_settings', { settings });
+    async saveSettings(settings: Settings): Promise<{ hasApiKey: boolean }> {
+        return await invoke('save_settings', { settings });
+    }
+
+    async removeApiKey(): Promise<void> {
+        await invoke('remove_api_key');
+    }
+
+    async saveVideoVolume(volume: number, muted: boolean): Promise<void> {
+        await invoke('save_video_volume', { volume, muted });
     }
 
     async deleteStash(id: string): Promise<void> {

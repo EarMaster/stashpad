@@ -253,7 +253,10 @@ export interface IStorageService {
     deleteAsset(id: string, path: string): Promise<void>;
     readFileForPreview(path: string): Promise<FilePreviewData>;
     getSettings(): Promise<Settings>;
-    saveSettings(settings: Settings): Promise<void>;
+    /** Tells whether there is a key for the AI provider that is set now. */
+    saveSettings(settings: Settings): Promise<{ hasApiKey: boolean }>;
+    removeApiKey(): Promise<void>;
+    saveVideoVolume(volume: number, muted: boolean): Promise<void>;
     deleteStash(id: string): Promise<void>;
     /** Mark every open stash in a context as completed. */
     completeOpenStashes(contextId: string): Promise<void>;

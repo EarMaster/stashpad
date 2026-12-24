@@ -74,12 +74,6 @@
   import { findStashAtPosition, findEditorAtPosition } from "$lib/stores/drag-state.svelte";
   import type { AddedAsset } from "$lib/stores/edit-drafts.svelte";
   import { message } from "@tauri-apps/plugin-dialog";
-  import {
-    checkAttachmentSizeLimits,
-    calculateTotalAttachmentSize,
-    formatBytes,
-  } from "$lib/utils/format";
-  import { locale } from "$lib/i18n";
   import { tooltip } from "$lib/actions/tooltip";
   import { resizeImage, getAttachmentKind } from "$lib/utils/files";
   import { reportError } from "$lib/utils/error-reporting";

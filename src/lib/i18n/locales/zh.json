@@ -159,7 +159,8 @@
         "description": "你的 API 密钥（可选）",
         "show": "显示 API 密钥",
         "hide": "隐藏 API 密钥",
-        "savedPlaceholder": "已保存 - 输入以替换"
+        "savedPlaceholder": "已保存 - 输入以替换",
+        "remove": "移除已保存的 API 密钥"
       },
       "model": {
         "label": "模型名称",
@@ -539,9 +540,6 @@
     "deleteStashConfirm": "删除此暂存项？",
     "shiftClickDelete": "按住 Shift 点击可跳过确认",
     "dragToReorder": "拖动以重新排序",
-    "limitExceeded": "超出限制",
-    "fileTooLarge": "文件过大。最大大小为 {limit}。",
-    "stashSizeExceeded": "已超出暂存项总大小限制（{limit}）。",
     "enhanceWithAI": "使用 AI 增强",
     "enhancing": "正在增强…",
     "enhanceError": "增强失败：{error}",
@@ -670,7 +668,8 @@
       "recovery_code_wrong_account": "此恢复码不属于此账户。"
     },
     "transfer": {
-      "attachments_missing": "有 {count} 个附件不在此设备上，且无法获取：{names}"
+      "attachments_missing": "有 {count} 个附件不在此设备上，且无法获取：{names}",
+      "archive_too_large": "此压缩包解压后的内容超出 Stashpad 可接受的范围，因此未打开。"
     },
     "localkey": {
       "passphrase_empty": "密码短语不能为空。",
@@ -696,6 +695,13 @@
     },
     "ai": {
       "cut_off": "文本过长，AI 提供商在完成之前就停止了。没有进行任何更改。"
+    },
+    "attachment": {
+      "too_large": "{name} 过大。单个文件不能超过 {limit}。"
+    },
+    "settings": {
+      "not_saved": "更改目前有效，但未能保存，重启后将会丢失：{reason}",
+      "key_not_removed": "无法从此电脑的凭据存储中移除密钥。请重试。"
     }
   },
   "fileRef": {

@@ -185,10 +185,7 @@
         clearTimeout(saveTimeout);
         saveTimeout = setTimeout(async () => {
             try {
-                const s = await adapter.getSettings();
-                s.videoVolume = volume;
-                s.videoMuted = muted;
-                await adapter.saveSettings(s);
+                await adapter.saveVideoVolume(volume, muted);
             } catch (e) {
                 log.error("Failed to save volume setting", e);
             }

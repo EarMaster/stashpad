@@ -11,6 +11,13 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+### Added
+
+- **The key for your AI provider can be removed.** Emptying the field kept it, as the field never
+  shows the saved one. There is a button for it now, and the key is gone from the credential store,
+  the settings and the running app. After a look at another provider the field also no longer says a
+  key is saved when it is not
+
 ### Changed
 
 - **On a Mac, Stashpad has the window buttons every other app has.** Close, minimise and zoom are now
@@ -36,6 +43,10 @@ popover, not for the person who wrote the commit.
   Stashpad reads the `export.json` of the account page, but there never was a way to do it in the
   app. The download now also has a file for each context, which you import like any other export. If
   your account is encrypted, that is the readable download you get with your recovery code
+- **One limit for the size of a file: 256 MB.** Files over 20 MB were turned down by the button on a
+  stash and accepted everywhere else, and those too large for the cloud were tried again and again
+  without ever arriving. Whichever way a file comes in, it is now checked the same way, and you are
+  told right away
 
 ### Fixed
 
@@ -205,6 +216,21 @@ popover, not for the person who wrote the commit.
   the stashes
 - Clearing many completed stashes with attachments no longer holds up the rest of the app
 - While a subscription is paused, Stashpad shows that syncing rests instead of an error
+- **Calling off an import leaves everything as it was.** The name, description and rules you had
+  chosen to take over stayed in the context, and pressing Escape while the files were copied brought
+  in the stashes without them
+- **You are told when a setting could not be saved.** With the disk full or the file held by another
+  program the change worked until the next start and was then gone
+- **A machine without a credential store asks about a passphrase only once.** Whoever chose to work
+  without one was asked again at every start
+- The volume of the video preview is remembered. The next change of any setting used to put the old
+  one back
+- A preview reads only the part of a file it shows, so pointing at a huge file in a project folder
+  no longer loads all of it
+- A recovery code is accepted when the last group was written with an O for a zero, or an I or L for
+  a one
+- Checking a large import for duplicates is quicker, and files of an import that was broken off are
+  removed
 
 ### Security
 
@@ -249,6 +275,10 @@ popover, not for the person who wrote the commit.
   for older files to encrypt, and took its word for what they were called. An attacker in control of
   the server could have had a file of their own passed off as yours
 - A server that never stops sending can no longer fill the memory during a download
+- **A stash that begins like an encrypted one is encrypted as well.** Whoever pasted such a text
+  from a log and wrote underneath it had that stash sent in readable form, and it never synced
+- A small archive that unpacks to an enormous amount of data can no longer fill the disk while it is
+  only being looked at
 
 ## [1.12.3] - 2026-12-08
 

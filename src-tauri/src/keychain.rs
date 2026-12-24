@@ -53,7 +53,11 @@ const KEYCHAIN_LOCAL_KEY_TARGET: &str = "stashpad.local_key";
 /// * **Windows** - it is the credential's TargetName, and secrets exist under it.
 /// * **Linux** - it is one of the lookup attributes (`src/secret_service.rs:237`), so
 ///   dropping it would silently hide every secret already stored under it.
-fn build_entry(target: &str, service: &str, user: &str) -> Result<keyring::Entry, keyring::Error> {
+fn platform_entry(
+    target: &str,
+    service: &str,
+    user: &str,
+) -> Result<keyring::Entry, keyring::Error> {
     #[cfg(target_os = "macos")]
     {
         let _ = target;
@@ -64,6 +68,13 @@ fn build_entry(target: &str, service: &str, user: &str) -> Result<keyring::Entry
         keyring::Entry::new_with_target(target, service, user)
     }
 }
+
+/// No test touches the credential store of whoever runs it: the app they use has its secrets
+/// in there, under the same names.
+#[cfg(test)]
+use in_memory::entry as build_entry;
+#[cfg(not(test))]
+use platform_entry as build_entry;
 
 /// Create a keychain entry with consistent target across platforms
 pub fn create_keychain_entry() -> Result<keyring::Entry, keyring::Error> {
@@ -507,29 +518,32 @@ mod tests {
     }
 
     /// Proves the thing the unit tests above cannot: that a *real* credential store is
-    /// compiled in and round-trips. Ignored by default because a CI container has no
-    /// Secret Service and would fail it for the wrong reason.
+    /// compiled in and round-trips. Ignored on Linux, where a CI container has no Secret
+    /// Service and would fail it for the wrong reason.
     ///
-    /// Run it by hand on each platform when touching the keyring wiring:
-    ///   cargo test -- --ignored the_real_credential_store_round_trips
+    /// It uses an entry of its own, so it leaves the secrets of an installed app alone.
     #[test]
-    #[ignore]
+    #[cfg_attr(target_os = "linux", ignore)]
     fn the_real_credential_store_round_trips() {
-        assert_eq!(
-            probe_keychain(),
-            KeychainStatus::Working,
-            "no platform credential store is compiled in - check the per-target keyring              features in Cargo.toml"
-        );
+        fn entry() -> Result<keyring::Entry, keyring::Error> {
+            let name = format!("test.{}", std::process::id());
+            platform_entry(&format!("stashpad.{name}"), KEYCHAIN_SERVICE, &name)
+        }
+        let delete = || delete_secret_from_keychain(entry);
 
         let secret = "sk_stashpad_round_trip_check";
         assert!(
-            store_api_key_in_keychain(secret),
-            "the store refused a write"
+            store_secret_in_keychain(entry, delete, secret),
+            "no platform credential store is compiled in - check the per-target keyring \
+             features in Cargo.toml"
         );
-        assert_eq!(get_api_key_from_keychain().as_deref(), Some(secret));
-        delete_api_key_from_keychain();
+        // Through a second handle: the store the crate falls back to keeps the value on the
+        // first one.
+        let read = get_secret_from_keychain(entry);
+        delete();
+        assert_eq!(read.unwrap().as_deref(), Some(secret));
         assert_eq!(
-            get_api_key_from_keychain(),
+            get_secret_from_keychain(entry).unwrap(),
             None,
             "delete must actually remove it"
         );
@@ -540,5 +554,52 @@ mod tests {
         let secret = "sk_stashpad_aes_wins";
         let sealed = seal_under_machine_key(secret);
         assert_eq!(decrypt_legacy_secret(&sealed), secret);
+    }
+}
+
+/// A credential store for tests, one per thread.
+#[cfg(test)]
+mod in_memory {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use keyring::{credential::CredentialApi, Entry, Error};
+
+    thread_local! {
+        static SECRETS: RefCell<HashMap<String, Vec<u8>>> = RefCell::new(HashMap::new());
+    }
+
+    struct Credential(String);
+
+    impl CredentialApi for Credential {
+        fn set_secret(&self, secret: &[u8]) -> Result<(), Error> {
+            SECRETS.with_borrow_mut(|all| all.insert(self.0.clone(), secret.to_vec()));
+            Ok(())
+        }
+
+        fn get_secret(&self) -> Result<Vec<u8>, Error> {
+            SECRETS.with_borrow(|all| all.get(&self.0).cloned().ok_or(Error::NoEntry))
+        }
+
+        fn delete_credential(&self) -> Result<(), Error> {
+            let removed = SECRETS.with_borrow_mut(|all| all.remove(&self.0));
+            removed.map(|_| ()).ok_or(Error::NoEntry)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    impl std::fmt::Debug for Credential {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    pub fn entry(target: &str, service: &str, user: &str) -> Result<Entry, Error> {
+        let name = format!("{target}/{service}/{user}");
+        Ok(Entry::new_with_credential(Box::new(Credential(name))))
     }
 }
