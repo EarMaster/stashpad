@@ -107,11 +107,9 @@ impl SyncBackend for Host {
     async fn save_cursor(&self, user_id: Option<String>, cursor: String) {
         {
             let mut settings = self.settings.lock_settings();
-            match settings.cloud_config {
-                Some(ref mut config) if config.user_id == user_id => {
-                    config.last_sync_at = Some(cursor);
-                }
-                _ => return,
+            let config = settings.cloud_config.as_mut();
+            if !config.is_some_and(|config| config.advance(&user_id, cursor)) {
+                return;
             }
         }
         persist_settings_off_thread(&self.settings).await;
@@ -198,12 +196,14 @@ impl SyncBackend for Host {
         db(self.db.lock_db().mark_synced("contexts", ids))
     }
 
-    fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError> {
-        db(self.db.lock_db().mark_positions_synced(ids))
+    fn mark_positions_synced(&self, ids: &[String], latest: u64) -> Result<(), UiError> {
+        db(self.db.lock_db().mark_positions_synced(ids, latest))
     }
 
     fn import_stashes(&self, stashes: Vec<StashItem>) -> Result<(), UiError> {
-        db(self.db.lock_db().import_stashes(&stashes))
+        let deleted = db(self.db.lock_db().import_stashes(&stashes))?;
+        crate::stash_ops::remove_files(&crate::stashes::cache_dir(), &deleted);
+        Ok(())
     }
 
     fn import_contexts(&self, contexts: Vec<Context>) -> Result<(), UiError> {
@@ -213,8 +213,12 @@ impl SyncBackend for Host {
         Ok(())
     }
 
-    fn import_positions(&self, positions: Vec<StashPosition>) -> Result<usize, UiError> {
-        db(self.db.lock_db().import_positions(&positions))
+    fn import_positions(
+        &self,
+        positions: Vec<StashPosition>,
+        latest: u64,
+    ) -> Result<usize, UiError> {
+        db(self.db.lock_db().import_positions(&positions, latest))
     }
 
     async fn push_stashes(&self, payload: Value) -> Result<Value, UiError> {
@@ -229,7 +233,7 @@ impl SyncBackend for Host {
         crate::sync::upload_attachment_to_cloud(&self.db, &self.settings, id).await
     }
 
-    async fn convert_attachments(&self) -> Result<(), UiError> {
+    async fn convert_attachments(&self) -> Result<bool, UiError> {
         let report =
             crate::sync::convert_attachments_to_encrypted(&self.db, &self.settings).await?;
         if report.converted > 0 {
@@ -239,7 +243,7 @@ impl SyncBackend for Host {
                 report.remaining
             );
         }
-        Ok(())
+        Ok(report.more)
     }
 
     fn connect(&self, on_remote_change: RemoteListener) -> Result<(), UiError> {

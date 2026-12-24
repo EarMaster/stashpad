@@ -186,6 +186,25 @@ popover, not for the person who wrote the commit.
   introductory notes to an account that already has stashes
 - An attachment with a very long name, or one that Windows does not allow, can be saved and exported
 - When another device has changed an attachment, the old file stays usable until the new one is here
+- **A large attachment no longer holds up everything else.** Files were sent in the middle of a
+  sync, so while one was on its way your text went neither out nor in. They are now transferred
+  beside it. A large file on a slow line is no longer broken off after five minutes either, only to
+  begin again from the start
+- **You are told when your cloud storage is full.** It looked like an upload that would be tried
+  again in a minute. Stashpad now says what is wrong, for as long as it is, and that your text goes
+  on syncing
+- **Notifications from your other devices keep coming when Stashpad runs for weeks.** After 30 days
+  without a restart, a change made elsewhere took up to 15 minutes to arrive
+- **Files of a stash you deleted on another device are deleted here too.** The stash was gone from
+  the list, but its attachments stayed on the disk where nothing led to them any more. Those that
+  are left from before are removed at the next start
+- **A backup of the Stashpad folder works on another computer.** Under another user name every
+  attachment looked broken, although all of the files were there
+- A description you removed from a context on one device is now removed on the others as well
+- A device whose clock is far ahead no longer keeps every other device from changing the order of
+  the stashes
+- Clearing many completed stashes with attachments no longer holds up the rest of the app
+- While a subscription is paused, Stashpad shows that syncing rests instead of an error
 
 ### Security
 
@@ -221,6 +240,15 @@ popover, not for the person who wrote the commit.
 - **On a Mac, an image dragged from a browser can only become an image.** The server it came from
   could choose the ending of the file, and with a prepared one write a file of its choice into your
   home folder. Only known image types are accepted now
+- **The log no longer contains anything you would not want to pass on.** The names of uploaded files
+  were in it, and after an interrupted transfer a link that opened the file for an hour. On Windows
+  and Linux so was the code from linking your account
+- **Signing out also forgets the passphrase of this device.** Where Stashpad was told to remember
+  it, the copy stayed on the computer, and with it the key to what else is stored there
+- **Your files are encrypted once, and only those you attached.** Every start asked the server again
+  for older files to encrypt, and took its word for what they were called. An attacker in control of
+  the server could have had a file of their own passed off as yours
+- A server that never stops sending can no longer fill the memory during a download
 
 ## [1.12.3] - 2026-12-08
 

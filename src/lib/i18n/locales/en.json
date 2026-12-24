@@ -216,7 +216,7 @@
       "usage": {
         "attachments": "{count} attachments",
         "records": "{stashes} stashes, {contexts} contexts",
-        "overQuota": "You are over your storage allowance. Nothing is blocked, but please remove attachments you no longer need."
+        "overQuota": "You are over your storage allowance. Text goes on syncing, new attachments do not. Remove attachments you no longer need to make room."
       },
       "title": "Cloud Sync",
       "beta": {
@@ -690,8 +690,9 @@
       "subscription_required": "Cloud Sync needs a subscription. You can upgrade under Settings.",
       "recovery_unconfirmed": "Nothing is synced until you confirm your recovery code. Go to Encryption in the settings.",
       "changes_refused": "The server did not accept some of your changes, so they are only on this device.",
+      "unreachable": "Stashpad Cloud cannot be reached right now. Check your connection and try again.",
       "attachment_removed": "This attachment was removed on another device.",
-      "storage_full": "Your cloud storage is full. Remove attachments or upgrade to add more."
+      "storage_full": "Your cloud storage is full, so new attachments stay on this device. Text goes on syncing. Remove attachments you no longer need to make room."
     },
     "ai": {
       "cut_off": "The AI provider stopped before the text was finished, because it became too long. Nothing was changed."

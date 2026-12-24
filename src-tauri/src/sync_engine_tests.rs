@@ -17,7 +17,6 @@
 //! what it has always done. Time is paused: a test that sleeps for 15 minutes takes none.
 
 use super::*;
-use std::sync::atomic::AtomicUsize;
 
 type Reply = Result<Value, UiError>;
 
@@ -41,8 +40,13 @@ struct World {
     erased: bool,
     may_open_more: bool,
     positions_moved: usize,
-    /// How long a request takes.
+    /// How long a request takes, and an upload.
     latency: Duration,
+    upload_latency: Duration,
+    /// How many rounds of re-encrypting there is something to do for.
+    convertible: usize,
+    /// Whether a sync ends in a panic.
+    crash: bool,
 
     pushed_stashes: Vec<Value>,
     pushed_contexts: Vec<Value>,
@@ -54,6 +58,7 @@ struct World {
     synced_positions: Vec<Vec<String>>,
     forgotten_removals: Vec<String>,
     uploads: Vec<String>,
+    conversions: usize,
     queued: usize,
     dropped: Vec<String>,
     forgotten_uploads: Vec<String>,
@@ -81,8 +86,8 @@ impl SyncBackend for Fake {
         self.at().config.clone()
     }
     async fn save_cursor(&self, user_id: Option<String>, cursor: String) {
-        if let Some(config) = self.at().config.as_mut().filter(|c| c.user_id == user_id) {
-            config.last_sync_at = Some(cursor);
+        if let Some(config) = self.at().config.as_mut() {
+            config.advance(&user_id, cursor);
         }
     }
     async fn refresh_account(&self) -> Result<(), UiError> {
@@ -109,7 +114,11 @@ impl SyncBackend for Fake {
         Ok(())
     }
     fn drop_attachments(&self, ids: &[String]) -> Result<usize, UiError> {
-        self.at().dropped.extend(ids.to_vec());
+        let mut world = self.at();
+        world.dropped.extend(ids.to_vec());
+        for stash in world.stashes.iter_mut().flatten() {
+            stash.attachments.retain(|a| !ids.contains(&a.id));
+        }
         Ok(ids.len())
     }
     fn forget_uploads(&self, ids: &[String]) -> Result<(), UiError> {
@@ -171,7 +180,7 @@ impl SyncBackend for Fake {
         self.at().synced_contexts.push(ids.to_vec());
         Ok(())
     }
-    fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError> {
+    fn mark_positions_synced(&self, ids: &[String], _: u64) -> Result<(), UiError> {
         self.at().synced_positions.push(ids.to_vec());
         Ok(())
     }
@@ -183,7 +192,7 @@ impl SyncBackend for Fake {
         self.at().imported_contexts.push(contexts);
         Ok(())
     }
-    fn import_positions(&self, positions: Vec<StashPosition>) -> Result<usize, UiError> {
+    fn import_positions(&self, positions: Vec<StashPosition>, _: u64) -> Result<usize, UiError> {
         let mut world = self.at();
         world.imported_positions.push(positions);
         Ok(world.positions_moved)
@@ -191,6 +200,7 @@ impl SyncBackend for Fake {
     async fn push_stashes(&self, payload: Value) -> Reply {
         let latency = self.at().latency;
         self.at().pushed_stashes.push(payload);
+        assert!(!self.at().crash, "on purpose");
         sleep(latency).await;
         self.at().stash_reply.clone()
     }
@@ -205,12 +215,20 @@ impl SyncBackend for Fake {
         Ok(answer)
     }
     async fn upload_attachment(&self, id: String) -> Result<bool, UiError> {
-        let mut world = self.at();
-        world.uploads.push(id);
-        world.upload.clone()
+        // What is there already costs nothing.
+        let is_new = !self.at().uploads.contains(&id);
+        let latency = self.at().upload_latency;
+        self.at().uploads.push(id);
+        if is_new {
+            sleep(latency).await;
+        }
+        self.at().upload.clone()
     }
-    async fn convert_attachments(&self) -> Result<(), UiError> {
-        Ok(())
+    async fn convert_attachments(&self) -> Result<bool, UiError> {
+        let mut world = self.at();
+        world.conversions += 1;
+        world.convertible = world.convertible.saturating_sub(1);
+        Ok(world.convertible > 0)
     }
     fn connect(&self, on_remote_change: RemoteListener) -> Result<(), UiError> {
         let mut world = self.at();
@@ -233,6 +251,13 @@ const AT: u64 = 1_755_512_000;
 const CURSOR: &str = "2026-08-18T11:00:00Z";
 const EXPIRED: &str = "Authentication expired. Please log in again.";
 const TICK: Duration = Duration::from_millis(100);
+
+/// Wait until no file is on its way any more.
+async fn transferred<B: SyncBackend>(engine: &SyncEngine<B>) {
+    while engine.state().transferring {
+        sleep(Duration::from_millis(100)).await;
+    }
+}
 
 struct Setup {
     engine: Arc<SyncEngine<Fake>>,
@@ -258,6 +283,9 @@ impl Setup {
             may_open_more: false,
             positions_moved: 0,
             latency: Duration::ZERO,
+            upload_latency: Duration::ZERO,
+            convertible: 0,
+            crash: false,
             pushed_stashes: vec![],
             pushed_contexts: vec![],
             imported_stashes: vec![],
@@ -268,6 +296,7 @@ impl Setup {
             synced_positions: vec![],
             forgotten_removals: vec![],
             uploads: vec![],
+            conversions: 0,
             queued: 0,
             dropped: vec![],
             forgotten_uploads: vec![],
@@ -289,7 +318,15 @@ impl Setup {
     async fn started(prepare: impl FnOnce(&mut World)) -> Self {
         let setup = Self::new(prepare);
         setup.engine.start(None).await;
+        transferred(&setup.engine).await;
         setup
+    }
+
+    /// Sync, and wait for the files that go up afterwards.
+    async fn sync(&self) -> bool {
+        let done = self.engine.sync().await;
+        transferred(&self.engine).await;
+        done
     }
 
     fn at(&self) -> MutexGuard<'_, World> {
@@ -953,13 +990,19 @@ async fn a_tombstone_deletes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_missing_description_does_not_blank_ours() {
+async fn only_a_removed_description_blanks_ours() {
+    // A server from before descriptions were synced does not send one. Taken for the same, a
+    // description that was cleared elsewhere stayed here, and went back up with the next edit.
     let setup = Setup::started(|w| {
         let mut mine = context("c1", "Project", AT - 2000);
         mine.description = Some("local notes".into());
-        w.contexts = vec![mine];
+        let mut cleared = mine.clone();
+        cleared.id = "c3".into();
+        w.contexts = vec![mine, cleared];
         w.context_reply = Ok(reply(json!([
-            { "id": "c1", "name": "Project", "description": null, "rules": [],
+            { "id": "c1", "name": "Project", "rules": [],
+              "lastUsed": null, "updatedAt": iso(AT), "deletedAt": null },
+            { "id": "c3", "name": "Project", "description": null, "rules": [],
               "lastUsed": null, "updatedAt": iso(AT), "deletedAt": null },
             { "id": "c2", "name": "Remote", "description": "from elsewhere", "rules": [],
               "lastUsed": null, "updatedAt": iso(AT), "deletedAt": null },
@@ -968,7 +1011,8 @@ async fn a_missing_description_does_not_blank_ours() {
     .await;
     let imported = setup.at().imported_contexts[0].clone();
     assert_eq!(imported[0].description.as_deref(), Some("local notes"));
-    assert_eq!(imported[1].description.as_deref(), Some("from elsewhere"));
+    assert_eq!(imported[1].description, None);
+    assert_eq!(imported[2].description.as_deref(), Some("from elsewhere"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1067,13 +1111,94 @@ fn many_files(count: usize) -> Vec<StashItem> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_sync_uploads_only_so_many() {
+async fn a_large_file_does_not_hold_up_the_text() {
+    // Uploads were part of the sync, so for as long as one took nothing else moved.
+    let setup = Setup::started(|w| w.upload = Ok(true)).await;
+    setup.at().stashes = Ok(many_files(2));
+    setup.at().upload_latency = Duration::from_secs(40 * 60);
+    for _ in 0..3 {
+        assert!(setup.engine.sync().await);
+        assert_eq!(setup.status(), SyncStatus::Success);
+    }
+    assert_eq!(setup.syncs(), 4);
+    assert_eq!(setup.at().uploads.len(), 0, "just about to start");
+    transferred(&setup.engine).await;
+    // One after the other, and looked for once more because of the syncs in between.
+    assert_eq!(setup.at().uploads[..4], ["a0", "a1", "a0", "a1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_files_are_converted_round_by_round() {
     let setup = Setup::started(|w| {
-        w.stashes = Ok(many_files(25));
-        w.upload = Ok(true);
+        w.stashes = Ok(many_files(1));
+        w.convertible = 3;
     })
     .await;
-    assert_eq!(setup.at().uploads.len(), MAX_UPLOADS_PER_CYCLE);
+    assert_eq!(setup.at().conversions, 3);
+    assert_eq!(
+        setup.at().uploads.len(),
+        3,
+        "new files are not kept waiting"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_uploaded_to_a_stash_that_is_gone() {
+    // The list was read before the sync, so the file of a stash it had just deleted went up
+    // all the same, and stayed there for good.
+    let setup = Setup::started(|w| w.stashes = Ok(many_files(1))).await;
+    setup.at().uploads.clear();
+    assert!(setup.engine.sync().await);
+    let mut deleted = many_files(1);
+    deleted[0].deleted = true;
+    setup.at().stashes = Ok(deleted);
+    transferred(&setup.engine).await;
+    assert!(setup.at().uploads.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn uploads_end_with_the_account_they_are_for() {
+    let setup = Setup::started(|_| {}).await;
+    setup.at().stashes = Ok(many_files(3));
+    setup.at().upload_latency = Duration::from_secs(10);
+    assert!(setup.engine.sync().await);
+    sleep(TICK).await;
+    setup.at().config.as_mut().unwrap().user_id = Some("user-2".into());
+    transferred(&setup.engine).await;
+    assert_eq!(setup.at().uploads, ["a0"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_account_is_said_so_and_left_alone_for_a_while() {
+    let setup = Setup::started(|w| {
+        w.stashes = Ok(many_files(3));
+        w.upload = Err(UiError::new("cloud.storage_full", "full"));
+    })
+    .await;
+    let status = setup.engine.status();
+    assert_eq!(
+        (status.status, status.code.as_str()),
+        (SyncStatus::Error, "cloud.storage_full")
+    );
+    assert!(
+        status.detail.is_none(),
+        "there is no next attempt to announce"
+    );
+    assert_eq!(
+        setup.at().uploads.len(),
+        1,
+        "the others would be refused as well"
+    );
+
+    // Still so after a sync that uploaded nothing.
+    setup.sync().await;
+    assert_eq!(setup.at().uploads.len(), 1);
+    assert_eq!(setup.engine.status().code, "cloud.storage_full");
+
+    sleep(STORAGE_FULL_PAUSE).await;
+    setup.at().upload = Ok(true);
+    setup.sync().await;
+    assert_eq!(setup.status(), SyncStatus::Success);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1155,7 +1280,7 @@ async fn an_account_without_our_files_gets_them() {
 
     // With a cursor the server lists only what is confirmed, and that says nothing.
     setup.at().forgotten_uploads.clear();
-    setup.engine.sync().await;
+    setup.sync().await;
     assert!(setup.at().forgotten_uploads.is_empty());
 }
 
@@ -1172,13 +1297,14 @@ async fn a_failing_upload_is_reported_and_tried_again_later() {
     assert_eq!(detail.key, "settings.cloudSync.auth.attachmentUploadFailed");
     assert_eq!((detail.values.minutes, detail.values.count), (1, 0));
 
-    // Not yet: the whole file would go over the wire again on every sync.
-    setup.engine.sync().await;
+    // Not yet: the whole file would go over the wire again on every sync. And still said.
+    setup.sync().await;
     assert_eq!(setup.at().uploads.len(), 1);
+    assert_eq!(setup.status(), SyncStatus::Error);
 
-    sleep(UPLOAD_RETRY_BASE).await;
+    // By itself, when the message says so.
     setup.at().upload = Ok(true);
-    setup.engine.sync().await;
+    sleep(UPLOAD_RETRY_BASE).await;
     assert_eq!(setup.at().uploads.len(), 2);
     assert_eq!(setup.status(), SyncStatus::Success);
 }
@@ -1191,7 +1317,7 @@ async fn a_failure_is_forgotten_with_the_file_it_was_about() {
     })
     .await;
     setup.at().stashes = Ok(many_files(0));
-    setup.engine.sync().await;
+    setup.sync().await;
     assert_eq!(setup.status(), SyncStatus::Success);
 }
 
@@ -1290,17 +1416,14 @@ async fn a_sync_does_not_leave_its_cursor_to_the_next_account() {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_does_not_end_syncing_for_good() {
-    static LEFT: AtomicUsize = AtomicUsize::new(1);
     let setup = Setup::started(|_| {}).await;
+    setup.at().crash = true;
     let engine = setup.engine.clone();
-    let crashed = tokio::spawn(async move {
-        engine.syncing.store(true, Ordering::Release);
-        let _guard = SyncingGuard(&engine.syncing);
-        if LEFT.fetch_sub(1, Ordering::Relaxed) == 1 {
-            panic!("on purpose");
-        }
-    });
+    let crashed = tokio::spawn(async move { engine.sync().await });
     assert!(crashed.await.is_err());
+    // The fake was held while it panicked, which says nothing about the engine.
+    setup.fake.0.clear_poison();
+    setup.at().crash = false;
     assert!(setup.engine.sync().await);
 }
 
@@ -1313,6 +1436,10 @@ struct Cloud {
     clock: u64,
     stashes: HashMap<String, (u64, Value)>,
     contexts: HashMap<String, (u64, Value)>,
+    /// The files whose upload was confirmed. The others are kept from the devices.
+    files: HashSet<String>,
+    /// The attachments that were taken out, by stash.
+    removed: HashMap<String, HashSet<String>>,
 }
 
 impl Cloud {
@@ -1329,9 +1456,35 @@ impl Cloud {
         };
         for record in payload[field].as_array().unwrap() {
             let id = record["id"].as_str().unwrap().to_string();
-            let known = table.get(&id).map(|(_, r)| server_seconds(r, "createdAt"));
-            if known.is_none_or(|known| server_seconds(record, "createdAt") > known) {
-                table.insert(id, (now, record.clone()));
+            let removed = self.removed.entry(id.clone()).or_default();
+            let files = record["attachments"].as_array().into_iter().flatten();
+            let taken_out = files.filter(|f| f["deleted"] == true);
+            removed.extend(taken_out.map(|f| f["id"].as_str().unwrap().to_string()));
+            let known = table
+                .get(&id)
+                .map(|(_, r)| r.clone())
+                .unwrap_or(Value::Null);
+            let is_newer =
+                server_seconds(record, "createdAt") > server_seconds(&known, "createdAt");
+            let mut merged = if is_newer {
+                record.clone()
+            } else {
+                known.clone()
+            };
+            // An attachment a device does not list yet is not one it took out.
+            if let Some(files) = merged["attachments"].as_array().cloned() {
+                let others = known["attachments"].as_array().into_iter().flatten();
+                let mut all = files;
+                for file in others {
+                    if !all.iter().any(|f| f["id"] == file["id"]) {
+                        all.push(file.clone());
+                    }
+                }
+                all.retain(|f| !removed.contains(f["id"].as_str().unwrap()));
+                merged["attachments"] = json!(all);
+            }
+            if merged != known {
+                table.insert(id, (now, merged));
             }
         }
         let changed = table.values().filter(|(at, _)| *at > since);
@@ -1343,7 +1496,30 @@ impl Cloud {
         {
             file["createdAt"] = json!("2026-08-18T10:00:00Z");
         }
+        for record in synced.iter_mut() {
+            let id = record["id"].as_str().unwrap().to_string();
+            if let Some(files) = record["attachments"].as_array_mut() {
+                files.retain(|f| self.files.contains(f["id"].as_str().unwrap()));
+                record["removedAttachments"] = json!(self.removed.get(&id));
+            }
+        }
         json!({ "synced": synced, "serverTime": iso(now) })
+    }
+
+    /// Confirm an upload, which every device hears of like of a change.
+    fn upload(&mut self, id: &str) -> Result<bool, UiError> {
+        if self.removed.values().any(|gone| gone.contains(id)) {
+            return Err(UiError::new("cloud.attachment_removed", "removed"));
+        }
+        self.clock += 1;
+        let holds = |r: &Value| {
+            let mut files = r["attachments"].as_array().into_iter().flatten();
+            files.any(|f| f["id"] == id)
+        };
+        let stash = self.stashes.values_mut().find(|(_, r)| holds(r));
+        let (at, _) = stash.expect("the stash has to be there first");
+        *at = self.clock;
+        Ok(self.files.insert(id.to_string()))
     }
 }
 
@@ -1390,10 +1566,37 @@ impl Device {
             .unwrap();
     }
 
-    fn read(&self, id: &str) -> Option<String> {
+    fn stash(&self, id: &str) -> Option<StashItem> {
         let stashes = self.db.lock().unwrap().get_stashes().unwrap();
-        stashes.into_iter().find(|s| s.id == id).map(|s| s.content)
+        stashes.into_iter().find(|s| s.id == id)
     }
+
+    fn read(&self, id: &str) -> Option<String> {
+        self.stash(id).map(|s| s.content)
+    }
+
+    fn files(&self, id: &str) -> Vec<String> {
+        let stash = self.stash(id).expect("the stash is gone");
+        stash.attachments.into_iter().map(|a| a.id).collect()
+    }
+
+    /// Save a stash with exactly these files.
+    fn attach(&self, id: &str, content: &str, files: &[&str]) {
+        let files = files.iter().map(|id| attachment(id, "/cache/x.png"));
+        let stash = with_files(stash(id, content, 0), files.collect());
+        let origin = crate::db::WriteOrigin::LocalEdit;
+        self.db
+            .lock()
+            .unwrap()
+            .save_stash(&stash, None, origin)
+            .unwrap();
+    }
+}
+
+/// Sync, and wait for the files that go up afterwards.
+async fn sync_all(engine: &SyncEngine<Device>) {
+    assert!(engine.sync().await, "{:?}", engine.status().message);
+    transferred(engine).await;
 }
 
 fn sql<T>(result: rusqlite::Result<T>) -> Result<T, UiError> {
@@ -1404,8 +1607,8 @@ impl SyncBackend for Device {
     fn config(&self) -> Option<CloudConfig> {
         Some(self.config.lock().unwrap().clone())
     }
-    async fn save_cursor(&self, _: Option<String>, cursor: String) {
-        self.config.lock().unwrap().last_sync_at = Some(cursor);
+    async fn save_cursor(&self, user_id: Option<String>, cursor: String) {
+        self.config.lock().unwrap().advance(&user_id, cursor);
     }
     async fn refresh_account(&self) -> Result<(), UiError> {
         Ok(())
@@ -1461,17 +1664,21 @@ impl SyncBackend for Device {
     fn mark_contexts_synced(&self, ids: &[String]) -> Result<(), UiError> {
         sql(self.db.lock().unwrap().mark_synced("contexts", ids))
     }
-    fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError> {
-        sql(self.db.lock().unwrap().mark_positions_synced(ids))
+    fn mark_positions_synced(&self, ids: &[String], latest: u64) -> Result<(), UiError> {
+        sql(self.db.lock().unwrap().mark_positions_synced(ids, latest))
     }
     fn import_stashes(&self, stashes: Vec<StashItem>) -> Result<(), UiError> {
-        sql(self.db.lock().unwrap().import_stashes(&stashes))
+        sql(self.db.lock().unwrap().import_stashes(&stashes)).map(|_| ())
     }
     fn import_contexts(&self, contexts: Vec<Context>) -> Result<(), UiError> {
         sql(self.db.lock().unwrap().import_contexts(&contexts)).map(|_| ())
     }
-    fn import_positions(&self, positions: Vec<StashPosition>) -> Result<usize, UiError> {
-        sql(self.db.lock().unwrap().import_positions(&positions))
+    fn import_positions(
+        &self,
+        positions: Vec<StashPosition>,
+        latest: u64,
+    ) -> Result<usize, UiError> {
+        sql(self.db.lock().unwrap().import_positions(&positions, latest))
     }
     async fn push_stashes(&self, payload: Value) -> Reply {
         let answer = self.cloud.lock().unwrap().exchange(false, &payload);
@@ -1482,11 +1689,11 @@ impl SyncBackend for Device {
     async fn push_contexts(&self, payload: Value) -> Reply {
         Ok(self.cloud.lock().unwrap().exchange(true, &payload))
     }
-    async fn upload_attachment(&self, _: String) -> Result<bool, UiError> {
-        Ok(false)
+    async fn upload_attachment(&self, id: String) -> Result<bool, UiError> {
+        self.cloud.lock().unwrap().upload(&id)
     }
-    async fn convert_attachments(&self) -> Result<(), UiError> {
-        Ok(())
+    async fn convert_attachments(&self) -> Result<bool, UiError> {
+        Ok(false)
     }
     fn connect(&self, _: RemoteListener) -> Result<(), UiError> {
         Ok(())
@@ -1527,6 +1734,61 @@ async fn two_devices_end_up_with_the_same_stash() {
     b.sync().await;
     a.sync().await;
     assert_eq!(a.backend.read(NOTE), None);
+}
+
+const FILES: [&str; 2] = [
+    "00000000-0000-4000-8000-0000000000f1",
+    "00000000-0000-4000-8000-0000000000f2",
+];
+
+#[tokio::test(start_paused = true)]
+async fn an_edit_made_before_a_file_arrives_does_not_take_it_out() {
+    let cloud = Arc::new(Mutex::new(Cloud::default()));
+    let (a, b) = (Device::engine("a", &cloud), Device::engine("b", &cloud));
+    a.start(None).await;
+    b.start(None).await;
+    a.backend.attach(NOTE, "from a", &FILES[..1]);
+    a.backend.backdate(NOTE, 60);
+
+    // The text is there before the file is.
+    assert!(a.sync().await);
+    sync_all(&b).await;
+    assert!(b.backend.files(NOTE).is_empty());
+    b.backend.write(NOTE, "edited on b");
+    transferred(&a).await;
+    sync_all(&b).await;
+    sync_all(&a).await;
+    sync_all(&b).await;
+    for device in [&a.backend, &b.backend] {
+        assert_eq!(device.read(NOTE).as_deref(), Some("edited on b"));
+        assert_eq!(device.files(NOTE), FILES[..1]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_removed_on_two_devices_are_gone_on_both() {
+    let cloud = Arc::new(Mutex::new(Cloud::default()));
+    let (a, b) = (Device::engine("a", &cloud), Device::engine("b", &cloud));
+    a.start(None).await;
+    b.start(None).await;
+    a.backend.attach(NOTE, "two files", &FILES);
+    a.backend.backdate(NOTE, 60);
+    sync_all(&a).await;
+    sync_all(&b).await;
+    assert_eq!(b.backend.files(NOTE).len(), 2);
+
+    let remove = |device: &Device, id: &str| {
+        let db = device.db.lock().unwrap();
+        crate::stash_ops::remove_attachment(&db.conn, id).unwrap();
+    };
+    remove(&a.backend, FILES[0]);
+    remove(&b.backend, FILES[1]);
+    for _ in 0..2 {
+        sync_all(&a).await;
+        sync_all(&b).await;
+    }
+    assert!(a.backend.files(NOTE).is_empty());
+    assert!(b.backend.files(NOTE).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

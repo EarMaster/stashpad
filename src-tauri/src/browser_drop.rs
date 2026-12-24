@@ -245,17 +245,8 @@ mod macos {
             ));
         };
 
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_DOWNLOAD_BYTES)
-        {
-            return Err("the image is larger than 50 MB".into());
-        }
-        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-            return Err("the image is larger than 50 MB".into());
-        }
-        Ok((bytes.to_vec(), ext))
+        let bytes = crate::net::read_body(response, MAX_DOWNLOAD_BYTES).await?;
+        Ok((bytes, ext))
     }
 
     fn tiff_to_png(tiff: &[u8]) -> Option<Vec<u8>> {

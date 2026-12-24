@@ -44,6 +44,7 @@ mod localkey;
 mod logging;
 mod models;
 mod navigation_guard;
+mod net;
 mod project_digest;
 mod project_folders;
 mod settings;
@@ -64,7 +65,6 @@ mod window_frame;
 use db::DbManager;
 use models::{AppContext, Context};
 use settings::load_settings_from_disk;
-use stashes::perform_startup_cleanup;
 use state::{lock_or_recover, DbState, SettingsState, TrackerState, WsState};
 use utils::{
     apply_window_background, apply_window_effects_to_window, ensure_storage_ready, get_app_dir,
@@ -289,8 +289,9 @@ pub fn run() {
     let db_state_for_setup = db_state.clone();
 
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            log::info!("Single instance triggered: argv={:?}, cwd={:?}", argv, cwd);
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+            // Not what they are: after linking, the browser passes the sign-in code here.
+            log::info!("A second instance was started ({} arguments)", argv.len());
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
@@ -326,7 +327,7 @@ pub fn run() {
             // held at once - the same ordering every command uses.
             {
                 let settings = settings_state_for_setup.lock_settings().clone();
-                perform_startup_cleanup(&mut db_state_for_setup.lock_db(), &settings);
+                stashes::tidy_up_at_startup(&db_state_for_setup, &settings);
             }
 
             sync_host::attach(app.handle().clone());

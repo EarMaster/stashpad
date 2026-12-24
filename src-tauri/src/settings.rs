@@ -17,7 +17,7 @@ use crate::keychain::{
     keychain_status, store_api_key_in_keychain, store_cloud_token_in_keychain, KeychainStatus,
 };
 use crate::localkey;
-use crate::models::{default_cloud_endpoint, CloudConfig, Settings};
+use crate::models::{CloudConfig, Settings};
 use crate::state::{lock_or_recover, SettingsState};
 use crate::uierror::UiError;
 use crate::utils::{get_app_dir, write_private};
@@ -275,18 +275,7 @@ pub fn validate_settings(mut settings: Settings) -> Settings {
 
     // Ensure cloud_config exists with default endpoint if not present
     if settings.cloud_config.is_none() {
-        settings.cloud_config = Some(CloudConfig {
-            enabled: false,
-            endpoint: default_cloud_endpoint(),
-            user_id: None,
-            email: None,
-            access_token: None,
-            subscription_tier: None,
-            subscription_status: None,
-            subscription_period_end: None,
-            enterprise_owner_id: None,
-            last_sync_at: None,
-        });
+        settings.cloud_config = Some(CloudConfig::default());
     }
 
     settings
@@ -735,6 +724,7 @@ fn keep_backend_fields(incoming: &mut Settings, current: &Settings) {
     new.subscription_status = current.subscription_status.clone();
     new.subscription_period_end = current.subscription_period_end.clone();
     new.enterprise_owner_id = current.enterprise_owner_id.clone();
+    new.has_cloud_storage = current.has_cloud_storage;
 }
 
 /// Sign out of the cloud and destroy the stored credential.
@@ -761,15 +751,7 @@ pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), Ui
         let mut settings = state.lock_settings();
 
         if let Some(ref mut config) = settings.cloud_config {
-            config.access_token = None;
-            config.user_id = None;
-            config.email = None;
-            config.subscription_tier = None;
-            config.subscription_status = None;
-            config.subscription_period_end = None;
-            config.enterprise_owner_id = None;
-            config.last_sync_at = None;
-            config.enabled = false;
+            config.forget_account();
         }
     }
     // The next account must not find this one's key.
@@ -781,6 +763,8 @@ pub async fn cloud_logout(state: State<'_, Arc<SettingsState>>) -> Result<(), Ui
         // The credential is gone behind the cache's back, so drop what it remembers or
         // a later save of the same token would be skipped as unchanged.
         invalidate_secret_cache();
+        // Whoever has the computer next is not to open the rest without the passphrase.
+        crate::localkey::forget_remembered();
     })
     .await;
 

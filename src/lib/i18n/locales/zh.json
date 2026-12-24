@@ -216,7 +216,7 @@
       "usage": {
         "attachments": "{count} 个附件",
         "records": "{stashes} 个暂存项，{contexts} 个上下文",
-        "overQuota": "你已超出存储配额。目前不会阻止任何操作，但请移除不再需要的附件。"
+        "overQuota": "你已超出存储配额。文本仍会继续同步，但新附件不会。请删除不再需要的附件以腾出空间。"
       },
       "title": "云同步",
       "beta": {
@@ -690,8 +690,9 @@
       "subscription_required": "云同步需要订阅。你可以在设置中升级。",
       "recovery_unconfirmed": "在你确认恢复码之前不会同步任何内容。请前往设置中的“加密”。",
       "changes_refused": "服务器未接受你的部分更改，它们只保存在这台设备上。",
+      "unreachable": "目前无法连接 Stashpad Cloud。请检查网络连接后重试。",
       "attachment_removed": "此附件已在另一台设备上移除。",
-      "storage_full": "你的云存储空间已满。请删除一些附件，或升级以获得更多空间。"
+      "storage_full": "你的云存储空间已满，新附件只保留在这台设备上。文本仍会继续同步。请删除不再需要的附件以腾出空间。"
     },
     "ai": {
       "cut_off": "文本过长，AI 提供商在完成之前就停止了。没有进行任何更改。"

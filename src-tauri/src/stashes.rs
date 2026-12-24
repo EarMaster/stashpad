@@ -226,29 +226,47 @@ fn completed_stashes(db: &DbManager, cutoff: Option<&str>) -> Vec<String> {
     })
 }
 
-/// Returns how many stashes were removed, so the caller can skip refreshing the UI when
-/// there was nothing to clean - the periodic trigger runs every five minutes and almost
-/// always has nothing to do.
-pub fn perform_startup_cleanup(db: &mut DbManager, settings: &Settings) -> usize {
+/// Delete the completed stashes whose time has come. Returns them, so the caller can remove
+/// their files once it has let go of the database: on a slow disk every other command waited
+/// for that.
+fn clear_completed(db: &mut DbManager, settings: &Settings) -> Vec<String> {
     let stale = match settings.clear_completed_strategy.as_str() {
         "on-close" => completed_stashes(db, None),
         "after-n-days" => {
             let cutoff = crate::time::days_ago_iso(settings.clear_completed_days as i64);
             completed_stashes(db, Some(&cutoff))
         }
-        _ => return 0,
+        _ => return Vec::new(),
     };
     if stale.is_empty() {
-        return 0;
+        return stale;
     }
 
     log::info!("Cleanup: clearing {} completed stash(es)", stale.len());
     if let Err(e) = db.delete_stashes(&stale) {
         log::error!("Cleanup: could not delete the stashes: {}", e);
-        return 0;
+        return Vec::new();
     }
-    stash_ops::remove_files(&cache_dir(), &stale);
-    stale.len()
+    stale
+}
+
+/// Bring the stashes and their files in order, before anything shows them.
+pub fn tidy_up_at_startup(db: &Arc<DbState>, settings: &Settings) {
+    let cache = cache_dir();
+    let mut gone = {
+        let mut db = db.lock_db();
+        if let Err(e) = db.adopt_cache(&cache) {
+            log::error!("[Attachments] Could not check where the files are: {}", e);
+        }
+        clear_completed(&mut db, settings)
+    };
+    match db.lock_db().release_deleted_files() {
+        Ok(ids) => gone.extend(ids),
+        Err(e) => log::error!("Cleanup: could not look for left-over files: {}", e),
+    }
+    if !gone.is_empty() {
+        tauri::async_runtime::spawn_blocking(move || stash_ops::remove_files(&cache, &gone));
+    }
 }
 
 /// Store the order of the queue: `ids`, first to last.
@@ -273,12 +291,18 @@ pub async fn trigger_auto_cleanup(
     // command fires every five minutes from the frontend, so it was a standing
     // deadlock risk against the commands that take settings then db.
     let settings = settings_state.lock_settings().clone();
-    let removed = perform_startup_cleanup(&mut state.lock_db(), &settings);
+    let removed = clear_completed(&mut state.lock_db(), &settings);
+    let count = removed.len() as u32;
     // Only when something went: this runs every five minutes and usually finds nothing.
-    if removed > 0 {
+    if count > 0 {
         crate::sync_host::local_change();
+        run_blocking(move || {
+            stash_ops::remove_files(&cache_dir(), &removed);
+            Ok(())
+        })
+        .await?;
     }
-    Ok(removed as u32)
+    Ok(count)
 }
 
 /// Metadata that travels alongside a raw asset upload.

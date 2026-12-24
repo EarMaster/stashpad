@@ -226,9 +226,52 @@ pub struct CloudConfig {
     /// Enterprise owner ID if part of a team
     #[serde(default)]
     pub enterprise_owner_id: Option<String>,
+    /// Whether the account may sync right now, as the server decides it. Absent from servers
+    /// before December 2026.
+    #[serde(default)]
+    pub has_cloud_storage: Option<bool>,
     /// Last sync timestamp
     #[serde(default)]
     pub last_sync_at: Option<String>,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: default_cloud_endpoint(),
+            user_id: None,
+            email: None,
+            access_token: None,
+            subscription_tier: None,
+            subscription_status: None,
+            subscription_period_end: None,
+            enterprise_owner_id: None,
+            has_cloud_storage: None,
+            last_sync_at: None,
+        }
+    }
+}
+
+impl CloudConfig {
+    /// Forget everything that is about the linked account. Which server it is on stays.
+    pub fn forget_account(&mut self) {
+        *self = Self {
+            endpoint: std::mem::take(&mut self.endpoint),
+            ..Self::default()
+        };
+    }
+
+    /// Note how far the account `user_id` has synced. False when it is not the one linked any
+    /// more: a cursor left behind for the next account would make its first sync incremental,
+    /// and everything not flagged as changed would never be sent.
+    pub fn advance(&mut self, user_id: &Option<String>, cursor: String) -> bool {
+        let is_linked = self.user_id == *user_id;
+        if is_linked {
+            self.last_sync_at = Some(cursor);
+        }
+        is_linked
+    }
 }
 
 pub fn default_cloud_endpoint() -> String {

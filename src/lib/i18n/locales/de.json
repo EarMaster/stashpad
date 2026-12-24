@@ -216,7 +216,7 @@
       "usage": {
         "attachments": "{count} Anhänge",
         "records": "{stashes} Stashes, {contexts} Kontexte",
-        "overQuota": "Dein Speicherkontingent ist überschritten. Es wird nichts blockiert, bitte lösche aber nicht mehr benötigte Anhänge."
+        "overQuota": "Dein Speicherkontingent ist überschritten. Texte werden weiter abgeglichen, neue Anhänge nicht. Lösche nicht mehr benötigte Anhänge, um Platz zu schaffen."
       },
       "title": "Cloud-Synchronisierung",
       "beta": {
@@ -690,8 +690,9 @@
       "subscription_required": "Für die Cloud-Synchronisierung brauchst du ein Abo. Du kannst es in den Einstellungen abschließen.",
       "recovery_unconfirmed": "Es wird nichts synchronisiert, bis du deinen Wiederherstellungscode bestätigst. Öffne dafür die Verschlüsselung in den Einstellungen.",
       "changes_refused": "Der Server hat einige deiner Änderungen nicht angenommen, sie sind nur auf diesem Gerät.",
+      "unreachable": "Stashpad Cloud ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.",
       "attachment_removed": "Dieser Anhang wurde auf einem anderen Gerät entfernt.",
-      "storage_full": "Dein Cloud-Speicher ist voll. Entferne Anhänge oder erweitere dein Abo, um mehr hinzuzufügen."
+      "storage_full": "Dein Cloud-Speicher ist voll, neue Anhänge bleiben deshalb auf diesem Gerät. Texte werden weiter abgeglichen. Lösche nicht mehr benötigte Anhänge, um Platz zu schaffen."
     },
     "ai": {
       "cut_off": "Der KI-Anbieter hat aufgehört, bevor der Text fertig war, weil er zu lang wurde. Es wurde nichts geändert."

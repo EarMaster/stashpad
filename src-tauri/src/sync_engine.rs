@@ -76,18 +76,13 @@ const UPLOAD_RETRY_BASE: Duration = Duration::from_secs(60);
 /// Ceiling on the upload retry delay.
 const UPLOAD_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 
-/// How many attachments one sync cycle will transfer.
-///
-/// Uploads run one at a time and each is bounded only by the 300 s transfer timeout, so a
-/// backlog of stalled files could hold the sync - and therefore stashes and contexts too -
-/// for hours, with the header stuck on "syncing". What is left goes out on the next cycle.
-const MAX_UPLOADS_PER_CYCLE: usize = 10;
+/// How long nothing is uploaded after the server said that the account is full. Every attempt
+/// reads and encrypts a whole file first, and somebody has to make room before one succeeds.
+const STORAGE_FULL_PAUSE: Duration = Duration::from_secs(5 * 60);
 
-/// Wall-clock ceiling on the attachment phase of a single sync.
-///
-/// A cap on the count alone is not enough: ten files that each take the full transfer
-/// timeout is still nearly an hour.
-const ATTACHMENT_PHASE_BUDGET: Duration = Duration::from_secs(2 * 60);
+/// How far ahead of the server's clock an ordering may be. In step with
+/// `not_in_the_future` in `cloud/src/routes/sync.rs`.
+const MAX_CLOCK_SKEW_SECONDS: u64 = 5 * 60;
 
 /// Subscription tiers entitled to cloud sync on their own.
 ///
@@ -97,6 +92,15 @@ const ATTACHMENT_PHASE_BUDGET: Duration = Duration::from_secs(2 * 60);
 /// `enterprise_owner_id` that grants it. Matches `has_cloud_storage` in `cloud/src/quota.rs`
 /// and the check in the website's `AccountDashboard.svelte` - all three move together.
 const SYNC_ENTITLED_TIERS: [&str; 1] = ["pro"];
+
+/// What a server decides that does not say so itself. Only the account's own pause is known
+/// here, not one of the team it belongs to.
+fn is_entitled(config: &CloudConfig) -> bool {
+    let tier = config.subscription_tier.as_deref();
+    let is_paused = config.subscription_status.as_deref() == Some("paused");
+    let has_own_plan = tier.is_some_and(|tier| SYNC_ENTITLED_TIERS.contains(&tier));
+    config.enterprise_owner_id.is_some() || (has_own_plan && !is_paused)
+}
 
 const AUTH_EXPIRED: &str = "Authentication expired. Please log in again.";
 
@@ -229,19 +233,28 @@ pub trait SyncBackend: Send + Sync + 'static {
     fn forget_removed_attachments(&self, ids: &[String]) -> Result<(), UiError>;
     fn mark_stashes_synced(&self, ids: &[String]) -> Result<(), UiError>;
     fn mark_contexts_synced(&self, ids: &[String]) -> Result<(), UiError>;
-    fn mark_positions_synced(&self, ids: &[String]) -> Result<(), UiError>;
-    /// Write records from the server, keeping the server's timestamps.
+    /// `latest` is the latest time an ordering may carry. A device whose clock is ahead has
+    /// stamped its own later than that, and would go on refusing every other device's.
+    fn mark_positions_synced(&self, ids: &[String], latest: u64) -> Result<(), UiError>;
+    /// Write records from the server, keeping the server's timestamps, and remove the files of
+    /// the ones that are deleted now.
     fn import_stashes(&self, stashes: Vec<StashItem>) -> Result<(), UiError>;
     fn import_contexts(&self, contexts: Vec<Context>) -> Result<(), UiError>;
-    /// Returns how many rows moved.
-    fn import_positions(&self, positions: Vec<StashPosition>) -> Result<usize, UiError>;
+    /// Returns how many rows moved. For `latest` see
+    /// [`mark_positions_synced`](Self::mark_positions_synced).
+    fn import_positions(
+        &self,
+        positions: Vec<StashPosition>,
+        latest: u64,
+    ) -> Result<usize, UiError>;
 
     fn push_stashes(&self, payload: Value) -> impl Future<Output = Result<Value, UiError>> + Send;
     fn push_contexts(&self, payload: Value) -> impl Future<Output = Result<Value, UiError>> + Send;
     /// Returns true only when bytes were actually sent.
     fn upload_attachment(&self, id: String) -> impl Future<Output = Result<bool, UiError>> + Send;
-    /// Re-encrypt a few attachments uploaded before encryption was switched on.
-    fn convert_attachments(&self) -> impl Future<Output = Result<(), UiError>> + Send;
+    /// Re-encrypt a few attachments uploaded before encryption was switched on. Returns whether
+    /// there are more it can do.
+    fn convert_attachments(&self) -> impl Future<Output = Result<bool, UiError>> + Send;
 
     /// Listen for changes made on other devices, replacing any connection there is.
     fn connect(&self, on_remote_change: RemoteListener) -> Result<(), UiError>;
@@ -268,6 +281,17 @@ struct EngineState {
     upload_failures: HashMap<String, u32>,
     /// Earliest time a failed upload may be retried.
     upload_retry_after: HashMap<String, Instant>,
+    /// Earliest time anything may be uploaded again after the account was full.
+    storage_full_until: Option<Instant>,
+    /// What the last uploads failed with, until they succeed or their files are gone.
+    upload_problem: Option<UploadProblem>,
+    /// The next attempt at the uploads that failed.
+    upload_retry: Option<JoinHandle<()>>,
+    /// Whether files are being transferred, and whether to look for more afterwards.
+    transferring: bool,
+    transfer_again: bool,
+    /// The account that was last synced, and the stashes it has: the ones files can go to.
+    synced: Option<(Option<String>, HashSet<String>)>,
     /// The account everything was queued for, until a sync with it has succeeded.
     queued_for: Option<Option<String>>,
     /// Syncs that failed in a row, and the next attempt.
@@ -281,6 +305,16 @@ pub struct SyncEngine<B: SyncBackend> {
     me: Weak<Self>,
     syncing: AtomicBool,
     state: Mutex<EngineState>,
+}
+
+/// Why files are not in the cloud yet.
+#[derive(Debug, Clone, PartialEq)]
+struct UploadProblem {
+    code: String,
+    message: String,
+    /// Names the file and when it is tried again. Without one there is nothing to wait for,
+    /// and the translation of `code` says what to do.
+    detail: Option<StatusDetail>,
 }
 
 /// Clears the "a sync is running" flag however the sync ends, a panic included. Left set, it
@@ -387,6 +421,12 @@ impl<B: SyncBackend> SyncEngine<B> {
                 last_remote_sync: None,
                 upload_failures: HashMap::new(),
                 upload_retry_after: HashMap::new(),
+                storage_full_until: None,
+                upload_problem: None,
+                upload_retry: None,
+                transferring: false,
+                transfer_again: false,
+                synced: None,
                 queued_for: None,
                 failures: 0,
                 retry: None,
@@ -590,10 +630,12 @@ impl<B: SyncBackend> SyncEngine<B> {
             }
             // Drop any sync a notification had queued: the socket is going away, and on a
             // logout the deferred sync would otherwise fire against cleared credentials.
-            for task in [state.remote.take(), state.retry.take()]
-                .into_iter()
-                .flatten()
-            {
+            let waiting = [
+                state.remote.take(),
+                state.retry.take(),
+                state.upload_retry.take(),
+            ];
+            for task in waiting.into_iter().flatten() {
                 task.abort();
             }
         }
@@ -604,11 +646,9 @@ impl<B: SyncBackend> SyncEngine<B> {
     fn entitled_config(&self) -> Option<CloudConfig> {
         self.backend.config().filter(|config| {
             config.enabled
-                && (config
-                    .subscription_tier
-                    .as_deref()
-                    .is_some_and(|tier| SYNC_ENTITLED_TIERS.contains(&tier))
-                    || config.enterprise_owner_id.is_some())
+                && config
+                    .has_cloud_storage
+                    .unwrap_or_else(|| is_entitled(config))
         })
     }
 
@@ -859,14 +899,6 @@ impl<B: SyncBackend> SyncEngine<B> {
         }
         self.remove_vanished(&local, &mut outcome)?;
 
-        let uploads = self.upload_pending(&local.stashes, &outcome.gone).await;
-
-        // Never allowed to fail the sync: the stashes it carried are fine either way, and
-        // the pass simply resumes next time.
-        if let Err(e) = self.backend.convert_attachments().await {
-            log::warn!("[CloudSync] Could not re-encrypt older attachments: {}", e);
-        }
-
         self.backend
             .save_cursor(config.user_id.clone(), cursor)
             .await;
@@ -877,16 +909,25 @@ impl<B: SyncBackend> SyncEngine<B> {
         let still_unreadable =
             self.backend
                 .note_records(&outcome.unreadable, &outcome.readable, everything);
-        self.report_outcome(&outcome, uploads, still_unreadable);
+
+        let stashes = local.stashes.into_iter().map(|s| s.id).collect();
+        {
+            let mut state = self.state();
+            let before = state.synced.replace((config.user_id.clone(), stashes));
+            if before.is_some_and(|(user, _)| user != config.user_id) {
+                // Said about the files of another account.
+                state.upload_problem = None;
+                state.storage_full_until = None;
+                state.upload_failures.clear();
+                state.upload_retry_after.clear();
+            }
+        }
+        self.report_outcome(&outcome, still_unreadable);
+        self.start_transfers();
         Ok(Exchange::Finished(true))
     }
 
-    fn report_outcome(
-        &self,
-        outcome: &Outcome,
-        upload_failure: Option<(String, StatusDetail)>,
-        still_unreadable: usize,
-    ) {
+    fn report_outcome(&self, outcome: &Outcome, still_unreadable: usize) {
         let summary = format!(
             "Synced {} stashes, {} contexts",
             outcome.stashes.received, outcome.contexts.received
@@ -924,17 +965,10 @@ impl<B: SyncBackend> SyncEngine<B> {
                 applied,
                 unreadable(still_unreadable),
             );
-        } else if let Some((message, detail)) = upload_failure {
+        } else if self.report_upload_problem(applied) {
             // Stashes syncing while attachments silently fail is not a success. What was
             // pulled *down* is still reported: omitting it left new stashes invisible until
             // something else happened to reload the queue.
-            self.set_status(
-                SyncStatus::Error,
-                Some(&format!("Attachments could not be uploaded: {}", message)),
-                "",
-                applied,
-                Some(detail),
-            );
         } else {
             let detail = (still_unreadable > 0)
                 .then(|| unreadable(still_unreadable))
@@ -1035,8 +1069,13 @@ impl<B: SyncBackend> SyncEngine<B> {
         // Orderings the server accepted are cleared by id. Only rows still in flight are
         // cleared, so a reorder made during the push stays queued.
         let sent: Vec<String> = pushed.iter().map(|p| p.id.clone()).collect();
+        // Like the server, which stores none that is later. A server that does not say what
+        // time it is does not limit anything.
+        let latest = text(response, "serverTime")
+            .and_then(seconds_of)
+            .map_or(i64::MAX as u64, |now| now + MAX_CLOCK_SKEW_SECONDS);
         if !sent.is_empty() {
-            self.backend.mark_positions_synced(&sent)?;
+            self.backend.mark_positions_synced(&sent, latest)?;
         }
 
         // Orderings from other devices, without the ones we just sent coming back. They
@@ -1050,7 +1089,7 @@ impl<B: SyncBackend> SyncEngine<B> {
             .map(|p| parse::<StashPosition>(p.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         if !incoming.is_empty() {
-            outcome.applied |= self.backend.import_positions(incoming)? > 0;
+            outcome.applied |= self.backend.import_positions(incoming, latest)? > 0;
         }
         Ok(())
     }
@@ -1211,12 +1250,14 @@ impl<B: SyncBackend> SyncEngine<B> {
             let seconds = server_seconds(record, "lastUsed");
             let theirs = Context {
                 name: parse(record["name"].clone())?,
-                // Fall back to the local value: an older server record that predates
-                // description syncing must not blank out what this device already has.
-                description: record["description"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| mine.and_then(|mine| mine.description.clone())),
+                // A server from before descriptions were synced does not send the field, and
+                // that must not blank out what this device has. One that sends `null` says
+                // that there is none: taken for the same, a description that was removed
+                // came back with the next edit made here.
+                description: match record.get("description") {
+                    None => mine.and_then(|mine| mine.description.clone()),
+                    Some(theirs) => theirs.as_str().map(str::to_string),
+                },
                 rules: parse::<Vec<ContextRule>>(record["rules"].clone())?,
                 last_used: text(record, "lastUsed").map(str::to_string),
                 updated_at: Some(seconds),
@@ -1240,58 +1281,109 @@ impl<B: SyncBackend> SyncEngine<B> {
         Ok(true)
     }
 
+    /// Send the files that are not in the cloud yet, and re-encrypt older ones.
+    ///
+    /// Beside the syncing and not within it: a large file on a slow line takes most of an hour,
+    /// and for that long no text went out or came in either. One at a time all the same; a
+    /// sync that ends while files are on their way has them looked for once more.
+    fn start_transfers(&self) {
+        {
+            let mut state = self.state();
+            if state.transferring {
+                state.transfer_again = true;
+                return;
+            }
+            state.transferring = true;
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        self.runtime.spawn(async move {
+            loop {
+                // In a task of its own, or a panic in there would end uploading for good.
+                let engine = me.clone();
+                let round = me.runtime.spawn(async move { engine.transfer().await });
+                let more = round.await.unwrap_or_else(|e| {
+                    log::error!("[CloudSync] Transferring files failed: {}", e);
+                    false
+                });
+                let mut state = me.state();
+                if !std::mem::take(&mut state.transfer_again) && !more {
+                    state.transferring = false;
+                    return;
+                }
+            }
+        });
+    }
+
+    /// One round of transfers. Returns whether to go on with another.
+    async fn transfer(&self) -> bool {
+        let Some((user, stashes)) = self.state().synced.clone() else {
+            return false;
+        };
+        if let Err(e) = self.upload_pending(&user, &stashes).await {
+            log::warn!("[CloudSync] Could not look for files to upload: {}", e);
+        }
+        if !self.is_linked_to(&user) {
+            return false;
+        }
+        // Nothing depends on it, and the pass simply resumes next time.
+        self.backend
+            .convert_attachments()
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("[CloudSync] Could not re-encrypt older attachments: {}", e);
+                false
+            })
+    }
+
+    fn is_linked_to(&self, user: &Option<String>) -> bool {
+        self.entitled_config().is_some_and(|c| c.user_id == *user)
+    }
+
     /// Push any attachment whose bytes are not in the cloud yet.
     ///
     /// The upload is idempotent: it returns immediately for attachments already there, and
-    /// for metadata-only rows whose file has not been downloaded yet.
+    /// for metadata-only rows whose file has not been downloaded yet. Other devices hear of a
+    /// finished upload from the server.
     ///
-    /// Returns the first failure. Other devices hear of a finished upload from the server.
+    /// `on_server` are the stashes the account has. One that was made since has to get there
+    /// itself first.
     async fn upload_pending(
         &self,
-        stashes: &[StashItem],
-        gone: &HashSet<String>,
-    ) -> Option<(String, StatusDetail)> {
-        // Only attachments this device holds bytes for, belonging to stashes that still
-        // exist. A deleted stash's files are still on disk, so nothing ever marks them done
-        // and each cycle re-sent megabytes for records the user had thrown away.
-        let attachments = stashes
+        user: &Option<String>,
+        on_server: &HashSet<String>,
+    ) -> Result<(), UiError> {
+        // Read now and not taken over from the sync, which may have deleted some of them. A
+        // file uploaded to a stash that is deleted already stayed in the cloud for good.
+        let stashes = self.backend.load_stashes()?;
+        // Only attachments this device holds bytes for.
+        let attachments: Vec<&Attachment> = stashes
             .iter()
-            .filter(|s| !s.deleted)
+            .filter(|s| !s.deleted && on_server.contains(&s.id))
             .flat_map(|s| &s.attachments)
-            .filter(|a| !a.file_path.trim().is_empty() && !gone.contains(&a.id));
+            .filter(|a| !a.file_path.trim().is_empty())
+            .collect();
 
         let mut failures: Vec<(&Attachment, String, Instant)> = Vec::new();
-        let begun = Instant::now();
-        let deadline = begun + ATTACHMENT_PHASE_BUDGET;
-        let mut attempted = 0;
-        let mut deferred = 0;
+        let mut is_full = {
+            let state = self.state();
+            let until = state.storage_full_until;
+            until.is_some_and(|until| Instant::now() < until)
+        };
 
-        for attachment in attachments {
+        for attachment in &attachments {
+            if is_full || !self.is_linked_to(user) {
+                break;
+            }
             // Back off after a failure instead of re-sending the whole file on every sync. A
             // permanently broken attachment would otherwise burn its full size in bandwidth
             // on every cycle, indefinitely.
             let retry_after = self.state().upload_retry_after.get(&attachment.id).copied();
-            if retry_after.is_some_and(|at| begun < at) {
-                continue;
-            }
-            if attempted >= MAX_UPLOADS_PER_CYCLE || Instant::now() >= deadline {
-                deferred += 1;
+            if retry_after.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
 
             match self.backend.upload_attachment(attachment.id.clone()).await {
-                Ok(sent) => {
-                    // Only a real transfer counts against the budget. Charging the no-ops to
-                    // it made this loop immortal: anyone with more attachments than the
-                    // budget deferred the same remainder every cycle and re-triggered a sync
-                    // 2 s later, forever.
-                    if sent {
-                        attempted += 1;
-                    }
-                    let mut state = self.state();
-                    state.upload_failures.remove(&attachment.id);
-                    state.upload_retry_after.remove(&attachment.id);
-                }
+                Ok(_) => self.forget_upload_failure(&attachment.id),
                 // Taken out on another device while this one was about to send it.
                 Err(e) if e.code == "cloud.attachment_removed" => {
                     let id = std::slice::from_ref(&attachment.id);
@@ -1299,9 +1391,20 @@ impl<B: SyncBackend> SyncEngine<B> {
                         log::warn!("[CloudSync] Could not remove an attachment: {}", e);
                     }
                 }
+                // The next one would be refused just the same.
+                Err(e) if e.code == STORAGE_FULL => {
+                    log::warn!("[CloudSync] The cloud storage is full");
+                    self.forget_upload_failure(&attachment.id);
+                    let mut state = self.state();
+                    state.storage_full_until = Some(Instant::now() + STORAGE_FULL_PAUSE);
+                    state.upload_problem = Some(UploadProblem {
+                        code: e.code,
+                        message: e.message,
+                        detail: None,
+                    });
+                    is_full = true;
+                }
                 Err(e) => {
-                    // A failed transfer cost the same bandwidth as a successful one.
-                    attempted += 1;
                     log::warn!("[CloudSync] Upload failed for {}: {}", attachment.id, e);
                     let mut state = self.state();
                     let attempts = state
@@ -1319,40 +1422,108 @@ impl<B: SyncBackend> SyncEngine<B> {
             }
         }
 
-        if deferred > 0 {
-            log::info!(
-                "[CloudSync] {} attachment(s) left for the next cycle",
-                deferred
-            );
-            // More work is waiting and nothing will announce it, so come back for it.
-            self.trigger();
-        }
-
-        failures.first().map(|(first, message, retry_at)| {
+        let still_failing = {
+            let mut state = self.state();
+            // Not for files that are gone.
+            let there: HashSet<&String> = attachments.iter().map(|a| &a.id).collect();
+            state.upload_failures.retain(|id, _| there.contains(id));
+            state.upload_retry_after.retain(|id, _| there.contains(id));
+            !state.upload_failures.is_empty()
+        };
+        if !failures.is_empty() {
+            let problem = upload_problem(&failures);
             log::error!(
                 "[CloudSync] {} attachment upload(s) failed. First error: {}",
                 failures.len(),
-                message
+                failures[0].1
             );
-            // Rounded up and floored at one minute: "in 0 min" reads as though nothing is
-            // scheduled, which is the impression this is here to correct.
-            let left = retry_at.saturating_duration_since(Instant::now());
-            (
-                message.clone(),
-                StatusDetail {
-                    key: if failures.len() > 1 {
-                        "settings.cloudSync.auth.attachmentUploadFailedMany"
-                    } else {
-                        "settings.cloudSync.auth.attachmentUploadFailed"
-                    },
-                    values: DetailValues {
-                        file_name: first.file_name.clone(),
-                        count: failures.len() - 1,
-                        minutes: (left.as_millis() as u64).div_ceil(60_000).max(1),
-                    },
-                },
-            )
-        })
+            self.state().upload_problem = Some(problem);
+            self.retry_uploads_later();
+        } else if still_failing {
+            self.retry_uploads_later();
+        } else if !is_full {
+            let solved = self.state().upload_problem.take();
+            // Unless a sync has something newer to say.
+            let shown = self.state().status.clone();
+            if solved.is_some_and(|p| shown.message.as_deref() == Some(&p.message)) {
+                self.report(SyncStatus::Success, None);
+            }
+            return Ok(());
+        }
+        if !self.syncing.load(Ordering::Acquire) {
+            self.report_upload_problem(false);
+        }
+        Ok(())
+    }
+
+    /// Come back for the failed uploads when the first of them may be tried again, as the
+    /// message about them promises.
+    fn retry_uploads_later(&self) {
+        let mut state = self.state();
+        let Some(at) = state.upload_retry_after.values().min().copied() else {
+            return;
+        };
+        if state.periodic.is_none() {
+            return;
+        }
+        let me = self.me.clone();
+        let task = self.runtime.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            if let Some(engine) = me.upgrade() {
+                engine.start_transfers();
+            }
+        });
+        if let Some(previous) = state.upload_retry.replace(task) {
+            previous.abort();
+        }
+    }
+
+    fn forget_upload_failure(&self, id: &str) {
+        let mut state = self.state();
+        state.upload_failures.remove(id);
+        state.upload_retry_after.remove(id);
+    }
+
+    /// Tell the interface why files are not in the cloud, if there are any. Whether it did.
+    fn report_upload_problem(&self, applied: bool) -> bool {
+        let Some(problem) = self.state().upload_problem.clone() else {
+            return false;
+        };
+        self.set_status(
+            SyncStatus::Error,
+            Some(&problem.message),
+            &problem.code,
+            applied,
+            problem.detail,
+        );
+        true
+    }
+}
+
+/// The code of an upload that was refused because the account has no room for it.
+const STORAGE_FULL: &str = "cloud.storage_full";
+
+/// Put failed uploads into words. The first one stands for all of them.
+fn upload_problem(failures: &[(&Attachment, String, Instant)]) -> UploadProblem {
+    let (first, message, retry_at) = &failures[0];
+    // Rounded up and floored at one minute: "in 0 min" reads as though nothing is
+    // scheduled, which is the impression this is here to correct.
+    let left = retry_at.saturating_duration_since(Instant::now());
+    UploadProblem {
+        code: String::new(),
+        message: format!("Attachments could not be uploaded: {}", message),
+        detail: Some(StatusDetail {
+            key: if failures.len() > 1 {
+                "settings.cloudSync.auth.attachmentUploadFailedMany"
+            } else {
+                "settings.cloudSync.auth.attachmentUploadFailed"
+            },
+            values: DetailValues {
+                file_name: first.file_name.clone(),
+                count: failures.len() - 1,
+                minutes: (left.as_millis() as u64).div_ceil(60_000).max(1),
+            },
+        }),
     }
 }
 

@@ -85,6 +85,10 @@ struct AccountMark {
     unreadable: BTreeSet<String>,
     /// The key they did not open with, by its fingerprint.
     unreadable_with: Option<String>,
+    /// The key, by its fingerprint, that every attachment is sealed with. With it nothing is
+    /// left to convert, whatever the server says. It could otherwise go on asking for files of
+    /// its own to be sealed as the user's.
+    attachments_sealed_with: Option<String>,
 }
 
 /// The marks by user id. `None` until they are read.
@@ -180,6 +184,18 @@ pub fn note_records(
         }
         mark.unreadable.len()
     })
+}
+
+/// Record that every attachment of the account is sealed with the key held now.
+pub fn mark_attachments_sealed(user_id: &str) {
+    let key = held_fingerprint(user_id);
+    with_mark(user_id, |mark| mark.attachments_sealed_with = key);
+}
+
+/// Whether [`mark_attachments_sealed`] was recorded for the key held now.
+pub fn attachments_are_sealed(user_id: &str) -> bool {
+    let key = held_fingerprint(user_id);
+    key.is_some() && with_mark(user_id, |mark| mark.attachments_sealed_with == key)
 }
 
 /// Whether there is another key now than the one some records did not open with.

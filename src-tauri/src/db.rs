@@ -381,7 +381,7 @@ impl DbManager {
         // Every stash belongs to a context. Bring old rows into line, then refuse new ones
         // that are not: the column has been nullable since it was created, and adding NOT
         // NULL would mean rebuilding the table under attachments' ON DELETE CASCADE.
-        self.enforce_context_rules()?;
+        self.file_under_existing_contexts()?;
         self.conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS stashes_context_required_on_insert
              BEFORE INSERT ON stashes WHEN NEW.context_id IS NULL
@@ -467,6 +467,17 @@ impl DbManager {
     /// rule. The rows it deletes are stamped and queued like any other local deletion, and
     /// the caller removes their files.
     pub fn enforce_context_rules(&self) -> Result<Vec<String>> {
+        let mut gone = self.file_under_existing_contexts()?;
+        for id in self.release_deleted_files()? {
+            if !gone.contains(&id) {
+                gone.push(id);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// [`enforce_context_rules`](Self::enforce_context_rules) without looking at the files.
+    fn file_under_existing_contexts(&self) -> Result<Vec<String>> {
         self.conn.execute(
             "UPDATE stashes SET context_id = 'default' \
              WHERE context_id IS NULL OR context_id = '' \
@@ -474,38 +485,89 @@ impl DbManager {
             [],
         )?;
 
-        const IN_A_DELETED_CONTEXT: &str = "deleted = 0 AND context_id IN \
-             (SELECT id FROM contexts WHERE deleted = 1 AND id != 'default')";
+        let mut stmt = self.conn.prepare(&format!(
+            "UPDATE stashes SET deleted = 1, updated_at = {}, pending_sync = 1 \
+             WHERE deleted = 0 AND context_id IN \
+             (SELECT id FROM contexts WHERE deleted = 1 AND id != 'default') RETURNING id",
+            NEXT_VERSION
+        ))?;
+        let doomed = stmt.query_map(rusqlite::named_params! { ":now": now_ts() }, |r| r.get(0))?;
+        doomed.collect()
+    }
 
-        let doomed: Vec<String> = {
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT id FROM stashes WHERE {}",
-                IN_A_DELETED_CONTEXT
-            ))?;
+    /// The deleted stashes that still have files here, which the caller removes next. From
+    /// then on nothing names them any more.
+    ///
+    /// A stash deleted here loses its files with it. One deleted on another device used to
+    /// keep them on the disk for good.
+    pub fn release_deleted_files(&self) -> Result<Vec<String>> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT a.stash_id FROM attachments a JOIN stashes s ON s.id = a.stash_id \
+                 WHERE s.deleted = 1 AND TRIM(a.file_path) <> ''",
+            )?;
             let rows = stmt.query_map([], |row| row.get(0))?;
             rows.collect::<Result<_>>()?
         };
-
-        if !doomed.is_empty() {
-            // The caller removes the files, so nothing may go on naming them.
+        for id in &ids {
             self.conn.execute(
-                &format!(
-                    "UPDATE attachments SET file_path = '' \
-                     WHERE stash_id IN (SELECT id FROM stashes WHERE {})",
-                    IN_A_DELETED_CONTEXT
-                ),
-                [],
-            )?;
-            self.conn.execute(
-                &format!(
-                    "UPDATE stashes SET deleted = 1, updated_at = {}, pending_sync = 1 WHERE {}",
-                    NEXT_VERSION, IN_A_DELETED_CONTEXT
-                ),
-                rusqlite::named_params! { ":now": now_ts() },
+                "UPDATE attachments SET file_path = '' WHERE stash_id = ?1",
+                params![id],
             )?;
         }
+        Ok(ids)
+    }
 
-        Ok(doomed)
+    /// Point attachments at the files in `cache`, where they name the same ones in another
+    /// folder. Paths are kept whole, so a backup of the data brought back under another user
+    /// name had every attachment looking broken, with all of the files there.
+    ///
+    /// One whose file is not in here either is fetched again if the cloud has it.
+    pub fn adopt_cache(&self, cache: &Path) -> Result<()> {
+        let elsewhere: Vec<(String, String, bool)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_path, uploaded_at IS NOT NULL FROM attachments \
+                 WHERE TRIM(file_path) <> ''",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows: Vec<(String, String, bool)> = rows.collect::<Result<_>>()?;
+            let is_ours = |path: &str| stash_ops::is_inside(cache, Path::new(path));
+            rows.into_iter().filter(|(_, p, _)| !is_ours(p)).collect()
+        };
+        let mut found = 0;
+        for (id, path, is_uploaded) in &elsewhere {
+            if Path::new(path).exists() {
+                continue;
+            }
+            // `<context>/<stash>/<name>`, whichever system it was written on.
+            let mut parts = path.rsplit(['/', '\\']);
+            let (name, stash, context) = (parts.next(), parts.next(), parts.next());
+            let here = match (context, stash, name) {
+                (Some(context), Some(stash), Some(name)) => {
+                    cache.join(context).join(stash).join(name)
+                }
+                _ => continue,
+            };
+            let path = if stash_ops::is_inside(cache, &here) && here.is_file() {
+                found += 1;
+                here.to_string_lossy().into_owned()
+            } else if *is_uploaded {
+                String::new()
+            } else {
+                continue;
+            };
+            self.conn.execute(
+                "UPDATE attachments SET file_path = ?2 WHERE id = ?1",
+                params![id, path],
+            )?;
+        }
+        if found > 0 {
+            log::info!(
+                "[Attachments] {} file(s) had moved with the data folder",
+                found
+            );
+        }
+        Ok(())
     }
 
     /// Correct the recorded size of attachments that share a file with another row.
@@ -1371,7 +1433,10 @@ impl DbManager {
     }
 
     /// Clear the in-flight flag for orderings the server accepted.
-    pub fn mark_positions_synced(&mut self, ids: &[String]) -> Result<()> {
+    ///
+    /// `latest` is the latest time an ordering may carry. A clock that was ahead stamped its
+    /// own with one that every other device's stays behind.
+    pub fn mark_positions_synced(&mut self, ids: &[String], latest: u64) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -1379,8 +1444,10 @@ impl DbManager {
         let tx = self.conn.transaction()?;
         for id in ids {
             tx.execute(
-                "UPDATE stashes SET pending_position = 0 WHERE id = ?1 AND pending_position = 2",
-                params![id],
+                "UPDATE stashes SET pending_position = 0, \
+                 position_updated_at = MIN(position_updated_at, ?2) \
+                 WHERE id = ?1 AND pending_position = 2",
+                params![id, latest],
             )?;
         }
         tx.commit()?;
@@ -1392,8 +1459,9 @@ impl DbManager {
     /// Writes nothing but the position: content, `updated_at` and `pending_sync` are left
     /// exactly as they are, which is the whole point of giving order its own channel. An
     /// incoming ordering older than the local one is ignored, so a device that reordered
-    /// more recently keeps its arrangement.
-    pub fn import_positions(&mut self, positions: &[StashPosition]) -> Result<usize> {
+    /// more recently keeps its arrangement. Unless it did so with a clock that is ahead: an
+    /// ordering later than `latest` cannot be, and gives way to every other.
+    pub fn import_positions(&mut self, positions: &[StashPosition], latest: u64) -> Result<usize> {
         if positions.is_empty() {
             return Ok(0);
         }
@@ -1403,8 +1471,8 @@ impl DbManager {
         for entry in positions {
             applied += tx.execute(
                 "UPDATE stashes SET position = ?2, position_updated_at = ?3 \
-                 WHERE id = ?1 AND position_updated_at < ?3",
-                params![entry.id, entry.position, entry.position_updated_at],
+                 WHERE id = ?1 AND (position_updated_at < ?3 OR position_updated_at > ?4)",
+                params![entry.id, entry.position, entry.position_updated_at, latest],
             )?;
         }
         tx.commit()?;
@@ -1446,8 +1514,11 @@ impl DbManager {
 
     /// Apply stashes received from the server. They arrive already in sync, so they are
     /// written with `pending_sync = 0` and their server timestamp preserved.
-    pub fn import_stashes(&mut self, stashes: &Vec<StashItem>) -> Result<()> {
-        self.write_stashes(stashes, WriteOrigin::SyncImport)
+    ///
+    /// Returns the stashes that are deleted now and had files, so the caller can remove them.
+    pub fn import_stashes(&mut self, stashes: &Vec<StashItem>) -> Result<Vec<String>> {
+        self.write_stashes(stashes, WriteOrigin::SyncImport)?;
+        self.release_deleted_files()
     }
 
     /// Write stashes the user brought in from a file.
@@ -1574,7 +1645,7 @@ impl DbManager {
         }
         tx.commit()?;
         // A pulled stash can name a context this device has deleted, or never had.
-        self.enforce_context_rules()?;
+        self.file_under_existing_contexts()?;
         Ok(())
     }
 
@@ -1795,6 +1866,9 @@ fn placement_stamp(origin: WriteOrigin, existing_pos: Option<f64>, final_pos: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For orderings whose time is not what the test is about.
+    const ANY_TIME: u64 = i64::MAX as u64;
     use rusqlite::Connection;
 
     /// Helper to create an in-memory test database
@@ -2604,7 +2678,7 @@ mod tests {
         )
         .expect("save should succeed");
         db.claim_pending_positions().expect("claim should succeed");
-        db.mark_positions_synced(&["s-edit".to_string()])
+        db.mark_positions_synced(&["s-edit".to_string()], ANY_TIME)
             .expect("acknowledge should succeed");
 
         db.save_stash(
@@ -2643,11 +2717,14 @@ mod tests {
 
         // And the placeholder ordering must not block the real one from being applied.
         let applied = db
-            .import_positions(&[StashPosition {
-                id: "00000000-0000-4000-8000-0000000000a2".to_string(),
-                position: -5.0,
-                position_updated_at: 1_500,
-            }])
+            .import_positions(
+                &[StashPosition {
+                    id: "00000000-0000-4000-8000-0000000000a2".to_string(),
+                    position: -5.0,
+                    position_updated_at: 1_500,
+                }],
+                ANY_TIME,
+            )
             .expect("import should succeed");
 
         assert_eq!(applied, 1);
@@ -2740,7 +2817,7 @@ mod tests {
         db.update_stash_positions(&["s-race".to_string()])
             .expect("second reorder should succeed");
 
-        db.mark_positions_synced(&["s-race".to_string()])
+        db.mark_positions_synced(&["s-race".to_string()], ANY_TIME)
             .expect("ack should succeed");
 
         let pending: i64 = db
@@ -2756,6 +2833,124 @@ mod tests {
             pending, 1,
             "the move made during the push must still be waiting to go out"
         );
+    }
+
+    fn file_of(db: &DbManager, id: &str) -> String {
+        let sql = "SELECT file_path FROM attachments WHERE id = ?1";
+        db.conn.query_row(sql, params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_stash_deleted_elsewhere_gives_up_its_files() {
+        const NOTE: &str = "00000000-0000-4000-8000-0000000000d1";
+        const FILE: &str = "00000000-0000-4000-8000-0000000000d2";
+        let mut db = create_test_db();
+        let mut stash = stash_with_updated_at(NOTE, "confidential", Some(1_000));
+        stash.attachments = vec![Attachment {
+            id: FILE.into(),
+            stash_id: NOTE.into(),
+            file_path: "/cache/default/note/secret.pdf".into(),
+            file_name: "secret.pdf".into(),
+            file_size: 1,
+            mime_type: None,
+            syntax: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        }];
+        db.save_stash(&stash, None, WriteOrigin::LocalEdit).unwrap();
+
+        stash.deleted = true;
+        stash.attachments.clear();
+        stash.updated_at = Some(crate::time::now_ts() + 10);
+        assert_eq!(db.import_stashes(&vec![stash]).unwrap(), [NOTE]);
+        assert_eq!(file_of(&db, FILE), "");
+        assert!(db.release_deleted_files().unwrap().is_empty(), "only once");
+    }
+
+    #[test]
+    fn files_are_found_again_in_a_folder_that_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(cache.join("default/s1")).unwrap();
+        std::fs::write(cache.join("default/s1/here.png"), b"x").unwrap();
+        let ours = cache.join("default").join("s1").join("ours.png");
+        std::fs::write(&ours, b"x").unwrap();
+
+        let db = create_test_db();
+        let add = |id: &str, path: &str, uploaded: Option<u64>| {
+            db.conn
+                .execute(
+                    "INSERT INTO attachments \
+                     (id, stash_id, file_path, file_name, file_size, created_at, uploaded_at) \
+                     VALUES (?1, 's1', ?2, 'x', 1, '2026-01-01T00:00:00Z', ?3)",
+                    params![id, path, uploaded],
+                )
+                .unwrap();
+        };
+        db.conn
+            .execute(
+                "INSERT INTO stashes (id, context_id, content, files, created_at) \
+                 VALUES ('s1', 'default', '', '[]', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        add("ours", &ours.to_string_lossy(), None);
+        add(
+            "moved",
+            r"C:\Users\before\.stashpad\cache\default\s1\here.png",
+            None,
+        );
+        add(
+            "in-the-cloud",
+            "/home/before/.stashpad/cache/default/s1/gone.png",
+            Some(1),
+        );
+        add(
+            "lost",
+            "/home/before/.stashpad/cache/default/s1/lost.png",
+            None,
+        );
+        add("escaping", "/x/../../here.png", None);
+
+        db.adopt_cache(&cache).unwrap();
+        assert_eq!(file_of(&db, "ours"), ours.to_string_lossy());
+        assert!(Path::new(&file_of(&db, "moved")).starts_with(&cache));
+        assert_eq!(file_of(&db, "in-the-cloud"), "", "so that it is fetched");
+        assert!(file_of(&db, "lost").ends_with("lost.png"));
+        assert_eq!(file_of(&db, "escaping"), "/x/../../here.png");
+    }
+
+    #[test]
+    fn a_clock_that_is_ahead_does_not_settle_the_order_for_good() {
+        const NOW: u64 = 1_800_000_000;
+        let latest = NOW + 300;
+        let mut db = create_test_db();
+        let ids = ["s-ahead".to_string()];
+        let stash = stash_with_updated_at(&ids[0], "", Some(1_000));
+        db.save_stash(&stash, Some(5.0), WriteOrigin::SyncImport)
+            .unwrap();
+        let next_year = NOW + 31_536_000;
+        let stamp = |db: &DbManager, pending: i64| {
+            let sql = "UPDATE stashes SET position_updated_at = ?1, pending_position = ?2";
+            db.conn.execute(sql, params![next_year, pending]).unwrap();
+        };
+        let theirs = |at| {
+            [StashPosition {
+                id: ids[0].clone(),
+                position: 2.0,
+                position_updated_at: at,
+            }]
+        };
+
+        // One that is left from before.
+        stamp(&db, 0);
+        assert_eq!(db.import_positions(&theirs(NOW), latest).unwrap(), 1);
+
+        // One that is sent now holds for as long as it does on the server.
+        stamp(&db, 2);
+        db.mark_positions_synced(&ids, latest).unwrap();
+        assert_eq!(db.import_positions(&theirs(NOW), latest).unwrap(), 0);
+        let later = theirs(latest + 60);
+        assert_eq!(db.import_positions(&later, latest + 360).unwrap(), 1);
     }
 
     #[test]
@@ -2776,11 +2971,14 @@ mod tests {
             .expect("setup should succeed");
 
         let applied = db
-            .import_positions(&[StashPosition {
-                id: "s-lww".to_string(),
-                position: 99.0,
-                position_updated_at: 1_500,
-            }])
+            .import_positions(
+                &[StashPosition {
+                    id: "s-lww".to_string(),
+                    position: 99.0,
+                    position_updated_at: 1_500,
+                }],
+                ANY_TIME,
+            )
             .expect("import should succeed");
 
         let position: f64 = db
@@ -2805,11 +3003,14 @@ mod tests {
         .expect("save should succeed");
 
         let applied = db
-            .import_positions(&[StashPosition {
-                id: "s-in".to_string(),
-                position: 2.0,
-                position_updated_at: 9_000,
-            }])
+            .import_positions(
+                &[StashPosition {
+                    id: "s-in".to_string(),
+                    position: 2.0,
+                    position_updated_at: 9_000,
+                }],
+                ANY_TIME,
+            )
             .expect("import should succeed");
 
         let row: (f64, String, u64, i64) = db
