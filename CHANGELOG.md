@@ -34,7 +34,8 @@ popover, not for the person who wrote the commit.
   better as well; older ones do not say which headings are yours, so they come in as before
 - **You put back a download of your account one context at a time.** The notes for 1.8.0 said that
   Stashpad reads the `export.json` of the account page, but there never was a way to do it in the
-  app. The download now also has a file for each context, which you import like any other export
+  app. The download now also has a file for each context, which you import like any other export. If
+  your account is encrypted, that is the readable download you get with your recovery code
 
 ### Fixed
 
@@ -85,6 +86,10 @@ popover, not for the person who wrote the commit.
   changes to the default context
 - **A `stashpad://` link opens its stash once.** After the settings had been open it jumped to the
   stash of the last link again, and a link that came in while they were open was lost
+- **A changed text no longer stays hidden behind the AI's version.** The card shows and copies the
+  version written by AI, and kept doing so after you had edited the stash, so your change was nowhere
+  to be seen. That version is now dropped when the text it was made from changes
+- The settings show the address of the account this installation is linked to
 - Videos play in the preview on Windows again
 - The preview opened from the editor can be paged through all files of the stash
 - **An installation whose key has been lost can be let back in.** When the key could no longer be

@@ -730,6 +730,7 @@ fn keep_backend_fields(incoming: &mut Settings, current: &Settings) {
         return;
     }
     new.last_sync_at = current.last_sync_at.clone();
+    new.email = current.email.clone();
     new.subscription_tier = current.subscription_tier.clone();
     new.subscription_status = current.subscription_status.clone();
     new.subscription_period_end = current.subscription_period_end.clone();

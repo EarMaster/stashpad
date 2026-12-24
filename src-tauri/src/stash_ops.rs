@@ -199,6 +199,9 @@ pub fn insert(db: &mut DbManager, stash: StashItem, place: Place) -> Result<Stas
 }
 
 /// Change a stash. Returns the files that nothing refers to any more, for the caller to delete.
+///
+/// A new text drops the AI's version, which was made from the old one. The card shows that
+/// version and copies it, so the edit would not have been seen.
 /// `cache` is where added files have to be.
 pub fn update(
     db: &mut DbManager,
@@ -212,7 +215,9 @@ pub fn update(
         .execute(
             &format!(
                 "UPDATE stashes SET content = COALESCE(:content, content), \
-                 enhanced_content = COALESCE(:enhanced, enhanced_content), \
+                 enhanced_content = CASE \
+                     WHEN :enhanced IS NULL AND :content <> content THEN NULL \
+                     ELSE COALESCE(:enhanced, enhanced_content) END, \
                  updated_at = {}, pending_sync = 1 WHERE id = :id AND deleted = 0",
                 NEXT_VERSION
             ),
@@ -673,25 +678,32 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_changes_only_what_it_names() {
+    fn a_new_text_drops_the_version_made_from_the_old_one() {
         let (mut db, cache) = setup();
         create(&mut db, note(NOTE), Place::Top, cache.path()).unwrap();
         all_synced(&db);
 
-        let enhanced = StashChange {
-            enhanced_content: Some("better".into()),
-            ..Default::default()
+        let mut after = |content: Option<&str>, enhanced: Option<&str>| {
+            let change = StashChange {
+                content: content.map(Into::into),
+                enhanced_content: enhanced.map(Into::into),
+                ..Default::default()
+            };
+            update(&mut db, NOTE, &change, cache.path()).unwrap();
+            let saved = live_stash(&db, NOTE).unwrap();
+            (saved.content, saved.enhanced_content)
         };
-        update(&mut db, NOTE, &enhanced, cache.path()).unwrap();
-        let text = StashChange {
-            content: Some("new".into()),
-            ..Default::default()
-        };
-        update(&mut db, NOTE, &text, cache.path()).unwrap();
-
-        let saved = live_stash(&db, NOTE).unwrap();
-        assert_eq!(saved.content, "new");
-        assert_eq!(saved.enhanced_content.as_deref(), Some("better"));
+        let better = Some("better".to_string());
+        assert_eq!(after(None, Some("better")), ("text".into(), better.clone()));
+        // Saved without a change to the text, for its attachments for example.
+        assert_eq!(after(Some("text"), None), ("text".into(), better.clone()));
+        assert_eq!(after(None, None), ("text".into(), better.clone()));
+        assert_eq!(after(Some("new"), None), ("new".into(), None));
+        // Both at once: the version is of the new text.
+        assert_eq!(
+            after(Some("newer"), Some("better")),
+            ("newer".into(), better)
+        );
         assert_eq!(pending(&db, NOTE), (true, false));
     }
 

@@ -1396,6 +1396,34 @@ mod tests {
         }
     }
 
+    /// What the account export of the cloud holds for a context. The same file is among the
+    /// tests of `cloud/`, which writes it.
+    #[test]
+    fn a_context_from_the_account_export_is_read() {
+        let parsed = parse_markdown(include_str!("testdata/cloud_context_export.md"), "ctx");
+
+        assert_eq!(parsed.metadata.name, "Work: \"Q4\"");
+        assert_eq!(parsed.metadata.description, "Two\n---\nlines");
+        assert_eq!(parsed.metadata.rules.len(), 1);
+        assert_eq!(parsed.unreadable_dates, 0);
+        let [active, done] = &parsed.stashes[..] else {
+            panic!("{} stashes", parsed.stashes.len());
+        };
+        assert_eq!(active.content, "### A heading of my own\n\n---\n\n- a list");
+        assert_eq!(active.enhanced_content.as_deref(), Some("Rewritten"));
+        assert!(active.created_at.starts_with("2026-08-18T10:00:00"));
+        assert_eq!(
+            active.files,
+            ["attachments/00000000-0000-4000-8000-0000000000a1_a_b.png"]
+        );
+        assert!(done.completed);
+        // The reference follows the stash to its new id.
+        assert_eq!(
+            done.content,
+            format!("See [the other](stash:{})", active.id)
+        );
+    }
+
     /// Written since ids are recorded, but before the end of a text was.
     #[test]
     fn an_archive_without_end_markers_keeps_its_text() {

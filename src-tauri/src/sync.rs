@@ -213,6 +213,9 @@ pub async fn refresh_cloud_account(
             return Err("Cloud config not found".into());
         };
         config.subscription_tier = account["subscriptionTier"].as_str().map(|s| s.to_string());
+        if let Some(email) = account["email"].as_str() {
+            config.email = Some(email.to_string());
+        }
         config.subscription_status = account["subscriptionStatus"]
             .as_str()
             .map(|s| s.to_string());
@@ -323,6 +326,11 @@ pub async fn exchange_link_code_api(
 
         config.access_token = Some(access_token_val);
         config.user_id = user_id_val;
+        // Shown in the settings, where it tells you when this is not the account you meant.
+        // Servers before December 2026 do not send it, and it then comes with the plan.
+        if let Some(email) = data["email"].as_str() {
+            config.email = Some(email.to_string());
+        }
         config.enabled = true;
 
         settings.cloud_config = Some(config.clone());
