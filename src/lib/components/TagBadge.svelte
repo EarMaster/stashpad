@@ -28,7 +28,7 @@
         selected = false,
         count,
         onclick,
-    } = $props<{
+    }: {
         /** The tag string (with or without the # prefix) */
         tag: string;
         /** Size variant: 'xs' for compact, 'sm' for default */
@@ -39,7 +39,7 @@
         count?: number;
         /** Optional click handler (makes the tag interactive) */
         onclick?: (e: MouseEvent) => void;
-    }>();
+    } = $props();
 
     // Normalize tag (ensure it has # prefix for hue calculation)
     let normalizedTag = $derived(tag.startsWith("#") ? tag : `#${tag}`);

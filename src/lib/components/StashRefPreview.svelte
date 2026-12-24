@@ -32,14 +32,14 @@
         y,
         position = "top",
         contextName,
-    } = $props<{
+    }: {
         ref: ResolvedRef | null;
         visible: boolean;
         x: number;
         y: number;
         position?: "top" | "bottom";
         contextName?: (id: string) => string;
-    }>();
+    } = $props();
 
     const PREVIEW_CHARS = 300;
 

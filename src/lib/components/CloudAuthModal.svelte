@@ -39,12 +39,12 @@
         settings = $bindable(),
         onSuccess,
         onCancel,
-    } = $props<{
+    }: {
         open: boolean;
         settings: Settings;
         onSuccess: () => void;
         onCancel: () => void;
-    }>();
+    } = $props();
 
     /**
      * Current phase of the authorization flow.

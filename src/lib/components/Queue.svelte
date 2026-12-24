@@ -97,7 +97,7 @@
       aiConfig,
       autoDetectedWindowTitle,
       linkedStashId = $bindable(null),
-   } = $props<{
+   }: {
       transferMode: string;
       refreshTrigger: number;
       currentContextId: string;
@@ -119,7 +119,7 @@
        * the first load finishes, and cleared then.
        */
       linkedStashId?: string | null;
-   }>();
+   } = $props();
 
    // Derive the current context object for passing to StashCard
    let currentContext = $derived(
@@ -1144,7 +1144,6 @@
 
    onDestroy(() => {
       window.removeEventListener("keydown", handleSearchShortcut);
-      unlistenStashLink?.();
       unlistenEnter?.();
       unlistenOver?.();
       unlistenLeave?.();

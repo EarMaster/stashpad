@@ -50,7 +50,7 @@
         onExport,
         onImport,
         onSelect,
-    } = $props<{
+    }: {
         context: Context;
         /**
          * `count` is active stashes, shown in the badge. `total` includes completed ones
@@ -66,7 +66,7 @@
         onExport: () => void;
         onImport: () => void;
         onSelect?: () => void;
-    }>();
+    } = $props();
 
     let inputElement = $state<HTMLInputElement>();
     let descriptionTextarea = $state<HTMLTextAreaElement>();

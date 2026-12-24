@@ -20,10 +20,10 @@
     /**
      * Props for controlling the fireworks display.
      */
-    let { show = $bindable(false), duration = 4000 } = $props<{
+    let { show = $bindable(false), duration = 4000 }: {
         show?: boolean;
         duration?: number;
-    }>();
+    } = $props();
 
     let canvas = $state<HTMLCanvasElement>();
     let ctx: CanvasRenderingContext2D | null = null;

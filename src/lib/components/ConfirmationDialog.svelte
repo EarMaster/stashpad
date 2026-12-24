@@ -20,7 +20,7 @@
         onConfirm,
         onCancel,
         children,
-    } = $props<{
+    }: {
         open: boolean;
         title: string;
         description: string;
@@ -31,7 +31,7 @@
         onCancel?: () => void;
         /** Extra controls under the description, such as an option the confirm applies. */
         children?: Snippet;
-    }>();
+    } = $props();
 
     let isConfirmed = $state(false);
     let confirmBtn = $state<HTMLButtonElement | null>(null);

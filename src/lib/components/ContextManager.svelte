@@ -21,10 +21,10 @@
 
     import { log } from "$lib/utils/log";
     import { isAIUsable } from "$lib/utils/ai-presets";
-    let { onBack, onSelect } = $props<{
+    let { onBack, onSelect }: {
         onBack: () => void;
         onSelect?: (id: string) => void;
-    }>();
+    } = $props();
 
     let contexts = $state<Context[]>([]);
     let stashCounts = $state<Record<string, number>>({});

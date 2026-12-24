@@ -40,7 +40,7 @@
         attachmentId = "",
         fileSize = 0,
         onclick,
-    } = $props<{
+    }: {
         filePath: string;
         fileName: string;
         /** Attachment id, used to track cloud download state. */
@@ -48,7 +48,7 @@
         /** Size in bytes, shown while the file is still downloading. */
         fileSize?: number;
         onclick?: (resolvedPath: string) => void;
-    }>();
+    } = $props();
 
     const adapter = new DesktopStorageAdapter();
 

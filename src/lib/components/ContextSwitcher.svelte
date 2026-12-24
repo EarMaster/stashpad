@@ -35,7 +35,7 @@
         onAutoContextToggle,
         onManageContexts,
         onClose,
-    } = $props<{
+    }: {
         contexts: Context[];
         currentContextId: string;
         autoContextDetection?: boolean;
@@ -47,7 +47,7 @@
         onAutoContextToggle?: (enabled: boolean) => void;
         onManageContexts?: () => void;
         onClose: () => void;
-    }>();
+    } = $props();
 
     let searchQuery = $state("");
     let sortBy = $state<"lastUsed" | "alpha" | "alphaDesc">("lastUsed");

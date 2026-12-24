@@ -632,7 +632,7 @@
     */
    async function refreshContexts() {
       if (!(await loadContexts())) return;
-      const gone = (id?: string) =>
+      const gone = (id?: string | null) =>
          !!id && id !== "default" && !contexts.some((c) => c.id === id);
 
       if (gone(settings.activeContextId)) {

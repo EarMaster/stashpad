@@ -98,7 +98,7 @@
     onInstallUpdate,
     onSkipUpdate,
     onRemindUpdateLater,
-  } = $props<{
+  }: {
     settings: Settings;
     syncStatus: SyncStatus;
     syncStatusMessage?: string;
@@ -131,7 +131,7 @@
     onInstallUpdate?: () => void;
     onSkipUpdate?: () => void;
     onRemindUpdateLater?: () => void;
-  }>();
+  } = $props();
 
   const adapter = new DesktopStorageAdapter();
 

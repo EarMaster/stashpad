@@ -46,12 +46,12 @@
         files = [],
         filePath = $bindable(""),
         onClose,
-    } = $props<{
+    }: {
         open?: boolean;
         files?: string[];
         filePath?: string;
         onClose: () => void;
-    }>();
+    } = $props();
 
     let dialogRef = $state<HTMLDialogElement | null>(null);
     let contentRef = $state<HTMLDivElement | null>(null);

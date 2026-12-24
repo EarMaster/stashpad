@@ -22,12 +22,12 @@
         context,
         stashes,
         onClose,
-    } = $props<{
+    }: {
         open: boolean;
         context: Context;
         stashes: StashItem[];
         onClose: () => void;
-    }>();
+    } = $props();
 
     // Track selected stashes - active stashes checked by default, completed unchecked
     const adapter = new DesktopStorageAdapter();

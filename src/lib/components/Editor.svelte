@@ -106,7 +106,7 @@
     resizeImages = true,
     minHeight,
     maxHeight,
-  } = $props<{
+  }: {
     onStash?: (stashId?: string) => void;
     currentContextId?: string;
     /** When editing an existing stash, pass its ID for proper file storage */
@@ -145,7 +145,7 @@
     resizeImages?: boolean;
     minHeight?: number | string;
     maxHeight?: number | string;
-  }>();
+  } = $props();
 
   let minHeightValue = $derived.by(() => {
     if (typeof minHeight === 'number') return `${Math.max(200, minHeight)}px`;
@@ -792,7 +792,7 @@
 
   async function saveChanges() {
     const added = new Set(addedAssets.map((asset: AddedAsset) => asset.id));
-    const saved = await onSave(
+    const saved = await onSave?.(
       content,
       removedAssets,
       files.filter((file: Attachment) => added.has(file.id)),
@@ -1699,7 +1699,7 @@
 <!-- File Preview Modal -->
 <FilePreviewModal
   bind:open={previewModalOpen}
-  {files}
+  files={files.map((file: Attachment) => file.filePath)}
   bind:filePath={selectedPreviewFilePath}
   onClose={closeFilePreview}
 />

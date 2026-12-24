@@ -112,7 +112,7 @@
     onReferenceClick,
     refCandidates = [],
     searchTerms = [],
-  } = $props<{
+  }: {
     item: StashItem;
     mode: "Drag" | "Copy";
     showReorderHandle?: boolean;
@@ -143,7 +143,7 @@
     refCandidates?: StashItem[];
     /** Words a search matched in this stash: shown marked, and the card unclamped */
     searchTerms?: string[];
-  }>();
+  } = $props();
 
   const adapter = new DesktopStorageAdapter();
   let copied = $state(false);

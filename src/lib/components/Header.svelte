@@ -62,7 +62,7 @@
     updateAvailable = false,
     updateVersion,
     onShowUpdateNotice,
-  } = $props<{
+  }: {
     transferMode: string;
     onOpenSettings: () => void;
     /** The window in front belongs to another context, and that one is now in use. */
@@ -80,7 +80,7 @@
     updateAvailable?: boolean;
     updateVersion?: string;
     onShowUpdateNotice?: () => void;
-  }>();
+  } = $props();
 
   /** Sync state is only worth a slot in the header once the user has cloud sync on. */
   let showSyncStatus = $derived(

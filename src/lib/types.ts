@@ -543,8 +543,8 @@ export interface ImportPreview {
 }
 
 export interface FilePreviewData {
-    /** Type of file: "image", "video", "text", or "unsupported" */
-    fileType: 'image' | 'video' | 'text' | 'unsupported';
+    /** Type of file; "withheld" is one named like a file that holds secrets */
+    fileType: 'image' | 'video' | 'text' | 'unsupported' | 'withheld';
     /** 
      * Content varies by type:
      * - image: base64 data URI

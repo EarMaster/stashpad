@@ -86,6 +86,7 @@ popover, not for the person who wrote the commit.
 - **A `stashpad://` link opens its stash once.** After the settings had been open it jumped to the
   stash of the last link again, and a link that came in while they were open was lost
 - Videos play in the preview on Windows again
+- The preview opened from the editor can be paged through all files of the stash
 - **An installation whose key has been lost can be let back in.** When the key could no longer be
   opened, neither an approval from another device nor the recovery code helped. It now gets a new one
   and asks to be approved again

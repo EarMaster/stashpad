@@ -35,13 +35,13 @@
     onInstall,
     onSkip,
     onRemindLater,
-  } = $props<{
+  }: {
     update: UpdateInfo;
     busy?: boolean;
     onInstall: () => void;
     onSkip: () => void;
     onRemindLater: () => void;
-  }>();
+  } = $props();
 
   let hint = $derived(updateHintFor(update.source));
   let storeName = $derived(storeNameFor(update.source));

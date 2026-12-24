@@ -36,7 +36,7 @@
         x,
         y,
         position = "top",
-    } = $props<{
+    }: {
         contextId: string;
         path: string | null;
         resolve?: FileRefResolver;
@@ -44,7 +44,7 @@
         x: number;
         y: number;
         position?: "top" | "bottom";
-    }>();
+    } = $props();
 
     const display = $derived(path && resolve ? resolve(path) : undefined);
     const fileName = $derived(path ? path.slice(path.lastIndexOf("/") + 1) : "");

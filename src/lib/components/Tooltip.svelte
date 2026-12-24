@@ -34,13 +34,13 @@
         y = 0,
         position = "top",
         children,
-    } = $props<{
+    }: {
         visible: boolean;
         x: number;
         y: number;
         position?: "top" | "bottom";
         children: Snippet;
-    }>();
+    } = $props();
 
     const showBelow = $derived(position === "bottom");
 

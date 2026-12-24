@@ -40,13 +40,13 @@
         existingStashes,
         onClose,
         onImportComplete,
-    } = $props<{
+    }: {
         open: boolean;
         context: Context;
         existingStashes: StashItem[];
         onClose: () => void;
         onImportComplete: () => void;
-    }>();
+    } = $props();
 
     interface Metadata {
         name?: string;

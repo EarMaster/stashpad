@@ -43,11 +43,10 @@ const warn = (msg) => {
 
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 
-// The tag is a cross-check, never the source. tauri-action substitutes __VERSION__ in
-// releaseName from package.json, as do every asset filename and latest.json's own version
-// field, so notes taken from a tag that disagreed would describe a different build than
-// the one attached. Skipped when the ref is not a version tag - workflow_dispatch runs on
-// a branch, where github.ref_name is "main".
+// The tag is a cross-check, never the source. Every asset filename and latest.json's own
+// version field come from package.json, so notes taken from a tag that disagreed would
+// describe a different build than the one attached. Skipped when the ref is not a version
+// tag - workflow_dispatch runs on a branch, where github.ref_name is "main".
 const ref = (process.argv[2] ?? '').replace(/^refs\/tags\//, '');
 if (/^v?\d+\.\d+\.\d+/.test(ref) && ref.replace(/^v/, '') !== version) {
   fail(

@@ -28,9 +28,9 @@ Then sync it. The sync runs on:
 
 This is the important caveat, and it used to say the opposite.
 
-`tauri-action` invokes `npm run tauri -- build`, whose only npm hook would be `pretauri`.
-`tauri.conf.json`'s `beforeBuildCommand` is `npm run vite:build`, whose hook would be
-`previte:build`. Neither hook exists, so **`predev` and `prebuild` are never reached on a
+`release.yml` runs `npx tauri build`, which has no npm hook. `tauri.conf.json`'s
+`beforeBuildCommand` is `npm run vite:build`, whose hook would be `previte:build`, and that does
+not exist, so **`predev` and `prebuild` are never reached on a
 runner** and CI builds whatever `tauri.conf.json` and `Cargo.toml` have committed.
 
 A release commit that changed `package.json` without syncing therefore builds the *previous*
