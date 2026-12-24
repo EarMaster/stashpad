@@ -11,6 +11,8 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-24
+
 ### Changed
 
 - **The dot next to the context is gone.** It showed whether the context switches by itself, which
