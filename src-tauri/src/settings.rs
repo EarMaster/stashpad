@@ -254,8 +254,7 @@ pub fn validate_settings(mut settings: Settings) -> Settings {
     // dropping them back to the default silently discards that intent.
     if settings.paste_as_attachment_threshold > MAX_PASTE_AS_ATTACHMENT_THRESHOLD {
         log::warn!(
-            "paste_as_attachment_threshold {} is too high, clamping to {}",
-            settings.paste_as_attachment_threshold,
+            "paste_as_attachment_threshold is too high, clamping to {}",
             MAX_PASTE_AS_ATTACHMENT_THRESHOLD
         );
         settings.paste_as_attachment_threshold = MAX_PASTE_AS_ATTACHMENT_THRESHOLD;
