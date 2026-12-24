@@ -11,8 +11,15 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-24
+
 ### Added
 
+- **What you are writing survives an update, a crash and Cmd+Q.** The text in the editor was only in
+  the window, so installing an update threw it away without asking, and so did quitting with the
+  keyboard on a Mac. Stashpad now keeps it on your device while you type, with its attachments and
+  with the stashes you are editing, and it is there again at the next start. If you close the window
+  yourself you are still asked, and what you discard is gone
 - **The key for your AI provider can be removed.** Emptying the field kept it, as the field never
   shows the saved one. There is a button for it now, and the key is gone from the credential store,
   the settings and the running app. After a look at another provider the field also no longer says a
@@ -20,6 +27,11 @@ popover, not for the person who wrote the commit.
 
 ### Changed
 
+- **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
+  decided in the part of the app that draws the interface, so a window that hung or was reloaded
+  took syncing down with it. It now runs in the background part, and so do downloading attachments,
+  putting together what a copy holds, and creating, changing and moving stashes. Nothing changes in
+  how you use it
 - **On a Mac, Stashpad has the window buttons every other app has.** Close, minimise and zoom are now
   the system's own, on the left inside the header, and replace the two that Stashpad drew on the
   right. The window gets the rounded corners that go with them and can fill the screen. On Windows
@@ -30,11 +42,6 @@ popover, not for the person who wrote the commit.
 - **The expanded editor and the dialogs leave the header free.** They used to cover it, so with the
   editor expanded you could not move or close the window, nor switch the context. They now open
   below it. The header of the settings and the contexts is as tall as the one of the main view
-- **Cloud sync no longer depends on the window.** What to send, when, and which version wins was
-  decided in the part of the app that draws the interface, so a window that hung or was reloaded
-  took syncing down with it. It now runs in the background part, and so do downloading attachments,
-  putting together what a copy holds, and creating, changing and moving stashes. Nothing changes in
-  how you use it
 - **An exported context comes back exactly as it was.** Importing one split a note at every heading
   of the third level, removed its blank lines, dropped its horizontal rules and forgot the version
   written by AI. The file now says where each stash ends. Exports you made since version 1.9 are read
@@ -66,11 +73,6 @@ popover, not for the person who wrote the commit.
   Linux system you stayed signed out until the next start, and a change in the settings before you
   entered it deleted the cloud sign-in and the AI key. If you have forgotten the passphrase you can
   now start over, or go on without it for the time being
-- **What you are writing survives an update, a crash and Cmd+Q.** The text in the editor was only in
-  the window, so installing an update threw it away without asking, and so did quitting with the
-  keyboard on a Mac. Stashpad now keeps it on your device while you type, with its attachments and
-  with the stashes you are editing, and it is there again at the next start. If you close the window
-  yourself you are still asked, and what you discard is gone
 - **A stash waits for its attachments.** If you saved while a large file or a picture was still being
   added, the stash went without it. The file turned up in the next one, which then could not be saved.
   The editor now shows what is still being added, and saving waits for it. If a file cannot be added
