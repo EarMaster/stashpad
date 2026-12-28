@@ -23,6 +23,13 @@ popover, not for the person who wrote the commit.
 - Stashpad shows the context of a window sooner after you switch to it, as it no longer asks for it
   once a second
 
+### Security
+
+- **On Linux, the library that talks to other programs over D-Bus is brought up to date with its
+  security fix.** Another program in your session could send a message that stopped Stashpad from
+  receiving any more of them, such as the one that brings its window up when you start it a second
+  time. Nothing could be read or changed that way, and Windows and macOS were not affected
+
 ## [1.13.1] - 2026-12-24
 
 ### Changed
