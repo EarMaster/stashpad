@@ -35,7 +35,6 @@
     "autoContext": "Auto Context",
     "manualContext": "Manual Context",
     "settings": "Settings",
-    "checking": "Checking...",
     "calculating": "Calculating...",
     "updateAvailable": "Update to {version} available"
   },
@@ -55,6 +54,10 @@
         "macPermissionWarning": "Requires Screen Recording permission on macOS",
         "grantPermission": "Grant Permission",
         "restartNote": "After granting, restart Stashpad for changes to take effect."
+      },
+      "keepContextDetection": {
+        "label": "Keep detecting after a manual switch",
+        "description": "A context you pick yourself stays until you go to a window that belongs to a context. With this off, picking one turns the detection off."
       },
       "language": {
         "label": "Language",

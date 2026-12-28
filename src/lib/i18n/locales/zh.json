@@ -35,7 +35,6 @@
     "autoContext": "自动上下文",
     "manualContext": "手动上下文",
     "settings": "设置",
-    "checking": "正在检查…",
     "calculating": "正在计算…",
     "updateAvailable": "可更新到 {version}"
   },
@@ -55,6 +54,10 @@
         "macPermissionWarning": "在 macOS 上需要“屏幕录制”权限",
         "grantPermission": "授予权限",
         "restartNote": "授予权限后，请重启 Stashpad 使更改生效。"
+      },
+      "keepContextDetection": {
+        "label": "手动切换后继续自动检测",
+        "description": "你手动选择的上下文会一直保留，直到你切换到属于某个上下文的窗口。关闭此选项后，手动选择会停用自动检测。"
       },
       "language": {
         "label": "语言",

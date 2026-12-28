@@ -14,12 +14,10 @@
 -->
 
 <script lang="ts">
-  import { DesktopStorageAdapter } from "$lib/services/desktop-adapter";
-  import type { AppContext, Settings, Context } from "$lib/types";
+  import type { Settings, Context } from "$lib/types";
   import type { SyncStatus, SyncStatusDetail } from "$lib/services/cloud-sync";
   import { _ } from "$lib/i18n";
   import { createSyncDisplay } from "$lib/utils/sync-display.svelte";
-  import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     Settings as SettingsIcon,
@@ -40,22 +38,14 @@
     systemWindowButtons,
   } from "$lib/stores/window-frame.svelte";
 
-  import { log } from "$lib/utils/log";
-  let contextInfo = $state<AppContext>({
-    windowTitle: $_("header.checking"),
-    processName: "",
-    detectedContextId: undefined,
-  });
-
   let {
     transferMode = $bindable("Drag"),
     onOpenSettings,
-    onContextDetected,
     settings,
     contexts,
-    currentContextId = $bindable(),
+    currentContextId,
     onOpenContextSwitcher,
-    autoDetectedWindowTitle = $bindable(),
+    windowTitle,
     syncStatus = "idle",
     syncStatusMessage = "",
     syncStatusDetail = null,
@@ -65,14 +55,12 @@
   }: {
     transferMode: string;
     onOpenSettings: () => void;
-    /** The window in front belongs to another context, and that one is now in use. */
-    onContextDetected?: (id: string) => void;
     settings: Settings;
     contexts: Context[];
     currentContextId: string;
     onOpenContextSwitcher: () => void;
-    /** Window title - only set when auto-detection matched a context */
-    autoDetectedWindowTitle?: string;
+    /** The window the detection saw last, whether it belongs to a context or not */
+    windowTitle?: string;
     syncStatus?: SyncStatus;
     syncStatusMessage?: string;
     syncStatusDetail?: SyncStatusDetail | null;
@@ -115,60 +103,6 @@
       default:
         return $_("settings.cloudSync.title");
     }
-  });
-
-  const adapter = new DesktopStorageAdapter();
-
-  function updateEffectiveContext() {
-    if (settings.autoContextDetection) {
-      // Only switch context if Auto Detection found an actual match.
-      // If no match (undefined), keep the last selected context.
-      if (contextInfo.detectedContextId) {
-        const detectedId = contextInfo.detectedContextId;
-        currentContextId = detectedId;
-
-        // Expose window title for AI enhancement when auto-detection matched
-        autoDetectedWindowTitle = contextInfo.windowTitle;
-
-        // Persist the detected context to settings so it's restored on app restart
-        if (settings.activeContextId !== detectedId) {
-          settings.activeContextId = detectedId;
-          adapter
-            .saveSettings(settings)
-            .catch((e) => log.error("Could not remember the detected context:", e));
-
-          onContextDetected?.(detectedId);
-        }
-      } else {
-        // No match detected: keep the current context (don't switch)
-        // Use the already set activeContextId or default if none is set yet
-        currentContextId = settings.activeContextId || "default";
-        // Clear window title when no auto-detection match
-        autoDetectedWindowTitle = undefined;
-      }
-    } else {
-      currentContextId = settings.activeContextId || "default";
-      // Auto-detection is disabled, so don't expose window title
-      autoDetectedWindowTitle = undefined;
-    }
-  }
-
-  $effect(() => {
-    // Re-run when dependencies change
-    settings;
-    contextInfo;
-    updateEffectiveContext();
-  });
-
-  onMount(() => {
-    const interval = setInterval(async () => {
-      try {
-        contextInfo = await adapter.getPreviousAppInfo();
-      } catch (e) {
-        log.error(e);
-      }
-    }, 1000);
-    return () => clearInterval(interval);
   });
 
   // The same outer height either way.
@@ -215,9 +149,8 @@
       <button
         class="flex items-center gap-1.5 text-sm font-medium text-foreground hover:bg-muted/50 rounded -ml-1 py-0.5 px-1 transition-colors text-left pointer-events-auto"
         onclick={onOpenContextSwitcher}
-        title={settings.autoContextDetection
-          ? contextInfo.windowTitle
-          : $_("contextSwitcher.selectContext")}
+        title={(settings.autoContextDetection && windowTitle) ||
+          $_("contextSwitcher.selectContext")}
         use:tooltip
       >
         <span class="truncate max-w-[150px] lg:max-w-[200px]">

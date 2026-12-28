@@ -63,7 +63,7 @@ mod utils;
 mod window_frame;
 
 use db::DbManager;
-use models::{AppContext, Context};
+use models::Context;
 use settings::load_settings_from_disk;
 use state::{lock_or_recover, DbState, SettingsState, TrackerState, WsState};
 use utils::{
@@ -73,9 +73,13 @@ use utils::{
 
 /// How often the active window is sampled for auto context detection.
 ///
-/// The frontend polls `get_previous_app_info` once a second, so sampling twice as
-/// often only bought contention on the database mutex.
+/// Sampled, because a change of window is not all there is to see: another project in the same
+/// editor window changes nothing but its title, and not every system reports that. The
+/// interface does not ask, it is told with [`ACTIVE_WINDOW_CHANGED`].
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The event that carries an `AppContext` when the user went to another window.
+const ACTIVE_WINDOW_CHANGED: &str = "active-window-changed";
 
 /// Matches the active window against context rules, caching compiled regexes.
 ///
@@ -169,6 +173,73 @@ impl ContextMatcher {
     }
 }
 
+/// Whether a window is one of ours, by the name the system gives its app.
+fn is_stashpad(app_name: &str) -> bool {
+    let name = app_name.to_lowercase();
+    name.contains("stashpad") || name == "app" || name == "webview"
+}
+
+/// Follow the window in front for as long as the app runs, and tell the interface about it.
+///
+/// This thread used to hold the global DB mutex across `get_contexts()` *and* the whole nested
+/// rule loop, recompiling every regex rule twice per tick (the first compile's result was
+/// thrown away outright) - twice a second, forever. Every stash and sync command contends on
+/// that same mutex, so the poller was a permanent tax on the rest of the app. Now it copies the
+/// rules out under the lock, releases it, and matches against the copy, with compiled regexes
+/// cached between ticks.
+fn watch_active_window(
+    app: tauri::AppHandle,
+    tracker: Arc<Mutex<TrackerState>>,
+    settings: Arc<SettingsState>,
+    db: Arc<DbState>,
+) {
+    use tauri::Emitter;
+
+    thread::spawn(move || {
+        let mut matcher = ContextMatcher::new();
+
+        loop {
+            let is_auto = settings.lock_settings().auto_context_detection;
+            let window = if is_auto {
+                get_active_window().ok()
+            } else {
+                None
+            };
+
+            if let Some(window) = window.filter(|window| !is_stashpad(&window.app_name)) {
+                // Copy the rules out and drop the lock immediately. Matching is
+                // pure computation and has no business holding the database.
+                let (contexts, folder_names) = {
+                    let db = db.lock_db();
+                    let folder_names: HashMap<String, String> = db
+                        .get_context_folders()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|(id, path)| {
+                            project_folders::folder_name(&path).map(|name| (id, name))
+                        })
+                        .collect();
+                    (db.get_contexts().unwrap_or_default(), folder_names)
+                };
+                let context = matcher.match_context(
+                    &contexts,
+                    &folder_names,
+                    &window.app_name,
+                    &window.title,
+                );
+
+                let news = lock_or_recover(&tracker).note(window.title, window.app_name, context);
+                if let Some(news) = news {
+                    if let Err(e) = app.emit(ACTIVE_WINDOW_CHANGED, news) {
+                        log::warn!("Could not report the window in front: {}", e);
+                    }
+                }
+            }
+            thread::sleep(WINDOW_POLL_INTERVAL);
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 0. Before anything can log: everything up to the setup hook is held for the file.
@@ -202,7 +273,7 @@ pub fn run() {
         db: Arc::new(Mutex::new(db_manager)),
     });
 
-    let tracker_state = Arc::new(Mutex::new(TrackerState::new()));
+    let tracker_state = Arc::new(Mutex::new(TrackerState::default()));
     let settings_state = Arc::new(SettingsState {
         settings: Mutex::new(settings),
     });
@@ -218,75 +289,10 @@ pub fn run() {
     // The sync engine. Idle until the interface is up and asks for it.
     sync_host::install(db_state.clone(), settings_state.clone(), ws_state.clone());
 
-    let tracker_state_clone = tracker_state.clone();
-    let settings_state_clone = settings_state.clone();
-    // Clone db state for background thread
-    let db_state_clone = db_state.clone();
-
-    // Start background polling.
-    //
-    // This thread used to hold the global DB mutex across `get_contexts()` *and* the
-    // whole nested rule loop, recompiling every regex rule twice per tick (the first
-    // compile's result was thrown away outright) - twice a second, forever. Every
-    // stash and sync command contends on that same mutex, so the poller was a
-    // permanent tax on the rest of the app. Now it copies the rules out under the
-    // lock, releases it, and matches against the copy, with compiled regexes cached
-    // between ticks.
-    thread::spawn(move || {
-        let mut matcher = ContextMatcher::new();
-
-        loop {
-            // Check settings first
-            let is_auto = {
-                let settings = settings_state_clone.lock_settings();
-                settings.auto_context_detection
-            };
-
-            if is_auto {
-                if let Ok(window) = get_active_window() {
-                    let app_name = window.app_name;
-                    let title = window.title;
-
-                    // Copy the rules out and drop the lock immediately. Matching is
-                    // pure computation and has no business holding the database.
-                    let (contexts, folder_names) = {
-                        let db = db_state_clone.lock_db();
-                        let folder_names: HashMap<String, String> = db
-                            .get_context_folders()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|(id, path)| {
-                                project_folders::folder_name(&path).map(|name| (id, name))
-                            })
-                            .collect();
-                        (db.get_contexts().unwrap_or_default(), folder_names)
-                    };
-
-                    let matched_context_id =
-                        matcher.match_context(&contexts, &folder_names, &app_name, &title);
-
-                    let app_name_lower = app_name.to_lowercase();
-                    if !app_name_lower.contains("stashpad")
-                        && app_name_lower != "app"
-                        && app_name_lower != "webview"
-                    {
-                        let mut state = lock_or_recover(&tracker_state_clone);
-                        state.last_external_app = Some(AppContext {
-                            window_title: title,
-                            process_name: app_name,
-                            detected_context_id: None, // Filled by getter
-                        });
-                        state.current_context_id = matched_context_id;
-                    }
-                }
-            }
-            thread::sleep(WINDOW_POLL_INTERVAL);
-        }
-    });
-
     // Clone for setup hook
     let settings_state_for_setup = settings_state.clone();
     let db_state_for_setup = db_state.clone();
+    let tracker_state_for_setup = tracker_state.clone();
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut context = tauri::generate_context!();
@@ -470,6 +476,13 @@ pub fn run() {
 
                 apply_window_effects_to_window(&window, visual_effects_enabled, theme.as_deref());
             }
+
+            watch_active_window(
+                app.handle().clone(),
+                tracker_state_for_setup.clone(),
+                settings_state_for_setup.clone(),
+                db_state_for_setup.clone(),
+            );
 
             // Watch system prompt file
             let app_handle = app.handle().clone();
@@ -682,6 +695,15 @@ pub fn run() {
             } = &event
             {
                 handover::record(paths);
+            }
+            if let tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Focused(_),
+                ..
+            } = &event
+            {
+                if let Some(tracker) = app_handle.try_state::<Arc<Mutex<TrackerState>>>() {
+                    lock_or_recover(&tracker).stashpad_had_focus();
+                }
             }
             if let tauri::RunEvent::Exit = event {
                 log::info!("App exiting, cleaning up...");

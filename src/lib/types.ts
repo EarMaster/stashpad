@@ -60,7 +60,9 @@ export interface StashChange {
 export interface AppContext {
     windowTitle: string;
     processName: string;
-    detectedContextId?: string;
+    detectedContextId?: string | null;
+    /** Goes up with every report. 0 as long as there was none. */
+    visit: number;
 }
 
 export interface ContextRule {
@@ -128,6 +130,8 @@ export interface CloudConfig {
 
 export interface Settings {
     autoContextDetection: boolean;
+    /** Whether the detection stays on when a context is picked by hand. On unless it says no. */
+    keepContextDetection?: boolean;
     visualEffectsEnabled?: boolean;
     // contexts moved to separate store
     activeContextId?: string | null;
@@ -215,6 +219,7 @@ export interface IStorageService {
      * @returns The saved attachment metadata
      */
     saveAsset(file: File, contextId: string | undefined, stashId: string, syntax?: string): Promise<Attachment>;
+    /** The last window in front that was not ours. Later ones come as `active-window-changed`. */
     getPreviousAppInfo(): Promise<AppContext>;
     getSmartTransferTarget(): Promise<'GUI' | 'CLI'>;
     copyToClipboard(text: string): Promise<void>;

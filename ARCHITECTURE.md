@@ -158,7 +158,7 @@ If `dragDropEnabled` is set to `false` in the future (e.g., for web version), HT
 
   * **Settings (`Settings.svelte`):**
       * **Context Management:** Manage/Switch project contexts.
-      * **General:** Language, Auto-Context Detection, New Stash Position (Top/Bottom).
+      * **General:** Language, Auto-Context Detection (and whether it stays on after a manual switch), New Stash Position (Top/Bottom).
       * **Appearance:** Theme (Light/Dark/System), Visual Effects (Vibrancy).
       * **Shortcuts:** Custom keybindings for toggling app and switching contexts.
   * **Dialogs (`ConfirmationDialog.svelte`):**

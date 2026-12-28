@@ -30,10 +30,11 @@
    import ErrorFallback from "$lib/components/ErrorFallback.svelte";
    import DeviceKeyPrompt from "$lib/components/DeviceKeyPrompt.svelte";
    import { reportError } from "$lib/utils/error-reporting";
-   import { onMount } from "svelte";
+   import { onMount, untrack } from "svelte";
    import { fly } from "svelte/transition";
    import { Sparkles } from "lucide-svelte";
    import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { ActiveWindow } from "$lib/stores/active-window.svelte";
    import { editDrafts } from "$lib/stores/edit-drafts.svelte";
    import { DraftKeeper, type Drafts } from "$lib/stores/draft-keeper";
    import { watchFullscreen } from "$lib/stores/window-frame.svelte";
@@ -66,12 +67,10 @@
    let refreshTrigger = $state(0);
    let view = $state<"Main" | "Settings" | "Contexts">("Main");
    let navigationSource = $state<"Settings" | "Switcher">("Settings");
-   let currentContextId = $state<string>("default");
    let movingStash = $state<StashItem | null>(null);
    let newlyAddedStashId = $state<string | null>(null);
    let allTags = $state<string[]>([]);
    let refCandidates = $state<StashItem[]>([]);
-   let autoDetectedWindowTitle = $state<string | undefined>(undefined);
 
    // What is being written, starting with what was in the editor when the app ended.
    const restored = (window as Window & { __initialDrafts__?: Drafts }).__initialDrafts__;
@@ -225,6 +224,7 @@
          void handleExplicitCheck();
       });
       const stopWatchingFullscreen = watchFullscreen();
+      void activeWindow.start();
       const unlisten = appWindow.onCloseRequested(async (event) => {
          if (
             editorDraft.trim() ||
@@ -342,6 +342,7 @@
       return () => {
          unlisten.then((f) => f());
          stopWatchingFullscreen();
+         activeWindow.stop();
          unlistenMenuUpdate.then((f) => f());
          unlistenStashLink.then((f) => f());
          clearInterval(cleanupInterval);
@@ -371,6 +372,49 @@
 
    // Centralized contexts state
    let contexts = $state<Context[]>([]);
+
+   let currentContextId = $derived(settings.activeContextId || "default");
+
+   const activeWindow = new ActiveWindow(adapter);
+   /** Before that, saving would put the defaults above in place of what the user has set. */
+   let settingsLoaded = $state(false);
+
+   /** The title of the window the context in use was detected from. */
+   let autoDetectedWindowTitle = $derived(
+      settings.autoContextDetection &&
+         activeWindow.current?.detectedContextId === currentContextId
+         ? activeWindow.current.windowTitle
+         : undefined,
+   );
+
+   // Switch to the context of the window the user went to, once for each time they do. A
+   // context picked by hand in between stays until the next.
+   $effect(() => {
+      if (!settingsLoaded) return;
+      if (!settings.autoContextDetection) {
+         // Turned on again, it starts with the window the user came from.
+         activeWindow.forget();
+         return;
+      }
+      const id = activeWindow.pendingContextId;
+      // Unknown: deleted, or from another device and not loaded yet.
+      if (view !== "Main" || !id || !isContext(id)) return;
+      activeWindow.handled();
+      untrack(() => followWindow(id));
+   });
+
+   function isContext(id: string): boolean {
+      return id === "default" || contexts.some((c) => c.id === id);
+   }
+
+   function followWindow(id: string) {
+      if (settings.activeContextId === id) return;
+      settings.activeContextId = id;
+      adapter
+         .saveSettings(settings)
+         .catch((e) => log.error("Could not remember the detected context:", e));
+      void noteContextUse(id);
+   }
 
    let isGlass = $derived(
       settings.visualEffectsEnabled ??
@@ -498,9 +542,12 @@
       if (movingStash) {
          handleMoveStash(movingStash, ctxId, shiftKey);
       } else {
-         settings.autoContextDetection = false;
+         if (settings.keepContextDetection === false) {
+            settings.autoContextDetection = false;
+         }
          settings.activeContextId = ctxId;
-         currentContextId = ctxId;
+         // Whatever window was reported before this is older than the choice.
+         activeWindow.handled();
 
          noteContextUse(ctxId);
          saveSettings();
@@ -557,16 +604,11 @@
       }
       settings = loaded;
 
-      const loadedId = loaded.activeContextId;
-      // Validate context exists (or is default)
-      const exists =
-         loadedId === "default" || contexts.some((c) => c.id === loadedId);
+      settingsLoaded = true;
 
-      if (loadedId && exists) {
-         currentContextId = loadedId;
-      } else {
-         // Fallback to default if active context is invalid/deleted
-         currentContextId = "default";
+      // Fallback to default if active context is invalid/deleted
+      const loadedId = loaded.activeContextId;
+      if (!loadedId || !isContext(loadedId)) {
          settings.activeContextId = "default";
          saveSettings();
       }
@@ -604,19 +646,15 @@
    /**
     * Take over contexts that another device created, renamed or deleted.
     *
-    * If the one in use is gone, the default one takes its place. In the settings as well:
-    * the header goes back to what they name, and a stash saved meanwhile would fail.
+    * If the one in use is gone, the default one takes its place, or a stash saved meanwhile
+    * would fail.
     */
    async function refreshContexts() {
       if (!(await loadContexts())) return;
-      const gone = (id?: string | null) =>
-         !!id && id !== "default" && !contexts.some((c) => c.id === id);
-
-      if (gone(settings.activeContextId)) {
+      if (!isContext(currentContextId)) {
          settings.activeContextId = "default";
          saveSettings();
       }
-      if (gone(currentContextId)) currentContextId = "default";
    }
 
    async function loadSettings() {
@@ -773,11 +811,10 @@
                closeContextSelector();
                view = "Settings";
             }}
-            onContextDetected={noteContextUse}
             {settings}
             {contexts}
-            bind:currentContextId
-            bind:autoDetectedWindowTitle
+            {currentContextId}
+            windowTitle={activeWindow.current?.windowTitle}
             onOpenContextSwitcher={() => {
                contextSelectorOpen = true;
                isCycling = false;
