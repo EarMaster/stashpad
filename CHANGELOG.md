@@ -11,6 +11,8 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-28
+
 ### Changed
 
 - **Picking a context by hand no longer turns the automatic detection off.** One look into another
