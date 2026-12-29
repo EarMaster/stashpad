@@ -11,6 +11,25 @@ popover, not for the person who wrote the commit.
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-28
+
+### Changed
+
+- **Picking a context by hand no longer turns the automatic detection off.** One look into another
+  project meant switching the detection back on afterwards. What you pick now stays until you go to
+  a window that belongs to a context, also if it is the one you came from; a window without a
+  context leaves it alone. If you prefer it as it was, turn off "Keep detecting after a manual
+  switch" in the settings under the detection
+- Stashpad shows the context of a window sooner after you switch to it, as it no longer asks for it
+  once a second
+
+### Security
+
+- **On Linux, the library that talks to other programs over D-Bus is brought up to date with its
+  security fix.** Another program in your session could send a message that stopped Stashpad from
+  receiving any more of them, such as the one that brings its window up when you start it a second
+  time. Nothing could be read or changed that way, and Windows and macOS were not affected
+
 ## [1.13.1] - 2026-12-24
 
 ### Changed

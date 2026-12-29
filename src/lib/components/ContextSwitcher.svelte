@@ -157,13 +157,7 @@
     }
 
     function attemptSelection(ctx: Context, shiftKey = false) {
-        if (!ctx) return;
-        if (mode === "switch" && autoContextDetection) {
-            onAutoContextToggle?.(false);
-            setTimeout(() => onSelect(ctx, shiftKey), 200);
-        } else {
-            onSelect(ctx, shiftKey);
-        }
+        if (ctx) onSelect(ctx, shiftKey);
     }
 
     import { trapFocus } from "$lib/actions/trapFocus";

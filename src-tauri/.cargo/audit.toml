@@ -13,4 +13,8 @@ ignore = [
     "RUSTSEC-2026-0195",
     # rkyv is in the lock file for an optional feature that is not compiled in.
     "RUSTSEC-2026-0235",
+    # zbus 4 is in the lock file for the Secret Service backend of keyring that is not compiled
+    # in. The zbus 5 that Linux builds contain is raised to 5.19.1, which has the fix. This hides
+    # the advisory for both, so never go below that version.
+    "RUSTSEC-2026-0724",
 ]

@@ -22,6 +22,7 @@ import { readable } from 'svelte/store';
 
 const calls = vi.hoisted(() => [] as { command: string; args: Record<string, any> }[]);
 const answers = vi.hoisted(() => ({}) as Record<string, unknown>);
+const heard = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 
 vi.mock('@tauri-apps/api/core', () => ({
     invoke: (command: string, args: Record<string, any> = {}) => {
@@ -30,7 +31,12 @@ vi.mock('@tauri-apps/api/core', () => ({
     },
     convertFileSrc: (path: string) => path,
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: () => Promise.resolve(() => {}) }));
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: (event: string, handle: (event: { payload: unknown }) => void) => {
+        heard.set(event, handle);
+        return Promise.resolve(() => heard.delete(event));
+    },
+}));
 vi.mock('@tauri-apps/api/window', () => ({
     getCurrentWindow: () =>
         new Proxy({}, { get: () => () => Promise.resolve(() => {}) }),
@@ -230,6 +236,96 @@ describe('the window', () => {
         expect(asked('delete_completed_stashes').map((call) => call.args)).toEqual([
             { contextId: 'default' },
         ]);
+    });
+
+    describe('with the detection on', () => {
+        let visit = 0;
+        /** The user is in a window of this context, having come from another one or from here. */
+        const goTo = async (detectedContextId: string | null) => {
+            visit += 1;
+            heard.get('active-window-changed')!({
+                payload: { windowTitle: `window ${visit}`, processName: 'code', detectedContextId, visit },
+            });
+            await settle();
+        };
+        const pick = async (name: string) => {
+            openSwitcher();
+            rows().find((row) => row.textContent?.includes(name))!.click();
+            await settle();
+        };
+        const inUse = () => document.querySelector('header button span')!.textContent!.trim();
+        const saved = () => asked('save_settings').at(-1)?.args.settings;
+
+        const start = async (settings: Record<string, unknown> = {}) => {
+            unmount(app);
+            document.body.innerHTML = '';
+            calls.length = 0;
+            visit = 0;
+            Object.assign(answers.get_settings as object, { autoContextDetection: true, ...settings });
+            app = mount(App, { target: document.body });
+            await vi.waitFor(() => expect(card('a')).not.toBeNull());
+            await settle();
+        };
+
+        it('follows the window, and stays where it is for one without a context', async () => {
+            await start();
+            await goTo('work');
+            expect(inUse()).toBe('Work');
+            expect(saved()).toMatchObject({ activeContextId: 'work' });
+            await goTo(null);
+            expect(inUse()).toBe('Work');
+            expect(asked('mark_context_used').map((call) => call.args.id)).toEqual(['work']);
+        });
+
+        it('is told about the window and does not keep asking', async () => {
+            await start();
+            await settle(1200);
+            expect(asked('get_previous_app_info')).toHaveLength(1);
+        });
+
+        it('keeps a context picked by hand until the user goes to a window of one', async () => {
+            await start();
+            await goTo('work');
+            await pick('Xeno');
+            expect(inUse()).toBe('Xeno');
+            expect(saved()).toMatchObject({ activeContextId: 'xeno', autoContextDetection: true });
+            await goTo(null);
+            expect(inUse()).toBe('Xeno');
+            // The one they came from counts as well.
+            await goTo('work');
+            expect(inUse()).toBe('Work');
+        });
+
+        it('keeps it through a look at the settings', async () => {
+            await start();
+            await goTo('work');
+            await pick('Xeno');
+            document.querySelector<HTMLElement>('header button:has(svg.lucide-settings)')!.click();
+            await settle(50);
+            button('←').click();
+            await settle(50);
+            expect(inUse()).toBe('Xeno');
+        });
+
+        it('turns itself off after a pick if the settings say so, and starts over once on', async () => {
+            await start({ keepContextDetection: false });
+            await goTo('work');
+            await pick('Xeno');
+            expect(saved()).toMatchObject({ activeContextId: 'xeno', autoContextDetection: false });
+            await goTo('work');
+            expect(inUse()).toBe('Xeno');
+
+            openSwitcher();
+            document.querySelector<HTMLInputElement>('[role=document] input[type=checkbox]')!.click();
+            await settle();
+            expect(inUse()).toBe('Work');
+        });
+
+        it('ignores a context that is not there', async () => {
+            await start();
+            await goTo('gone');
+            expect(inUse()).toBe('common.default');
+        });
     });
 
     it('copies with Enter only from the card itself', async () => {

@@ -35,7 +35,6 @@
     "autoContext": "Automatischer Kontext",
     "manualContext": "Manueller Kontext",
     "settings": "Einstellungen",
-    "checking": "Prüfe…",
     "calculating": "Berechne…",
     "updateAvailable": "Update auf {version} verfügbar"
   },
@@ -55,6 +54,10 @@
         "macPermissionWarning": "Erfordert die Berechtigung \"Bildschirmaufnahme\" auf macOS",
         "grantPermission": "Berechtigung erteilen",
         "restartNote": "Nach dem Erteilen der Berechtigung Stashpad neu starten."
+      },
+      "keepContextDetection": {
+        "label": "Nach manuellem Wechsel weiter erkennen",
+        "description": "Ein selbst gewählter Kontext bleibt, bis du in ein Fenster gehst, das zu einem Kontext gehört. Ohne diese Option schaltet deine Wahl die Erkennung aus."
       },
       "language": {
         "label": "Sprache",

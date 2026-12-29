@@ -88,12 +88,15 @@ pub struct StashItem {
     pub deleted: bool,
 }
 
-#[derive(serde::Serialize, Debug, Clone)]
+/// The window the user is in, or was in before coming to Stashpad.
+#[derive(serde::Serialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppContext {
     pub window_title: String,
     pub process_name: String,
     pub detected_context_id: Option<String>,
+    /// Goes up with every report, so that nobody acts on the same one twice. 0 before the first.
+    pub visit: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
@@ -129,6 +132,9 @@ pub struct Context {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub auto_context_detection: bool,
+    /// Whether the detection stays on when the user picks a context by hand
+    #[serde(default = "default_keep_context_detection")]
+    pub keep_context_detection: bool,
     #[serde(default)]
     pub visual_effects_enabled: Option<bool>,
     #[serde(default)]
@@ -323,6 +329,10 @@ pub fn default_strip_tags_on_copy() -> bool {
     true
 }
 
+pub fn default_keep_context_detection() -> bool {
+    true
+}
+
 pub fn default_auto_update_checks() -> bool {
     true
 }
@@ -331,6 +341,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto_context_detection: true,
+            keep_context_detection: default_keep_context_detection(),
             visual_effects_enabled: None, // None implies "follow OS/default"
             contexts: vec![],
             active_context_id: None,

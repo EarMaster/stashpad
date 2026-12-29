@@ -171,6 +171,7 @@ describe('DesktopStorageAdapter', () => {
             const mockAppInfo = {
                 windowTitle: 'Test Project',
                 processName: 'code',
+                visit: 1,
             };
 
             mockInvoke.mockResolvedValue(mockAppInfo);

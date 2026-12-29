@@ -179,6 +179,7 @@ export const stashes: StashItem[] = [
 /** The settings the demo boots with: signed in to cloud sync, AI configured. */
 export const settings: Settings = {
     autoContextDetection: true,
+    keepContextDetection: true,
     visualEffectsEnabled: false,
     activeContextId: 'orbit-api',
     shortcuts: {
@@ -220,6 +221,7 @@ export const previousApp = {
     windowTitle: 'orbit-api - attachments.rs - Visual Studio Code',
     processName: 'Code.exe',
     detectedContextId: 'orbit-api',
+    visit: 1,
 };
 
 /**
